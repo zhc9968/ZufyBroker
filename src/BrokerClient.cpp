@@ -5,6 +5,10 @@
 
 #include <shellapi.h>
 
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace zb {
@@ -229,14 +233,360 @@ bool RunProcessViaBroker(const std::wstring& commandLine,
     }
     std::wstring flags;
     if (options.capture) flags += L"capture";
-    if (options.console) {
+    if (options.visibleWindow) {
         if (!flags.empty()) flags.push_back(L',');
-        flags += L"console";
+        flags += L"window";
+    }
+    if (options.encoding != TextEncoding::Auto) {
+        if (!flags.empty()) flags.push_back(L',');
+        flags += L"encoding=" +
+                 std::wstring(TextEncodingWireName(options.encoding));
     }
     return InvokeBroker(
         Command::RunProcess,
         {PrivilegeWireName(privilege), flags, commandLine, directory}, reply,
         error);
+}
+
+class BrokerInteractiveSession::Impl
+    : public std::enable_shared_from_this<BrokerInteractiveSession::Impl> {
+public:
+    ~Impl() { Shutdown(); }
+
+    bool Start(const std::wstring& command, PrivilegeLevel privilege,
+               const RunOptions& options, OutputHandler handler,
+               std::wstring* error, const std::wstring& workingDirectory) {
+        outputHandler = std::move(handler);
+        const std::wstring token = LoadToken();
+        if (token.empty()) {
+            if (error) *error = L"管理员服务尚未完成初始化";
+            return false;
+        }
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            pipe = CreateFileW(
+                ActiveInstance().pipeName.c_str(),
+                GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0,
+                nullptr);
+            if (pipe != INVALID_HANDLE_VALUE) break;
+            const DWORD code = GetLastError();
+            if (code != ERROR_PIPE_BUSY) {
+                if (error) {
+                    *error = L"连接管理员服务失败：" +
+                             FormatWin32Error(code);
+                }
+                return false;
+            }
+            if (!WaitNamedPipeW(ActiveInstance().pipeName.c_str(), 2000)) {
+                if (error) {
+                    *error = L"等待管理员服务管道超时";
+                }
+                return false;
+            }
+        }
+        if (pipe == INVALID_HANDLE_VALUE) {
+            if (error) *error = L"管理员服务未运行";
+            return false;
+        }
+        DWORD mode = PIPE_READMODE_MESSAGE;
+        if (!SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr)) {
+            if (error) *error = L"设置管道消息模式失败";
+            CloseHandle(pipe);
+            pipe = INVALID_HANDLE_VALUE;
+            return false;
+        }
+
+        std::wstring directory;
+        if (workingDirectory.empty()) {
+            if (!QueryCurrentDirectory(&directory, error)) return false;
+        } else {
+            directory = workingDirectory;
+        }
+        std::wstring flags = L"interactive,encoding=" +
+                             std::wstring(TextEncodingWireName(options.encoding));
+        if (options.visibleWindow) flags += L",window";
+        Message request;
+        request.command = Command::RunInteractive;
+        request.arguments = {token, PrivilegeWireName(privilege), flags,
+                             command, directory};
+        std::vector<std::uint8_t> frame;
+        if (!EncodeMessage(request, &frame, error) ||
+            !WriteFrameLocked(frame)) {
+            if (error && error->empty()) *error = L"发送交互请求失败";
+            CloseHandle(pipe);
+            pipe = INVALID_HANDLE_VALUE;
+            return false;
+        }
+        reader = std::thread([self = shared_from_this()] { self->ReadLoop(); });
+        return true;
+    }
+
+    bool SendInput(const std::vector<std::uint8_t>& bytes) {
+        if (bytes.empty() || finished.load()) return true;
+        constexpr std::size_t kChunk = 12 * 1024;
+        for (std::size_t offset = 0; offset < bytes.size();
+             offset += kChunk) {
+            const std::size_t count =
+                (std::min)(kChunk, bytes.size() - offset);
+            std::vector<std::uint8_t> chunk(bytes.begin() + offset,
+                                            bytes.begin() + offset + count);
+            Message message;
+            message.command = Command::SessionInput;
+            message.arguments = {Base64Encode(chunk)};
+            std::vector<std::uint8_t> frame;
+            if (!EncodeMessage(message, &frame) || !WriteFrameLocked(frame)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void CloseInputFrame() {
+        bool expected = false;
+        if (!eofSent.compare_exchange_strong(expected, true)) return;
+        Message message;
+        message.command = Command::SessionEof;
+        std::vector<std::uint8_t> frame;
+        if (EncodeMessage(message, &frame)) WriteFrameLocked(frame);
+    }
+
+    bool Wait(DWORD timeoutMs) {
+        std::unique_lock<std::mutex> lock(stateMutex);
+        const auto ready = [this] { return finished.load(); };
+        if (timeoutMs == INFINITE) {
+            stateChanged.wait(lock, ready);
+            return true;
+        }
+        return stateChanged.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+                                     ready);
+    }
+
+    bool IsActive() const { return !finished.load(); }
+
+    Reply Result(std::wstring* error) const {
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if (error) *error = lastError;
+        return result;
+    }
+
+    void Shutdown() {
+        if (!finished.load() && pipe != INVALID_HANDLE_VALUE) {
+            Message cancel;
+            cancel.command = Command::SessionCancel;
+            std::vector<std::uint8_t> frame;
+            if (EncodeMessage(cancel, &frame)) WriteFrameLocked(frame);
+        }
+        if (reader.joinable()) {
+            bool ended = false;
+            {
+                std::unique_lock<std::mutex> lock(stateMutex);
+                ended = stateChanged.wait_for(
+                    lock, std::chrono::seconds(3),
+                    [this] { return finished.load(); });
+            }
+            if (!ended) {
+                CancelSynchronousIo(reader.native_handle());
+                if (pipe != INVALID_HANDLE_VALUE) {
+                    CancelIoEx(pipe, nullptr);
+                }
+            }
+            JoinReader();
+        }
+        finished.store(true);
+        if (pipe != INVALID_HANDLE_VALUE) {
+            CloseHandle(pipe);
+            pipe = INVALID_HANDLE_VALUE;
+        }
+    }
+
+private:
+    bool WriteFrameLocked(const std::vector<std::uint8_t>& frame) {
+        std::lock_guard<std::mutex> lock(writeMutex);
+        if (pipe == INVALID_HANDLE_VALUE) return false;
+        DWORD written = 0;
+        return WriteFile(pipe, frame.data(),
+                         static_cast<DWORD>(frame.size()), &written,
+                         nullptr) &&
+               written == frame.size();
+    }
+
+    void Complete(Reply value, std::wstring error) {
+        if (finished.exchange(true)) return;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            result = std::move(value);
+            lastError = std::move(error);
+        }
+        stateChanged.notify_all();
+    }
+
+    void ReadLoop() {
+        std::vector<std::uint8_t> buffer(kMaxFrameBytes);
+        for (;;) {
+            DWORD read = 0;
+            if (!ReadFile(pipe, buffer.data(),
+                          static_cast<DWORD>(buffer.size()), &read, nullptr)) {
+                Complete({}, FormatWin32Error(GetLastError()));
+                break;
+            }
+            Message message;
+            std::wstring decodeError;
+            if (!DecodeMessage(buffer.data(), read, &message, &decodeError)) {
+                Complete({}, decodeError);
+                break;
+            }
+            if (message.command == Command::SessionOutput ||
+                message.command == Command::SessionError) {
+                std::vector<std::uint8_t> bytes;
+                if (message.arguments.empty() ||
+                    !Base64Decode(message.arguments[0], &bytes)) {
+                    Complete({}, L"交互输出帧 Base64 无效");
+                    break;
+                }
+                if (outputHandler) {
+                    outputHandler(message.command == Command::SessionError,
+                                  bytes);
+                }
+                continue;
+            }
+            if (message.command == Command::SessionStarted) {
+                continue;
+            }
+            if (message.command == Command::RunInteractive) {
+                Reply finalReply;
+                std::optional<Command> echoed;
+                std::wstring replyError;
+                if (!DecodeReply(buffer.data(), read, &finalReply, &echoed,
+                                 &replyError)) {
+                    Complete({}, replyError);
+                } else {
+                    Complete(std::move(finalReply), {});
+                }
+                break;
+            }
+            Complete({}, L"交互会话收到未知帧");
+            break;
+        }
+    }
+
+    void JoinReader() {
+        if (reader.joinable() &&
+            reader.get_id() != std::this_thread::get_id()) {
+            reader.join();
+        }
+    }
+
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    std::mutex writeMutex;
+    std::thread reader;
+    OutputHandler outputHandler;
+    mutable std::mutex stateMutex;
+    std::condition_variable stateChanged;
+    std::atomic<bool> finished{false};
+    std::atomic<bool> eofSent{false};
+    Reply result;
+    std::wstring lastError;
+};
+
+BrokerInteractiveSession::BrokerInteractiveSession()
+    : impl_(std::make_shared<Impl>()) {}
+
+BrokerInteractiveSession::~BrokerInteractiveSession() {
+    if (impl_) impl_->Shutdown();
+}
+
+bool BrokerInteractiveSession::Start(const std::wstring& commandLine,
+                                     PrivilegeLevel privilege,
+                                     const RunOptions& options,
+                                     OutputHandler outputHandler,
+                                     std::wstring* error,
+                                     const std::wstring& workingDirectory) {
+    return impl_->Start(commandLine, privilege, options,
+                        std::move(outputHandler), error, workingDirectory);
+}
+
+bool BrokerInteractiveSession::SendInput(
+    const std::vector<std::uint8_t>& bytes) {
+    return impl_->SendInput(bytes);
+}
+
+void BrokerInteractiveSession::CloseInput() {
+    impl_->CloseInputFrame();
+}
+
+bool BrokerInteractiveSession::Wait(unsigned long timeoutMs) {
+    return impl_->Wait(static_cast<DWORD>(timeoutMs));
+}
+
+bool BrokerInteractiveSession::IsActive() const {
+    return impl_->IsActive();
+}
+
+Reply BrokerInteractiveSession::Result(std::wstring* error) const {
+    return impl_->Result(error);
+}
+
+int RunInteractiveCommand(const std::wstring& commandLine,
+                          PrivilegeLevel privilege, const RunOptions& options,
+                          TextEncoding consoleEncoding) {
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE error = GetStdHandle(STD_ERROR_HANDLE);
+    if (consoleEncoding != TextEncoding::Raw) {
+        UINT codePage = CP_UTF8;
+        if (consoleEncoding == TextEncoding::Gbk) codePage = 936;
+        else if (consoleEncoding == TextEncoding::Oem) codePage = GetOEMCP();
+        else if (consoleEncoding == TextEncoding::Ansi) codePage = GetACP();
+        if (codePage != CP_UTF8 || consoleEncoding == TextEncoding::Utf8) {
+            SetConsoleCP(codePage);
+            SetConsoleOutputCP(codePage);
+        }
+    }
+    auto session = std::make_shared<BrokerInteractiveSession>();
+    std::wstring startError;
+    if (!session->Start(
+            commandLine, privilege, options,
+            [output, error](bool errorStream,
+                            const std::vector<std::uint8_t>& bytes) {
+                HANDLE handle = errorStream ? error : output;
+                if (!handle || handle == INVALID_HANDLE_VALUE ||
+                    bytes.empty()) {
+                    return;
+                }
+                DWORD written = 0;
+                WriteFile(handle, bytes.data(),
+                          static_cast<DWORD>(bytes.size()), &written, nullptr);
+            },
+            &startError)) {
+        const std::string text = WideToUtf8(startError + L"\r\n");
+        DWORD written = 0;
+        WriteFile(error, text.data(), static_cast<DWORD>(text.size()),
+                  &written, nullptr);
+        return 1;
+    }
+    std::thread([session, input] {
+        std::vector<std::uint8_t> buffer(16 * 1024);
+        DWORD read = 0;
+        while (session->IsActive() &&
+               ReadFile(input, buffer.data(),
+                        static_cast<DWORD>(buffer.size()), &read, nullptr) &&
+               read > 0) {
+            buffer.resize(read);
+            if (!session->SendInput(buffer)) break;
+            buffer.resize(16 * 1024);
+        }
+        session->CloseInput();
+    }).detach();
+    session->Wait();
+    std::wstring runError;
+    const Reply reply = session->Result(&runError);
+    if (!runError.empty()) {
+        const std::string text = WideToUtf8(runError + L"\r\n");
+        DWORD written = 0;
+        WriteFile(error, text.data(), static_cast<DWORD>(text.size()),
+                  &written, nullptr);
+        return 1;
+    }
+    return reply.ok ? 0 : 1;
 }
 
 }  // namespace zb

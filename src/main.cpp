@@ -213,7 +213,14 @@ int wmain(int argc, wchar_t** argv) {
             std::wstring error;
             RunOptions options;
             options.capture = parsed.captureOutput;
-            options.console = parsed.console;
+            options.visibleWindow = parsed.visibleWindow;
+            options.interactive = parsed.interactive;
+            options.encoding = parsed.encoding;
+            if (options.interactive) {
+                return RunInteractiveCommand(parsed.processCommandLine,
+                                             parsed.privilege, options,
+                                             parsed.encoding);
+            }
             return RunProcessViaBroker(parsed.processCommandLine,
                                        parsed.privilege, options, &reply,
                                        &error)

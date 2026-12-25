@@ -228,7 +228,42 @@ bool ParseCommandLine(const std::vector<std::wstring>& arguments,
                 continue;
             }
             if (EqualsIgnoreCase(token, L"--console")) {
-                parsed->console = true;
+                parsed->visibleWindow = true;
+                ++first;
+                continue;
+            }
+            if (EqualsIgnoreCase(token, L"--interactive")) {
+                parsed->interactive = true;
+                ++first;
+                continue;
+            }
+            if (StartsWithIgnoreCase(token, L"--encoding=")) {
+                if (!ParseTextEncoding(token.substr(11),
+                                       &parsed->encoding)) {
+                    if (error) {
+                        *error =
+                            L"未知编码；可用 raw、utf8、gbk、oem、ansi、utf16le、auto";
+                    }
+                    return false;
+                }
+                ++first;
+                continue;
+            }
+            if (StartsWithIgnoreCase(token, L"--window=")) {
+                const std::wstring mode = token.substr(9);
+                if (EqualsIgnoreCase(mode, L"auto") ||
+                    EqualsIgnoreCase(mode, L"normal") ||
+                    EqualsIgnoreCase(mode, L"visible")) {
+                    parsed->visibleWindow = true;
+                } else if (EqualsIgnoreCase(mode, L"hidden") ||
+                           EqualsIgnoreCase(mode, L"none")) {
+                    parsed->visibleWindow = false;
+                } else {
+                    if (error) {
+                        *error = L"--window 只接受 auto 或 hidden";
+                    }
+                    return false;
+                }
                 ++first;
                 continue;
             }
@@ -283,7 +318,7 @@ bool ParseCommandLine(const std::vector<std::wstring>& arguments,
 
 std::wstring UsageText() {
     return
-        L"ZBroker 2.3 - 策略、任务管理与备用实例\n"
+        L"ZBroker 2.4 - 交互 STDIO、策略与任务管理\n"
         L"\n"
         L"用法：\n"
         L"  ZBroker.exe                       启动管理员服务与托盘界面\n"
@@ -291,7 +326,7 @@ std::wstring UsageText() {
         L"  ZBroker.exe ping                  检查服务、协议与认证\n"
         L"  ZBroker.exe kill --pid=<PID>      结束指定进程并等待退出\n"
         L"  ZBroker.exe run [--as=<级别>] -- <命令行>\n"
-        L"    [--capture] [--console]          以指定权限层启动子进程\n"
+        L"    [--capture] [--window=auto|hidden] 以指定权限层启动子进程\n"
         L"  ZBroker.exe help | version        显示帮助或版本\n"
         L"  全局选项：--instance=<id>         使用隔离的备用实例（独立管道/令牌/审计）\n"
         L"\n"
@@ -303,7 +338,11 @@ std::wstring UsageText() {
         L"\n"
         L"run 单次选项（不写入持久设置）：\n"
         L"  --capture          显式经 cmd.exe 捕获有界 stdout/stderr\n"
-        L"  --console          请求新控制台；仅持久策略 AllowConsole=1 时生效\n"
+        L"  --window=hidden    默认：CREATE_NO_WINDOW，控制台程序不显示窗口\n"
+        L"  --window=auto      不强制新控制台；cmd 等按自然启动类显示窗口，GUI 自行决定\n"
+        L"  --console          auto 的旧兼容别名；受 AllowWindow 持久策略约束\n"
+        L"  --interactive      长连接会话：stdin/stdout/stderr 原始字节实时中转\n"
+        L"  --encoding=<enc>   raw|utf8|gbk|oem|ansi|utf16le|auto（默认 raw）\n"
         L"\n"
         L"持久安全策略在管理窗口的设置页修改，普通调用参数不能绕过。\n"
         L"兼容旧调用：ZBroker.exe --client <命令>\n"
@@ -311,7 +350,7 @@ std::wstring UsageText() {
 }
 
 std::wstring VersionText() {
-    return L"ZBroker 2.3.0 (protocol 4, policy and task control)";
+    return L"ZBroker 2.4.0 (protocol 5, interactive stdio sessions)";
 }
 
 }  // namespace zb

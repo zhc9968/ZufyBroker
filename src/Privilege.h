@@ -19,6 +19,12 @@ const wchar_t* PrivilegeDisplayName(PrivilegeLevel level);
 const wchar_t* PrivilegeDescription(PrivilegeLevel level);
 bool ParsePrivilege(std::wstring_view text, PrivilegeLevel* level);
 
+struct ProcessStdio {
+    HANDLE input = nullptr;
+    HANDLE output = nullptr;
+    HANDLE error = nullptr;
+};
+
 // Launches a command with the selected integrity boundary. The returned
 // PROCESS_INFORMATION handles are owned by the caller.
 bool LaunchProcessWithPrivilege(PrivilegeLevel level,
@@ -26,6 +32,7 @@ bool LaunchProcessWithPrivilege(PrivilegeLevel level,
                                 const std::wstring& workingDirectory,
                                 PROCESS_INFORMATION* process,
                                 std::wstring* error = nullptr,
-                                bool createConsole = false);
+                                bool visibleWindow = false,
+                                const ProcessStdio* stdio = nullptr);
 
 }  // namespace zb

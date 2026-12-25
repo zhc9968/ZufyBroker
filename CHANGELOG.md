@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.4.0
+
+- 协议升为 5，新增 `RunInteractive` 与 SessionStarted/Input/Output/Error/Eof/Cancel 流式消息。
+- `run --interactive` 为长连接会话：stdin/stdout/stderr 原始字节以 Base64 分块双向中转，
+  敏感 stdin 不进入命令行、任务目标或审计日志。
+- 新增 `--encoding=raw|utf8|gbk|oem|ansi|utf16le|auto`；UI 交互终端明确选择编码，
+  批处理捕获也按指定代码页解码。
+- 运行页整体可滚动；左右 SplitView 分隔，两侧最小宽度分别为 330/380 DIP。
+- 左侧为应用执行记录，右侧为单一可编辑 STDIO 终端：stdout/stderr 实时回填，可直接
+  在末尾输入一行并按发送图标提交，STDIN 不再使用独立大文本框。
+- `--window=hidden|auto` 区分隐藏控制台与自然启动类；`--console` 仅作 auto 兼容别名，
+  不再使用 `CREATE_NEW_CONSOLE` 强制新控制台。
+
 ## 2.3.0
 
 ### 安全策略与参数

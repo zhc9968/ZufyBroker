@@ -2,8 +2,8 @@
 
 - Upstream: `https://github.com/zhc9968/ZufyUI`
 - Version: `2.3.2`
-- Commit: `ea9c5ff6c68adfba4b13c05782574c5eddbf5aa5`
-- Commit date: `2026-12-25 21:13:31 +0800`
+- Commit: `8d515cd987a352688dc7c38ac87913fce6b74b1e`
+- Commit date: `2026-12-25 22:44:03 +0800`
 - Copied on: `2026-12-25`
 
 `include/` is a direct copy of the upstream `src/include/` tree at that

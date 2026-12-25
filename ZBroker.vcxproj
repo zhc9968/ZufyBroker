@@ -106,6 +106,7 @@
     <ClInclude Include="src\Policy.h" />
     <ClInclude Include="src\Protocol.h" />
     <ClInclude Include="src\Security.h" />
+    <ClInclude Include="src\TextCodec.h" />
   </ItemGroup>
 
   <ItemGroup>
@@ -123,6 +124,7 @@
     <ClCompile Include="src\Policy.cpp" />
     <ClCompile Include="src\Protocol.cpp" />
     <ClCompile Include="src\Security.cpp" />
+    <ClCompile Include="src\TextCodec.cpp" />
     <ClCompile Include="src\main.cpp" />
   </ItemGroup>
 

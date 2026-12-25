@@ -28,16 +28,19 @@
    不得用环境变量或未校验字符串拼接内核对象名。默认与备用实例互不停止、
    互不覆盖令牌和日志。
 10. 持久安全策略只能由提升后的服务写入每个实例独立的 HKLM `Policy` 键；
-    单次 `--as/--capture/--console` 不得改写策略。确认框必须使用 ZufyUI
+    单次 `--as/--capture/--interactive/--window/--encoding` 不得改写策略。
+    `--window=auto` 是自然启动类，禁止用 `CREATE_NEW_CONSOLE` 冒充。确认框必须使用 ZufyUI
     MessageBox 并回到 UI 线程，禁止恢复 worker 线程原生 MessageBoxW。
 11. 主窗口、ZufyUI MessageBox 均显式关闭 UIA；管理员应用不得依赖普通权限
     CUA/UIA 验证，回归测试使用 CLI、管道、文件与进程状态。
 12. 任务管理必须跟踪 Broker 启动的运行中任务；终止可单进程或进程树，
     挂起/恢复使用 ntdll `NtSuspendProcess` / `NtResumeProcess`，受
     `AllowSuspend` 策略约束，所有操作写审计。
-13. `.h/.cpp` 使用 UTF-8 BOM；`.ps1` 与 `.md` 使用纯 ASCII/UTF-8 无 BOM。
+13. 交互会话通过 Session 帧实时中转原始字节；敏感 stdin 不得写入命令行、
+    任务目标或审计。UI 编码必须显式选择，CLI 重定向默认 raw，捕获解码不得靠猜。
+14. `.h/.cpp` 使用 UTF-8 BOM；`.ps1` 与 `.md` 使用纯 ASCII/UTF-8 无 BOM。
    PowerShell 脚本保持 Windows PowerShell 5.1 可解析。
-14. UI 使用 `third_party/ZufyUI` 的正式提交快照。更新时必须记录上游版本和
+15. UI 使用 `third_party/ZufyUI` 的正式提交快照。更新时必须记录上游版本和
    commit，先确认上游工作区已提交且干净，再整份复制公共头；不得复制未提交
    文件、构建缓存、Demo 产物或 `temp/`。
 

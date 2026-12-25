@@ -344,7 +344,8 @@ std::wstring DecodeCapturedBytes(const std::vector<unsigned char>& bytes) {
 }
 
 std::wstring ReadCapturedFile(const std::wstring& path,
-                              std::size_t maxCharacters) {
+                              std::size_t maxCharacters,
+                              TextEncoding encoding) {
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
                               FILE_SHARE_READ | FILE_SHARE_WRITE |
                                   FILE_SHARE_DELETE,
@@ -367,7 +368,9 @@ std::wstring ReadCapturedFile(const std::wstring& path,
     CloseHandle(file);
     if (!ok) return {};
     bytes.resize(read);
-    std::wstring text = DecodeCapturedBytes(bytes);
+    std::wstring text = encoding == TextEncoding::Auto
+                            ? DecodeCapturedBytes(bytes)
+                            : DecodeTextBytes(bytes, encoding);
     if (text.size() > maxCharacters ||
         size.QuadPart > static_cast<LONGLONG>(read)) {
         if (text.size() > maxCharacters) text.resize(maxCharacters);
@@ -376,11 +379,12 @@ std::wstring ReadCapturedFile(const std::wstring& path,
     return text;
 }
 
-void FinishCapture(CaptureFiles* files, Reply* reply) {
+void FinishCapture(CaptureFiles* files, Reply* reply,
+                   TextEncoding encoding = TextEncoding::Auto) {
     if (!files || !files->active || !reply) return;
     reply->captureRequested = true;
-    reply->stdoutText = ReadCapturedFile(files->stdoutPath, 8000);
-    reply->stderrText = ReadCapturedFile(files->stderrPath, 8000);
+    reply->stdoutText = ReadCapturedFile(files->stdoutPath, 8000, encoding);
+    reply->stderrText = ReadCapturedFile(files->stderrPath, 8000, encoding);
     DeleteFileW(files->stdoutPath.c_str());
     DeleteFileW(files->stderrPath.c_str());
     RemoveDirectoryW(files->directory.c_str());
@@ -877,6 +881,10 @@ private:
                 reply = HandleRun(clientPid, auditImage, policy, callerImage,
                                   uiOrigin, message.arguments);
                 break;
+            case Command::RunInteractive:
+                HandleInteractive(pipe, event, clientPid, auditImage, policy,
+                                  callerImage, uiOrigin, message.arguments);
+                return;
             default:
                 reply = ErrorReply(L"UNKNOWN_COMMAND", L"未知命令");
                 audit_.Record(clientPid, auditImage, CommandName(command), L"",
@@ -884,6 +892,337 @@ private:
                 break;
         }
         SendReply(pipe, event, command, reply);
+    }
+
+    void HandleInteractive(HANDLE pipe, HANDLE event, DWORD clientPid,
+                           const std::wstring& clientImage,
+                           const SecurityPolicy& policy,
+                           const std::wstring& callerImage, bool uiOrigin,
+                           const std::vector<std::wstring>& arguments) {
+        std::mutex writeMutex;
+        auto sendFinal = [&](const Reply& reply) {
+            std::vector<std::uint8_t> frame;
+            if (!EncodeReply(Command::RunInteractive, reply, &frame)) return;
+            std::lock_guard<std::mutex> lock(writeMutex);
+            if (IsStopping()) WriteFrameBestEffort(pipe, event, frame);
+            else WriteFrame(pipe, event, stopEvent_, frame);
+        };
+        auto reject = [&](const std::wstring& code,
+                          const std::wstring& detail,
+                          const std::wstring& privilege,
+                          const std::wstring& target = {}) {
+            audit_.Record(clientPid, clientImage, L"RunInteractive", target,
+                          AuditOutcome::Denied, detail, privilege,
+                          callerImage);
+            Reply reply = ErrorReply(code, detail);
+            reply.privilege = privilege;
+            sendFinal(reply);
+        };
+
+        if (arguments.size() != 5) {
+            reject(L"INVALID_ARGUMENTS", L"交互运行参数数量无效", L"");
+            return;
+        }
+        PrivilegeLevel privilege{};
+        if (!ParsePrivilege(arguments[1], &privilege)) {
+            reject(L"INVALID_PRIVILEGE",
+                   L"未知权限级别：" + arguments[1], L"");
+            return;
+        }
+        const std::wstring privilegeName = PrivilegeWireName(privilege);
+        RunOptions options;
+        options.interactive = true;
+        std::wstringstream flags(arguments[2]);
+        std::wstring flag;
+        while (std::getline(flags, flag, L',')) {
+            if (flag == L"interactive") {
+                continue;
+            } else if (flag == L"window" || flag == L"console") {
+                options.visibleWindow = true;
+            } else if (flag.rfind(L"encoding=", 0) == 0) {
+                if (!ParseTextEncoding(flag.substr(9), &options.encoding)) {
+                    reject(L"INVALID_ENCODING",
+                           L"未知编码：" + flag.substr(9), privilegeName,
+                           arguments[3]);
+                    return;
+                }
+            } else if (!flag.empty()) {
+                reject(L"INVALID_RUN_OPTION", L"未知会话标志：" + flag,
+                       privilegeName, arguments[3]);
+                return;
+            }
+        }
+        const std::wstring& commandLine = arguments[3];
+        const std::wstring& workingDirectory = arguments[4];
+        const bool tierAllowed =
+            privilege == PrivilegeLevel::Admin
+                ? policy.allowAdmin
+                : privilege == PrivilegeLevel::TrustedInstaller
+                      ? policy.allowTrustedInstaller
+                      : privilege == PrivilegeLevel::Standard
+                            ? policy.allowStandard
+                            : policy.allowGuest;
+        if (!tierAllowed) {
+            reject(L"PRIVILEGE_DENIED",
+                   L"持久策略禁止权限层：" + privilegeName, privilegeName,
+                   commandLine);
+            return;
+        }
+        if (!policy.allowCapture) {
+            reject(L"CAPTURE_DENIED",
+                   L"持久策略禁止交互式输出中转（AllowCapture）",
+                   privilegeName, commandLine);
+            return;
+        }
+        if (options.visibleWindow && !policy.allowWindow) {
+            reject(L"WINDOW_MODE_DENIED",
+                   L"持久策略禁止自然窗口启动类（AllowWindow）",
+                   privilegeName, commandLine);
+            return;
+        }
+        if (commandLine.empty() || commandLine.size() >= 32767) {
+            reject(L"INVALID_COMMAND", L"命令行无效", privilegeName,
+                   commandLine);
+            return;
+        }
+        const DWORD directoryAttributes =
+            GetFileAttributesW(workingDirectory.c_str());
+        if (workingDirectory.empty() ||
+            directoryAttributes == INVALID_FILE_ATTRIBUTES ||
+            (directoryAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            reject(L"INVALID_WORKING_DIRECTORY", L"工作目录不可用",
+                   privilegeName, commandLine);
+            return;
+        }
+        const bool needsConfirmation =
+            policy.confirmRun ||
+            (privilege == PrivilegeLevel::TrustedInstaller &&
+             policy.confirmTrustedInstaller);
+        if (!uiOrigin && needsConfirmation) {
+            const std::wstring prompt =
+                L"调用者：" + callerImage + L"\n执行权限：" +
+                PrivilegeDisplayName(privilege) + L"\n工作目录：" +
+                workingDirectory + L"\n交互模式：实时转发 stdin/stdout/stderr\n\n命令：\n" +
+                commandLine + L"\n\n确认允许执行吗？";
+            if (!RequestConfirmation(L"ZBroker 交互命令确认", prompt)) {
+                reject(L"USER_DENIED", L"用户拒绝执行交互命令",
+                       privilegeName, commandLine);
+                return;
+            }
+        }
+
+        SECURITY_ATTRIBUTES inherit{sizeof(inherit)};
+        inherit.bInheritHandle = TRUE;
+        HANDLE childInputRead = nullptr, childInputWrite = nullptr;
+        HANDLE childOutputRead = nullptr, childOutputWrite = nullptr;
+        HANDLE childErrorRead = nullptr, childErrorWrite = nullptr;
+        auto closePair = [](HANDLE* first, HANDLE* second) {
+            if (*first && *first != INVALID_HANDLE_VALUE) {
+                CloseHandle(*first);
+                *first = nullptr;
+            }
+            if (*second && *second != INVALID_HANDLE_VALUE) {
+                CloseHandle(*second);
+                *second = nullptr;
+            }
+        };
+        if (!CreatePipe(&childInputRead, &childInputWrite, &inherit, 0) ||
+            !CreatePipe(&childOutputRead, &childOutputWrite, &inherit, 0) ||
+            !CreatePipe(&childErrorRead, &childErrorWrite, &inherit, 0)) {
+            const std::wstring detail =
+                L"创建交互管道失败：" + FormatWin32Error(GetLastError());
+            closePair(&childInputRead, &childInputWrite);
+            closePair(&childOutputRead, &childOutputWrite);
+            closePair(&childErrorRead, &childErrorWrite);
+            reject(L"PIPE_FAILED", detail, privilegeName, commandLine);
+            return;
+        }
+        SetHandleInformation(childInputWrite, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(childOutputRead, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(childErrorRead, HANDLE_FLAG_INHERIT, 0);
+
+        ProcessStdio stdio{childInputRead, childOutputWrite, childErrorWrite};
+        PROCESS_INFORMATION process{};
+        std::wstring launchError;
+        if (!LaunchProcessWithPrivilege(
+                privilege, commandLine, workingDirectory, &process,
+                &launchError, options.visibleWindow, &stdio)) {
+            closePair(&childInputRead, &childInputWrite);
+            closePair(&childOutputRead, &childOutputWrite);
+            closePair(&childErrorRead, &childErrorWrite);
+            const std::wstring detail =
+                std::wstring(PrivilegeDisplayName(privilege)) +
+                L" 权限启动失败：" + launchError;
+            audit_.Record(clientPid, clientImage, L"RunInteractive",
+                          commandLine, AuditOutcome::Failure, detail,
+                          privilegeName, callerImage);
+            Reply reply = ErrorReply(L"CREATE_PROCESS_FAILED", detail);
+            reply.privilege = privilegeName;
+            sendFinal(reply);
+            return;
+        }
+        CloseHandle(process.hThread);
+        CloseHandle(childInputRead);
+        childInputRead = nullptr;
+        CloseHandle(childOutputWrite);
+        childOutputWrite = nullptr;
+        CloseHandle(childErrorWrite);
+        childErrorWrite = nullptr;
+
+        TaskInfo taskInfo;
+        taskInfo.pid = process.dwProcessId;
+        taskInfo.privilege = privilegeName;
+        taskInfo.command = commandLine;
+        taskInfo.workingDirectory = workingDirectory;
+        taskInfo.callerImage = callerImage;
+        taskInfo.startedAt = CurrentTimeText();
+        taskInfo.uiOrigin = uiOrigin;
+        const std::uint64_t taskId =
+            RegisterTask(process.hProcess, taskInfo);
+        if (taskId == 0) {
+            TerminateProcess(process.hProcess, 1);
+            CloseHandle(process.hProcess);
+            closePair(&childInputWrite, &childOutputRead);
+            closePair(&childErrorRead, &childErrorWrite);
+            reject(L"TASK_REGISTRATION_FAILED", L"无法登记交互任务",
+                   privilegeName, commandLine);
+            return;
+        }
+
+        auto sendStream = [&](Command command, HANDLE readHandle) {
+            std::vector<std::uint8_t> bytes(8192);
+            DWORD read = 0;
+            while (ReadFile(readHandle, bytes.data(),
+                            static_cast<DWORD>(bytes.size()), &read, nullptr) &&
+                   read > 0) {
+                Message message;
+                message.command = command;
+                message.arguments = {Base64Encode(bytes.data(), read)};
+                std::vector<std::uint8_t> frame;
+                if (!EncodeMessage(message, &frame)) continue;
+                std::lock_guard<std::mutex> lock(writeMutex);
+                if (IsStopping()) break;
+                if (WriteFrame(pipe, event, stopEvent_, frame) !=
+                    IoOutcome::Ok) {
+                    break;
+                }
+            }
+        };
+        std::thread stdoutThread(sendStream, Command::SessionOutput,
+                                 childOutputRead);
+        std::thread stderrThread(sendStream, Command::SessionError,
+                                 childErrorRead);
+
+        std::atomic<bool> sessionDone{false};
+        HANDLE inputEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        std::thread inputThread([&] {
+            bool stdinOpen = true;
+            while (!sessionDone.load() && !IsStopping() && inputEvent) {
+                DWORD available = 0;
+                if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available,
+                                   nullptr)) {
+                    break;
+                }
+                if (available == 0) {
+                    Sleep(5);
+                    continue;
+                }
+                std::vector<std::uint8_t> frame;
+                if (ReadFrame(pipe, inputEvent, stopEvent_, &frame) !=
+                    IoOutcome::Ok) {
+                    break;
+                }
+                Message message;
+                if (!DecodeMessage(frame.data(), frame.size(), &message)) break;
+                if (message.command == Command::SessionInput) {
+                    std::vector<std::uint8_t> bytes;
+                    if (message.arguments.empty() ||
+                        !Base64Decode(message.arguments[0], &bytes)) {
+                        break;
+                    }
+                    std::size_t offset = 0;
+                    bool writeOk = true;
+                    while (offset < bytes.size()) {
+                        DWORD written = 0;
+                        const DWORD chunk = static_cast<DWORD>(std::min<
+                            std::size_t>(bytes.size() - offset, 8192));
+                        if (!WriteFile(childInputWrite, bytes.data() + offset,
+                                       chunk, &written, nullptr) ||
+                            written == 0) {
+                            writeOk = false;
+                            break;
+                        }
+                        offset += written;
+                    }
+                    if (!writeOk) break;
+                } else if (message.command == Command::SessionEof) {
+                    if (stdinOpen) {
+                        CloseHandle(childInputWrite);
+                        childInputWrite = nullptr;
+                        stdinOpen = false;
+                    }
+                } else if (message.command == Command::SessionCancel) {
+                    TerminateProcess(process.hProcess, 1);
+                    break;
+                }
+            }
+            if (stdinOpen && childInputWrite) {
+                CloseHandle(childInputWrite);
+                childInputWrite = nullptr;
+            }
+            if (!sessionDone.load() && !IsStopping()) {
+                TerminateProcess(process.hProcess, 1);
+            }
+        });
+
+        Message started;
+        started.command = Command::SessionStarted;
+        started.arguments = {std::to_wstring(process.dwProcessId),
+                             std::to_wstring(taskId), privilegeName};
+        std::vector<std::uint8_t> startedFrame;
+        if (EncodeMessage(started, &startedFrame)) {
+            std::lock_guard<std::mutex> lock(writeMutex);
+            WriteFrame(pipe, event, stopEvent_, startedFrame);
+        }
+
+        const HANDLE waits[] = {process.hProcess, stopEvent_};
+        const DWORD wait =
+            WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+        sessionDone.store(true);
+        if (wait == WAIT_OBJECT_0 + 1) {
+            TerminateProcess(process.hProcess, 1);
+            WaitForSingleObject(process.hProcess, 5000);
+        }
+        if (inputThread.joinable()) {
+            if (inputEvent) CancelSynchronousIo(inputThread.native_handle());
+            inputThread.join();
+        }
+        if (stdoutThread.joinable()) stdoutThread.join();
+        if (stderrThread.joinable()) stderrThread.join();
+        DWORD exitCode = static_cast<DWORD>(-1);
+        GetExitCodeProcess(process.hProcess, &exitCode);
+        UnregisterTask(taskId);
+        CloseHandle(process.hProcess);
+        closePair(&childOutputRead, &childErrorRead);
+        if (inputEvent) CloseHandle(inputEvent);
+
+        Reply finalReply;
+        finalReply.pid = process.dwProcessId;
+        finalReply.taskId = taskId;
+        finalReply.exitCode = exitCode;
+        finalReply.privilege = privilegeName;
+        const AuditOutcome outcome =
+            exitCode == 0 ? AuditOutcome::Success : AuditOutcome::Failure;
+        finalReply.ok = exitCode == 0;
+        finalReply.code =
+            exitCode == 0 ? L"OK" : L"PROCESS_EXIT_NONZERO";
+        finalReply.message =
+            exitCode == 0 ? L"交互任务执行成功"
+                          : L"交互任务退出码 " + std::to_wstring(exitCode);
+        audit_.Record(clientPid, clientImage, L"RunInteractive", commandLine,
+                      outcome, L"退出码 " + std::to_wstring(exitCode),
+                      privilegeName, callerImage);
+        sendFinal(finalReply);
     }
 
     Reply HandlePing(DWORD clientPid, const std::wstring& clientImage,
@@ -1008,8 +1347,18 @@ private:
             while (std::getline(flags, flag, L',')) {
                 if (flag == L"capture") {
                     options.capture = true;
-                } else if (flag == L"console") {
-                    options.console = true;
+                } else if (flag == L"window" || flag == L"console") {
+                    options.visibleWindow = true;
+                } else if (flag.rfind(L"encoding=", 0) == 0) {
+                    if (!ParseTextEncoding(flag.substr(9),
+                                           &options.encoding)) {
+                        const std::wstring detail =
+                            L"未知输出编码：" + flag.substr(9);
+                        audit_.Record(clientPid, clientImage, L"RunProcess",
+                                      arguments[3], AuditOutcome::Denied,
+                                      detail, privilegeName, callerImage);
+                        return ErrorReply(L"INVALID_ENCODING", detail);
+                    }
                 } else if (!flag.empty()) {
                     const std::wstring detail = L"未知运行标志：" + flag;
                     audit_.Record(clientPid, clientImage, L"RunProcess",
@@ -1045,13 +1394,13 @@ private:
                           callerImage);
             return ErrorReply(L"CAPTURE_DENIED", detail);
         }
-        if (options.console && !policy.allowConsole) {
+        if (options.visibleWindow && !policy.allowWindow) {
             const std::wstring detail =
-                L"持久策略禁止弹出控制台；需在设置页启用 AllowConsole";
+                L"持久策略禁止自然窗口启动类；需在设置页启用 AllowWindow";
             audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
                           AuditOutcome::Denied, detail, privilegeName,
                           callerImage);
-            return ErrorReply(L"CONSOLE_DENIED", detail);
+            return ErrorReply(L"WINDOW_MODE_DENIED", detail);
         }
         if (commandLine.empty() || commandLine.size() >= 32767) {
             audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
@@ -1083,7 +1432,8 @@ private:
                 PrivilegeDisplayName(privilege) + L"\n工作目录：" +
                 workingDirectory + L"\n输出捕获：" +
                 (options.capture ? L"是（经 cmd.exe）" : L"否") +
-                L"\n控制台：" + (options.console ? L"新窗口" : L"隐藏") +
+                L"\n启动窗口类：" +
+                (options.visibleWindow ? L"auto（自然）" : L"hidden") +
                 L"\n\n命令：\n" + commandLine +
                 L"\n\n确认允许执行吗？";
             if (!RequestConfirmation(L"ZBroker 命令执行确认", prompt)) {
@@ -1129,7 +1479,7 @@ private:
         std::wstring launchError;
         if (!LaunchProcessWithPrivilege(
                 privilege, launchCommand, workingDirectory, &process,
-                &launchError, options.console)) {
+                &launchError, options.visibleWindow)) {
             DiscardCapture(&capture);
             const std::wstring detail =
                 std::wstring(PrivilegeDisplayName(privilege)) +
@@ -1182,7 +1532,7 @@ private:
             reply.pid = process.dwProcessId;
             reply.taskId = taskId;
             reply.privilege = privilegeName;
-            FinishCapture(&capture, &reply);
+            FinishCapture(&capture, &reply, options.encoding);
             return reply;
         }
         if (wait == WAIT_TIMEOUT) {
@@ -1200,7 +1550,7 @@ private:
             reply.pid = process.dwProcessId;
             reply.taskId = taskId;
             reply.privilege = privilegeName;
-            FinishCapture(&capture, &reply);
+            FinishCapture(&capture, &reply, options.encoding);
             return reply;
         }
 
@@ -1220,7 +1570,7 @@ private:
             Reply reply = ErrorReply(L"WAIT_FAILED", detail);
             reply.taskId = taskId;
             reply.privilege = privilegeName;
-            FinishCapture(&capture, &reply);
+            FinishCapture(&capture, &reply, options.encoding);
             return reply;
         }
 
@@ -1245,7 +1595,7 @@ private:
                           L"退出码 " + std::to_wstring(exitCode),
                           privilegeName, callerImage);
         }
-        FinishCapture(&capture, &reply);
+        FinishCapture(&capture, &reply, options.encoding);
         return reply;
     }
 

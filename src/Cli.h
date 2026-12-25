@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include "Privilege.h"
+#include "TextCodec.h"
 
 #include <cstdint>
 #include <string>
@@ -25,7 +26,9 @@ struct ParsedCommand {
     PrivilegeLevel privilege = PrivilegeLevel::Admin;
     std::wstring instanceId;
     bool captureOutput = false;
-    bool console = false;
+    bool visibleWindow = false;
+    bool interactive = false;
+    TextEncoding encoding = TextEncoding::Raw;
     bool hideServiceConsole = false;
 };
 

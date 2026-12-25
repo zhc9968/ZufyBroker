@@ -140,7 +140,9 @@ bool LoadPolicy(SecurityPolicy* policy, std::wstring* error) {
         ReadBool(key, L"ConfirmTrustedInstaller", true);
     loaded.confirmKill = ReadBool(key, L"ConfirmKill", false);
     loaded.allowCapture = ReadBool(key, L"AllowCapture", true);
-    loaded.allowConsole = ReadBool(key, L"AllowConsole", false);
+    loaded.allowWindow =
+        ReadBool(key, L"AllowWindow",
+                 ReadBool(key, L"AllowConsole", false));
     loaded.allowSuspend = ReadBool(key, L"AllowSuspend", true);
     loaded.callerMode =
         static_cast<CallerListMode>(ReadMode(key));
@@ -176,7 +178,8 @@ bool SavePolicy(const SecurityPolicy& policy, std::wstring* error) {
          ok;
     ok = WriteDword(key, L"ConfirmKill", policy.confirmKill, error) && ok;
     ok = WriteDword(key, L"AllowCapture", policy.allowCapture, error) && ok;
-    ok = WriteDword(key, L"AllowConsole", policy.allowConsole, error) && ok;
+    ok = WriteDword(key, L"AllowWindow", policy.allowWindow, error) && ok;
+    ok = WriteDword(key, L"AllowConsole", policy.allowWindow, error) && ok;
     ok = WriteDword(key, L"AllowSuspend", policy.allowSuspend, error) && ok;
     ok = WriteDword(key, L"CallerMode",
                     static_cast<DWORD>(policy.callerMode), error) &&

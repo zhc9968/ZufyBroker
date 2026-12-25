@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -258,8 +260,17 @@ void TestCommandLineParser() {
         {L"run", L"--capture", L"--console", L"--as=standard", L"--",
          L"cmd.exe /c echo hello"},
         &parsed, &error));
-    CHECK(parsed.captureOutput && parsed.console);
+    CHECK(parsed.captureOutput && parsed.visibleWindow);
     CHECK(parsed.privilege == PrivilegeLevel::Standard);
+    CHECK(ParseCommandLine(
+        {L"run", L"--interactive", L"--window=auto", L"--encoding=gbk",
+         L"--as=standard", L"--", L"tool.exe"},
+        &parsed, &error));
+    CHECK(parsed.interactive && parsed.visibleWindow);
+    CHECK(parsed.encoding == TextEncoding::Gbk);
+    CHECK(ParseCommandLine(
+        {L"run", L"--window=hidden", L"--", L"cmd.exe"}, &parsed, &error));
+    CHECK(!parsed.visibleWindow);
     CHECK(!ParseCommandLine(
         {L"run", L"--as=system", L"--", L"cmd.exe"}, &parsed, &error));
     CHECK(ParseCommandLine(
@@ -325,6 +336,25 @@ void TestTextUtilities() {
     CHECK(zb::FileNameOf(L"C:\\alpha\\beta.exe") == L"beta.exe");
     CHECK(zb::FileNameOf(L"plain.exe") == L"plain.exe");
     CHECK(zb::WideToUtf8(L"中文") == std::string("\xE4\xB8\xAD\xE6\x96\x87"));
+
+    const std::vector<std::uint8_t> raw = {0x00, 0x01, 0xFE, 0x7F, 'A'};
+    const std::wstring encoded = zb::Base64Encode(raw);
+    std::vector<std::uint8_t> decoded;
+    CHECK(zb::Base64Decode(encoded, &decoded));
+    CHECK(decoded == raw);
+    CHECK(!zb::Base64Decode(L"bad!", &decoded));
+    zb::TextEncoding encoding{};
+    CHECK(zb::ParseTextEncoding(L"utf-8", &encoding) &&
+          encoding == zb::TextEncoding::Utf8);
+    CHECK(zb::ParseTextEncoding(L"cp936", &encoding) &&
+          encoding == zb::TextEncoding::Gbk);
+    const std::wstring sample = L"中文ABC";
+    for (const zb::TextEncoding testEncoding :
+         {zb::TextEncoding::Utf8, zb::TextEncoding::Gbk,
+          zb::TextEncoding::Utf16LE}) {
+        CHECK(zb::DecodeTextBytes(zb::EncodeText(sample, testEncoding),
+                                  testEncoding) == sample);
+    }
 
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     std::wstring error;
@@ -507,14 +537,50 @@ void TestServiceIntegration() {
         CHECK(reply.stdoutText.find(L"capture-out") != std::wstring::npos);
         CHECK(reply.stderrText.find(L"capture-err") != std::wstring::npos);
 
+        std::mutex interactiveMutex;
+        std::vector<std::uint8_t> interactiveOutput;
+        BrokerInteractiveSession interactive;
+        RunOptions interactiveOptions;
+        interactiveOptions.interactive = true;
+        interactiveOptions.encoding = TextEncoding::Utf8;
+        CHECK(interactive.Start(
+            L"findstr.exe \"^\"", PrivilegeLevel::Admin, interactiveOptions,
+            [&](bool stderrStream, const std::vector<std::uint8_t>& bytes) {
+                if (stderrStream) return;
+                std::lock_guard<std::mutex> lock(interactiveMutex);
+                interactiveOutput.insert(interactiveOutput.end(), bytes.begin(),
+                                         bytes.end());
+            }));
+        const std::string secretInput = "interactive-secret-value\r\n";
+        CHECK(interactive.SendInput(std::vector<std::uint8_t>(
+            secretInput.begin(), secretInput.end())));
+        interactive.CloseInput();
+        CHECK(interactive.Wait(5000));
+        std::wstring interactiveError;
+        const Reply interactiveReply = interactive.Result(&interactiveError);
+        CHECK(interactiveError.empty());
+        CHECK(interactiveReply.ok);
+        const std::string interactiveText(interactiveOutput.begin(),
+                                          interactiveOutput.end());
+        CHECK(interactiveText.find("interactive-secret-value") !=
+              std::string::npos);
+        {
+            std::ifstream auditFile(auditPath, std::ios::binary);
+            const std::string auditText(
+                (std::istreambuf_iterator<char>(auditFile)),
+                std::istreambuf_iterator<char>());
+            CHECK(auditText.find("interactive-secret-value") ==
+                  std::string::npos);
+        }
+
         reply = {};
         RunOptions consoleOptions;
-        consoleOptions.console = true;
+        consoleOptions.visibleWindow = true;
         CHECK(RunProcessViaBroker(
             L"cmd.exe /d /c exit 0", PrivilegeLevel::Admin, consoleOptions,
             &reply, &error));
         CHECK(!reply.ok);
-        CHECK(reply.code == L"CONSOLE_DENIED");
+        CHECK(reply.code == L"WINDOW_MODE_DENIED");
 
         STARTUPINFOW startup{sizeof(startup)};
         PROCESS_INFORMATION child{};

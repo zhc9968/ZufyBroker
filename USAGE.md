@@ -18,8 +18,8 @@ ZBroker.exe
 
 | 资源 | 默认实例 | standby 实例 |
 | --- | --- | --- |
-| 管道 | `\\.\pipe\ZBroker.Service.v4` | `\\.\pipe\ZBroker.Service.standby.v4` |
-| 单例 | `Local\ZBroker.Service.Singleton.v4` | `Local\ZBroker.Service.Singleton.standby.v4` |
+| 管道 | `\\.\pipe\ZBroker.Service.v5` | `\\.\pipe\ZBroker.Service.standby.v5` |
+| 单例 | `Local\ZBroker.Service.Singleton.v5` | `Local\ZBroker.Service.Singleton.standby.v5` |
 | 令牌 | `HKCU\Software\ZBroker\Token` | `HKCU\Software\ZBroker\Instances\standby\Token` |
 | 审计 | `%LOCALAPPDATA%\ZBroker\broker-audit.log` | `%LOCALAPPDATA%\ZBroker\instances\standby\broker-audit.log` |
 
@@ -72,7 +72,7 @@ Copy-Item .\tmp_fast\no-kill-时间戳\ZBroker.exe .\standby\ZBroker.exe
 .\ZBroker.exe status
 ```
 
-验证管道、protocol 4、客户端同路径认证和共享令牌。`pid` 字段是管理员服务
+验证管道、protocol 5、客户端同路径认证和共享令牌。`pid` 字段是管理员服务
 进程 ID，不是调用方 PID。
 
 ### `kill`
@@ -129,7 +129,8 @@ TI 档位遵守保守的服务策略：
 .\ZBroker.exe run --as=guest -- 'cmd.exe /d /c exit 0'
 .\ZBroker.exe run --as=trustedinstaller -- 'whoami.exe /user'
 .\ZBroker.exe run --as=guest --capture -- 'echo hello& whoami /groups'
-.\ZBroker.exe run --as=standard --console -- 'cmd.exe /d /c echo visible'
+.\ZBroker.exe run --as=standard --window=auto -- 'cmd.exe /d /c echo visible'
+.\ZBroker.exe run --interactive --as=standard --encoding=utf8 -- 'tool.exe --password-stdin'
 ```
 
 也可以传多个参数，客户端会按 Windows 命令行规则加引号并用空格连接：
@@ -149,8 +150,12 @@ TI 档位遵守保守的服务策略：
 - `--capture` 是单次显式选项：服务经 `cmd.exe /d /s /c` 分组命令并把
   stdout/stderr 重定向到 Low 完整性临时文件，最多各返回 8000 字符，随后删除。
   它不改变默认 run 的无 shell 语义。
-- `--console` 只表达“申请新控制台”；只有持久策略 `AllowConsole=1` 才使用
-  `CREATE_NEW_CONSOLE`，否则返回 `CONSOLE_DENIED`。
+- `--window=hidden` 是默认启动类，只添加 `CREATE_NO_WINDOW`；控制台程序不显示
+  控制台，GUI 程序仍自行决定是否显示窗口。
+- `--window=auto` 不添加 `CREATE_NO_WINDOW`，也不强制 `CREATE_NEW_CONSOLE`。
+  控制台程序按自然启动类获得控制台窗口（类似 Win+R），GUI/后台程序自行决定。
+  受持久策略 `AllowWindow=1` 约束，否则返回 `WINDOW_MODE_DENIED`。
+- `--console` 是 `auto` 的旧兼容别名，不再强制新开控制台。
 - 工作目录取客户端提交请求时的当前目录；环境变量继承管理员服务启动时的环境。
 - 不捕获 stdout/stderr，需要输出时在命令内重定向。
 - 子进程 `CREATE_NO_WINDOW` 启动，不继承客户端标准句柄。
@@ -166,6 +171,20 @@ TI 档位遵守保守的服务策略：
 ```json
 {"ok":true,"code":"STILL_RUNNING","message":"子进程已启动，120 秒内未退出","pid":4321,"privilege":"admin"}
 ```
+
+### 长连接交互会话
+
+```powershell
+$env:APP_SECRET | .\ZBroker.exe run --interactive --as=standard `
+  --encoding=utf8 -- 'app.exe --password-stdin'
+```
+
+- 客户端进程会一直存活到子进程退出，stdin/stdout/stderr 以原始字节分块双向中转。
+- 敏感内容只在 stdin 管道经过；命令行、任务目标与审计日志都看不到 stdin 正文。
+- `--encoding` 可取 `raw|utf8|gbk|oem|ansi|utf16le|auto`。CLI 重定向管道默认建议
+  `raw`，由两端程序自行约定；真实控制台可按所选代码页设置 Console CP。
+- 会话自动出现在任务管理页，可按单进程或进程树终止、挂起、恢复。
+- `--interactive` 与 UI 输出中转受 `AllowCapture` 持久策略控制。
 
 ### `help` / `version`
 
@@ -190,26 +209,27 @@ TI 档位遵守保守的服务策略：
 - **服务概览**：统计卡片、最近审计请求与日志操作。
 - **运行命令**：选择四档权限之一、输入原始命令行与工作目录，在后台提交给
   同一个客户端管道。默认选中“标准用户”，避免窗口里无意以管理员执行。
-  页面还提供“捕获 stdout/stderr”和“弹出控制台”两个单次开关。
+  页面整体可滚动，运行区使用可拖动 SplitView，左右最小宽度 330/380 DIP。
 - **任务管理**：列出正在运行的任务，可选择“包含子进程树”，执行终止、挂起、
   恢复；每 400ms 刷新。挂起/恢复使用 ntdll 的 `NtSuspendProcess` /
   `NtResumeProcess`，受 `AllowSuspend` 策略约束。
 - **安全设置**：修改持久策略、调用者名单并保存/重新加载。策略保存在当前实例
   独立的 HKLM 键；窗口自身不受调用者名单限制。
 
-运行页不会把普通命令隐式交给 shell，也不捕获子进程 stdout/stderr；执行记录
-显示所选权限、PID、退出码、结果码、消息与审计摘要。需要正文输出时请在命令
-中重定向到文件，或勾选单次“捕获 stdout/stderr”。运行页提交期间可以继续
-切页或操作窗口，结果由 UI 定时轮询取回，不阻塞界面线程。
+运行页使用长连接交互会话。左栏“应用执行记录”只显示权限、PID、任务、退出码、
+结果和审计摘要；右栏是单一可编辑 STDIO 终端，stdout/stderr 实时回填，用户可
+直接在文本末尾输入一行并点击 `➤` 图标发送 STDIN（自动追加换行），`EOF` 关闭
+子进程输入。右侧编码下拉框决定输入编码与输出解码。敏感输入不会进入左侧记录。
 
 ## 持久策略与单次参数
 
-单次参数只影响当前 `run`：`--as`、`--capture`、`--console`、命令行与工作目录。
+单次参数只影响当前 `run`：`--as`、`--capture`、`--interactive`、
+`--window=hidden|auto`、`--encoding`、命令行与工作目录。
 持久策略由安全设置页写入 HKLM，普通 CLI 参数不能覆盖：
 
 - `AllowAdmin/AllowStandard/AllowGuest/AllowTrustedInstaller`
 - `ConfirmRun/ConfirmTrustedInstaller/ConfirmKill`
-- `AllowCapture/AllowConsole/AllowSuspend`
+- `AllowCapture/AllowWindow/AllowSuspend`
 - `CallerMode=off|whitelist|blacklist` 与 `CallerList`
 
 外部高权限请求需要确认时会弹出 ZufyUI 模态框；窗口运行页的 Run 点击本身
@@ -274,7 +294,7 @@ PID 与审计日志确认状态。
 ### 管理员服务未运行
 
 先运行 `ZBroker.exe ensure`。若已有旧版托盘服务，请先从旧托盘退出；
-2.3.0 使用独立管道与 protocol 4，并会轮换当前实例自己的 HKCU 令牌。
+2.4.0 使用独立管道与 protocol 5，并会轮换当前实例自己的 HKCU 令牌。
 
 ### 认证失败 / 客户端未获授权
 

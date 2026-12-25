@@ -4,6 +4,8 @@
 #include "Protocol.h"
 
 #include <string>
+#include <functional>
+#include <memory>
 #include <vector>
 
 namespace zb {
@@ -24,5 +26,36 @@ bool RunProcessViaBroker(const std::wstring& commandLine,
                          PrivilegeLevel privilege, const RunOptions& options,
                          Reply* reply, std::wstring* error = nullptr,
                          const std::wstring& workingDirectory = {});
+
+class BrokerInteractiveSession {
+public:
+    using OutputHandler =
+        std::function<void(bool stderrStream,
+                           const std::vector<std::uint8_t>& bytes)>;
+
+    BrokerInteractiveSession();
+    ~BrokerInteractiveSession();
+    BrokerInteractiveSession(const BrokerInteractiveSession&) = delete;
+    BrokerInteractiveSession& operator=(const BrokerInteractiveSession&) =
+        delete;
+
+    bool Start(const std::wstring& commandLine, PrivilegeLevel privilege,
+               const RunOptions& options, OutputHandler outputHandler,
+               std::wstring* error = nullptr,
+               const std::wstring& workingDirectory = {});
+    bool SendInput(const std::vector<std::uint8_t>& bytes);
+    void CloseInput();
+    bool Wait(unsigned long timeoutMs = 0xFFFFFFFFul);
+    bool IsActive() const;
+    Reply Result(std::wstring* error = nullptr) const;
+
+private:
+    class Impl;
+    std::shared_ptr<Impl> impl_;
+};
+
+int RunInteractiveCommand(const std::wstring& commandLine,
+                          PrivilegeLevel privilege, const RunOptions& options,
+                          TextEncoding consoleEncoding);
 
 }  // namespace zb

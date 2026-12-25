@@ -22,7 +22,7 @@ struct SecurityPolicy {
     bool confirmKill = false;
 
     bool allowCapture = true;
-    bool allowConsole = false;
+    bool allowWindow = false;
     bool allowSuspend = true;
 
     CallerListMode callerMode = CallerListMode::Off;

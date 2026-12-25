@@ -33,7 +33,7 @@ std::uint32_t GetU32(const std::uint8_t* source) {
 
 bool IsKnownCommand(std::uint32_t value) {
     return value >= static_cast<std::uint32_t>(Command::Ping) &&
-           value <= static_cast<std::uint32_t>(Command::RunProcess);
+           value <= static_cast<std::uint32_t>(Command::SessionCancel);
 }
 
 bool EncodeFields(std::uint32_t command,
@@ -97,7 +97,7 @@ InstanceConfig BuildInstanceConfig(const std::wstring& id) {
     const std::wstring baseRegistry = L"Software\\ZBroker";
     const std::wstring baseSingleton = L"ZBroker.Service.Singleton";
 #endif
-    const std::wstring suffix = id.empty() ? L"v4" : id + L".v4";
+    const std::wstring suffix = id.empty() ? L"v5" : id + L".v5";
     config.pipeName = L"\\\\.\\pipe\\" + basePipe + L"." + suffix;
     config.registryKey = id.empty()
                              ? baseRegistry
@@ -159,6 +159,13 @@ const wchar_t* CommandName(Command command) {
         case Command::Ping: return L"Ping";
         case Command::KillProcess: return L"KillProcess";
         case Command::RunProcess: return L"RunProcess";
+        case Command::RunInteractive: return L"RunInteractive";
+        case Command::SessionStarted: return L"SessionStarted";
+        case Command::SessionInput: return L"SessionInput";
+        case Command::SessionOutput: return L"SessionOutput";
+        case Command::SessionError: return L"SessionError";
+        case Command::SessionEof: return L"SessionEof";
+        case Command::SessionCancel: return L"SessionCancel";
         default: return L"Unknown";
     }
 }

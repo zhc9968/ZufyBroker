@@ -19,6 +19,7 @@ $sourceList = @(
     'src\Cli.cpp',
     'src\Audit.cpp',
     'src\Security.cpp',
+    'src\TextCodec.cpp',
     'src\BrokerService.cpp',
     'src\BrokerClient.cpp'
 )

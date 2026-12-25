@@ -53,7 +53,7 @@ Copy-Item .\tmp_fast\no-kill-时间戳\ZBroker.exe .\standby\ZBroker.exe
 - **单文件双角色**：无参数或 `serve` 启动管理员托盘服务；`ensure`、`ping`、
   `kill`、`run` 作为客户端。旧的 `--client <命令>` 形式继续接受。
 - **协议白名单**：消息只有 `Ping`、`KillProcess`、`RunProcess` 三类，使用带
-  魔数、版本、精确长度和 64 KiB 上限的 protocol 4 帧；响应包含权限、任务 ID
+  魔数、版本、精确长度和 64 KiB 上限的 protocol 5 帧；响应包含权限、任务 ID
   和可选的有界 stdout/stderr。
 - **四档权限层**：`admin`（旧调用默认）、`trustedinstaller`、`standard`、
   `guest`。每次响应和审计都会带实际选择的 `privilege`。
@@ -81,6 +81,9 @@ Copy-Item .\tmp_fast\no-kill-时间戳\ZBroker.exe .\standby\ZBroker.exe
   stdout/stderr 捕获、新控制台、NT 挂起/恢复及调用者父进程黑/白名单。
 - **任务管理页**：实时列出运行中任务，可选择单进程或子进程树进行终止、挂起、
   恢复。挂起/恢复调用 ntdll 的 `NtSuspendProcess` / `NtResumeProcess`。
+- **长连接 STDIO 会话**：`run --interactive` 保持客户端进程存活，原始字节经
+  Base64 帧双向中转 stdin/stdout/stderr；敏感参数只在 stdin 传输，不进入
+  命令行与审计。UI 右栏是可编辑终端和发送图标，左栏是应用执行记录。
 - **ZufyUI 模态确认**：确认框复用 ZufyUI MessageBox；主窗口和确认框均关闭 UIA。
 - **新版 ZufyUI**：托盘与请求表格使用 `third_party/ZufyUI` 中固定的正式发布
   快照，不使用旧版单个巨型兼容头。
@@ -111,8 +114,8 @@ powershell -ExecutionPolicy Bypass -File tools\run_tests.ps1
 
 ## 版本与升级
 
-当前版本为 2.3.0，默认实例使用 `ZBroker.Service.v4` 管道和 protocol 4。
-`--instance=standby` 使用 `ZBroker.Service.standby.v4`、独立单例、独立令牌
+当前版本为 2.4.0，默认实例使用 `ZBroker.Service.v5` 管道和 protocol 5。
+`--instance=standby` 使用 `ZBroker.Service.standby.v5`、独立单例、独立令牌
 和独立审计目录。
 它与 2.0.x 及更早版本的管道协议不兼容。升级前先从旧托盘菜单退出旧服务；
 不要同时保留两个版本的托盘服务。

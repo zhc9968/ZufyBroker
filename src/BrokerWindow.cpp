@@ -63,17 +63,18 @@ std::wstring CurrentDirectory() {
 
 struct RunUiState {
     std::mutex mutex;
-    bool done = false;
-    bool invoked = false;
-    Reply reply;
-    std::wstring error;
     std::wstring command;
     std::wstring directory;
     std::wstring privilege;
     std::wstring displayName;
     std::wstring startedAt;
-    bool capture = false;
-    bool console = false;
+    bool visibleWindow = false;
+    TextEncoding encoding = TextEncoding::Utf8;
+    std::shared_ptr<BrokerInteractiveSession> session;
+    std::mutex ioMutex;
+    std::vector<std::uint8_t> stdoutBytes;
+    std::vector<std::uint8_t> stderrBytes;
+    bool outputTruncated = false;
 };
 
 }  // namespace
@@ -333,8 +334,17 @@ private:
         auto page = std::make_shared<ColumnBox>();
         page->SetFillWidth(true);
         page->SetFillHeight(true);
-        page->SetSpacing(12.0f);
-        page->SetMargin(Thickness(4.0f, 8.0f, 4.0f, 0.0f));
+        auto pageScroll = std::make_shared<ScrollViewer>();
+        pageScroll->SetFillWidth(true);
+        pageScroll->SetFillHeight(true);
+        pageScroll->SetVerticalScrollEnabled(true);
+        pageScroll->SetContentMargin(Thickness(0.0f, 0.0f, 8.0f, 0.0f));
+        auto content = std::make_shared<ColumnBox>();
+        content->SetFillWidth(true);
+        content->SetSpacing(12.0f);
+        content->SetMargin(Thickness(4.0f, 8.0f, 4.0f, 0.0f));
+        pageScroll->SetContent(content);
+        page->AddChild(pageScroll);
 
         auto intro = std::make_shared<Card>();
         intro->SetFillWidth(true);
@@ -346,13 +356,13 @@ private:
         title->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD);
         introColumn->AddChild(title);
         auto description = std::make_shared<Label>(
-            L"每次执行都必须选择权限层。窗口只提交原始命令行，不隐式套 shell，"
-            L"也不捕获 stdout/stderr；需要正文输出时请自行重定向到文件。");
+            L"每次执行选择权限层与编码，并通过长连接实时中转 stdin/stdout/stderr。"
+            L"敏感参数只经 STDIO 输入，不会进入命令行和审计。页面可滚动。");
         description->SetFontSize(13.0f);
         description->SetTextOverflow(Label::TextOverflow::Wrap);
         introColumn->AddChild(description);
         intro->SetContent(introColumn);
-        page->AddChild(intro);
+        content->AddChild(intro);
 
         auto editorCard = std::make_shared<Card>();
         editorCard->SetFillWidth(true);
@@ -437,32 +447,12 @@ private:
             if (runOutput_) runOutput_->Clear();
         });
         actions->AddChild(clear);
-        runCapture_ = std::make_shared<ToggleSwitch>(false);
-        runCapture_->SetSize(50.0f, 24.0f);
-        runCapture_->SetToolTip(
-            L"显式经 cmd.exe 执行并返回有界 stdout/stderr；受 AllowCapture 策略约束");
-        auto captureOption = std::make_shared<RowBox>();
-        captureOption->SetSpacing(6.0f);
-        captureOption->SetCrossAlign(LayoutAlignment::Center);
-        captureOption->AddChild(runCapture_);
-        auto captureLabel = std::make_shared<Label>(L"捕获 stdout/stderr");
-        captureLabel->SetToolTip(
-            L"显式经 cmd.exe 执行并返回有界 stdout/stderr；受 AllowCapture 策略约束");
-        captureOption->AddChild(captureLabel);
-        actions->AddChild(captureOption);
         runConsole_ = std::make_shared<ToggleSwitch>(false);
-        runConsole_->SetSize(50.0f, 24.0f);
+        runConsole_->SetSize(150.0f, 28.0f);
+        runConsole_->SetLabel(L"自然窗口模式");
         runConsole_->SetToolTip(
-            L"请求 CREATE_NEW_CONSOLE；仅 AllowConsole 策略启用时生效");
-        auto consoleOption = std::make_shared<RowBox>();
-        consoleOption->SetSpacing(6.0f);
-        consoleOption->SetCrossAlign(LayoutAlignment::Center);
-        consoleOption->AddChild(runConsole_);
-        auto consoleLabel = std::make_shared<Label>(L"弹出控制台");
-        consoleLabel->SetToolTip(
-            L"请求 CREATE_NEW_CONSOLE；仅 AllowConsole 策略启用时生效");
-        consoleOption->AddChild(consoleLabel);
-        actions->AddChild(consoleOption);
+            L"auto：不强制新控制台，按系统自然启动类决定是否显示窗口；受 AllowWindow 约束");
+        actions->AddChild(runConsole_);
         runStatusLabel_ = std::make_shared<Label>(
             L"选择权限并输入命令。默认选中标准用户。");
         runStatusLabel_->SetFillWidth(true);
@@ -471,31 +461,119 @@ private:
         actions->AddChild(runStatusLabel_);
         editorColumn->AddChild(actions);
         editorCard->SetContent(editorColumn);
-        page->AddChild(editorCard);
+        content->AddChild(editorCard);
 
+        auto split = std::make_shared<SplitView>();
+        split->SetHeight(390.0f);
+        split->SetOrientation(SplitView::Orientation::Vertical);
+        split->SetSplitRatio(0.50f);
+        split->SetSplitterWidth(8.0f);
+        split->SetMinFirst(330.0f);
+        split->SetMinSecond(380.0f);
+        split->SetCollapseEnabled(false);
+        split->SetAutoCollapseOnInsufficientSpace(false);
+
+        auto leftColumn = std::make_shared<ColumnBox>();
+        leftColumn->SetFillWidth(true);
+        leftColumn->SetFillHeight(true);
+        leftColumn->SetSpacing(6.0f);
         auto outputTitle = std::make_shared<RowBox>();
         outputTitle->SetSpacing(8.0f);
-        auto outputLabel = std::make_shared<Label>(L"执行记录");
-        outputLabel->SetFontSize(17.0f);
+        auto outputLabel = std::make_shared<Label>(L"应用执行记录");
+        outputLabel->SetFontSize(16.0f);
         outputLabel->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD);
         outputTitle->AddChild(outputLabel);
         auto outputSpacer = std::make_shared<Label>(L"");
         outputSpacer->SetFillWidth(true);
         outputTitle->AddChild(outputSpacer);
         auto outputHint = std::make_shared<Label>(
-            L"显示权限、PID、退出码、结果与审计摘要");
-        outputHint->SetFontSize(12.0f);
+            L"权限 / PID / 任务 / 退出码 / 审计摘要");
+        outputHint->SetFontSize(11.5f);
         outputTitle->AddChild(outputHint);
-        page->AddChild(outputTitle);
-
+        leftColumn->AddChild(outputTitle);
         runOutput_ = std::make_shared<TextEdit>();
         runOutput_->SetFillWidth(true);
         runOutput_->SetFillHeight(true);
         runOutput_->SetReadOnly(true);
         runOutput_->SetShowLineNumbers(false);
         runOutput_->SetWrapMode(TextEdit::WrapMode::WidgetWidth);
-        runOutput_->SetPlaceholder(L"命令执行结果将显示在这里");
-        page->AddChild(runOutput_);
+        runOutput_->SetPlaceholder(L"应用执行状态将显示在这里");
+        leftColumn->AddChild(runOutput_);
+
+        auto rightColumn = std::make_shared<ColumnBox>();
+        rightColumn->SetFillWidth(true);
+        rightColumn->SetFillHeight(true);
+        rightColumn->SetSpacing(6.0f);
+        auto ioHeader = std::make_shared<RowBox>();
+        ioHeader->SetSpacing(8.0f);
+        auto ioTitle = std::make_shared<Label>(L"STDIO 交互输出");
+        ioTitle->SetFontSize(16.0f);
+        ioTitle->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        ioHeader->AddChild(ioTitle);
+        auto ioSpacer = std::make_shared<Label>(L"");
+        ioSpacer->SetFillWidth(true);
+        ioHeader->AddChild(ioSpacer);
+        auto encodingLabel = std::make_shared<Label>(L"编码");
+        encodingLabel->SetFontSize(12.0f);
+        ioHeader->AddChild(encodingLabel);
+        runEncoding_ = std::make_shared<ComboBox>();
+        runEncoding_->SetWidth(142.0f);
+        runEncoding_->SetHeight(30.0f);
+        runEncoding_->SetHorizontalStretchWeight(0.0f);
+        for (const TextEncoding encoding :
+             {TextEncoding::Utf8, TextEncoding::Gbk, TextEncoding::Oem,
+              TextEncoding::Ansi, TextEncoding::Utf16LE}) {
+            runEncoding_->AddItem(TextEncodingDisplayName(encoding));
+        }
+        runEncoding_->SetSelectedIndex(0);
+        ioHeader->AddChild(runEncoding_);
+        rightColumn->AddChild(ioHeader);
+        runIoOutput_ = std::make_shared<TextEdit>();
+        runIoOutput_->SetFillWidth(true);
+        runIoOutput_->SetFillHeight(true);
+        runIoOutput_->SetShowLineNumbers(false);
+        runIoOutput_->SetWrapMode(TextEdit::WrapMode::WidgetWidth);
+        runIoOutput_->SetPlaceholder(
+            L"终端：stdout/stderr 实时显示；可直接在本框末尾输入 STDIN，点击右侧发送");
+        runIoOutput_->TextChanged.connect(
+            [this](const std::wstring& value) {
+                if (syncingTerminal_) return;
+                if (value.rfind(terminalTranscript_, 0) == 0) {
+                    terminalDraft_ = value.substr(terminalTranscript_.size());
+                } else {
+                    terminalTranscript_ = value;
+                    terminalDraft_.clear();
+                }
+            });
+        rightColumn->AddChild(runIoOutput_);
+        auto ioActions = std::make_shared<RowBox>();
+        ioActions->SetSpacing(8.0f);
+        ioActions->SetHeight(30.0f);
+        runIoStatusLabel_ = std::make_shared<Label>(
+            L"在终端末尾直接输入一行，点击发送图标提交 STDIN");
+        runIoStatusLabel_->SetFillWidth(true);
+        runIoStatusLabel_->SetFontSize(11.5f);
+        runIoStatusLabel_->SetTextOverflow(Label::TextOverflow::Ellipsis);
+        ioActions->AddChild(runIoStatusLabel_);
+        auto sendInput = std::make_shared<Button>(L"➤");
+        sendInput->SetWidth(38.0f);
+        sendInput->SetHeight(28.0f);
+        sendInput->SetHorizontalStretchWeight(0.0f);
+        sendInput->SetToolTip(L"发送终端末尾当前一行（自动追加换行）");
+        sendInput->Clicked.connect([this] { SendUiStdin(false); });
+        ioActions->AddChild(sendInput);
+        auto sendEof = std::make_shared<Button>(L"EOF");
+        sendEof->SetWidth(46.0f);
+        sendEof->SetHeight(28.0f);
+        sendEof->SetHorizontalStretchWeight(0.0f);
+        sendEof->SetToolTip(L"关闭子进程 STDIN");
+        sendEof->Clicked.connect([this] { SendUiStdin(true); });
+        ioActions->AddChild(sendEof);
+        rightColumn->AddChild(ioActions);
+
+        split->SetFirst(leftColumn);
+        split->SetSecond(rightColumn);
+        content->AddChild(split);
         UpdatePrivilegeDescription();
         return page;
     }
@@ -534,67 +612,101 @@ private:
         state->privilege = PrivilegeWireName(level);
         state->displayName = PrivilegeDisplayName(level);
         state->startedAt = CurrentTimeText();
-        state->capture = runCapture_ && runCapture_->IsOn();
-        state->console = runConsole_ && runConsole_->IsOn();
+        state->visibleWindow = runConsole_ && runConsole_->IsOn();
+        const int encodingIndex =
+            std::clamp(runEncoding_ ? runEncoding_->GetSelectedIndex() : 0,
+                       0, 4);
+        static constexpr TextEncoding kEncodings[] = {
+            TextEncoding::Utf8, TextEncoding::Gbk, TextEncoding::Oem,
+            TextEncoding::Ansi, TextEncoding::Utf16LE};
+        state->encoding = kEncodings[encodingIndex];
+        state->session = std::make_shared<BrokerInteractiveSession>();
         runState_ = state;
         runBusy_ = true;
         runButton_->SetEnabled(false);
+        terminalTranscript_.clear();
+        terminalDraft_.clear();
+        if (runIoOutput_) {
+            syncingTerminal_ = true;
+            runIoOutput_->Clear();
+            syncingTerminal_ = false;
+        }
+        if (runIoStatusLabel_) {
+            runIoStatusLabel_->SetText(L"正在建立交互 STDIO 会话…");
+        }
         runStatusLabel_->SetText(L"正在以 " + state->displayName +
-                                 L" 权限执行，等待子进程退出…");
+                                 L" 权限运行交互任务…");
         runStatusLabel_->SetTextColor(Argb(255, 26, 111, 173));
         runOutput_->AppendPlainText(
             L"[" + state->startedAt + L"] [" + state->displayName + L"] " +
-            command + L"\n    工作目录：" + directory);
+            command + L"\n    工作目录：" + directory + L"\n    编码：" +
+            TextEncodingDisplayName(state->encoding));
         runOutput_->SetCursorPosition(
             static_cast<int>(runOutput_->GetText().size()));
 
-        std::thread([state, level] {
-            Reply reply;
-            std::wstring error;
-            RunOptions options;
-            options.capture = state->capture;
-            options.console = state->console;
-            const bool invoked = RunProcessViaBroker(
-                state->command, level, options, &reply, &error,
-                state->directory);
-            std::lock_guard<std::mutex> lock(state->mutex);
-            state->invoked = invoked;
-            state->reply = std::move(reply);
-            state->error = std::move(error);
-            state->done = true;
-        }).detach();
+        RunOptions options;
+        options.interactive = true;
+        options.visibleWindow = state->visibleWindow;
+        options.encoding = state->encoding;
+        std::wstring error;
+        auto weakState = std::weak_ptr<RunUiState>(state);
+        if (!state->session->Start(
+                command, level, options,
+                [weakState](bool stderrStream,
+                            const std::vector<std::uint8_t>& bytes) {
+                    auto current = weakState.lock();
+                    if (!current) return;
+                    std::lock_guard<std::mutex> lock(current->ioMutex);
+                    auto& target = stderrStream ? current->stderrBytes
+                                                : current->stdoutBytes;
+                    constexpr std::size_t kLimit = 128 * 1024;
+                    if (target.size() < kLimit) {
+                        const std::size_t room = kLimit - target.size();
+                        target.insert(target.end(), bytes.begin(),
+                                      bytes.begin() +
+                                          (std::min)(room, bytes.size()));
+                    }
+                    if (target.size() >= kLimit) current->outputTruncated = true;
+                },
+                &error, directory)) {
+            runState_.reset();
+            runBusy_ = false;
+            runButton_->SetEnabled(true);
+            runStatusLabel_->SetText(L"启动交互会话失败：" + error);
+            runStatusLabel_->SetTextColor(Argb(255, 170, 35, 24));
+            if (runIoStatusLabel_) runIoStatusLabel_->SetText(L"未启动");
+            return;
+        }
+        if (runIoStatusLabel_) {
+            runIoStatusLabel_->SetText(
+                L"交互会话运行中 · 可在 STDIN 输入敏感参数");
+        }
     }
 
     void PollRunFromWindow() {
         if (!runBusy_ || !runState_) return;
-        RunUiState snapshot;
-        {
-            std::lock_guard<std::mutex> lock(runState_->mutex);
-            if (!runState_->done) return;
-            snapshot.invoked = runState_->invoked;
-            snapshot.reply = runState_->reply;
-            snapshot.error = runState_->error;
-            snapshot.command = runState_->command;
-            snapshot.directory = runState_->directory;
-            snapshot.privilege = runState_->privilege;
-            snapshot.displayName = runState_->displayName;
-            snapshot.startedAt = runState_->startedAt;
-            snapshot.capture = runState_->capture;
-            snapshot.console = runState_->console;
-        }
+        const auto state = runState_;
+        RenderInteractiveOutput(*state);
+        if (state->session && state->session->IsActive()) return;
+
+        std::wstring error;
+        const Reply reply = state->session->Result(&error);
+        RenderInteractiveOutput(*state);
         runState_.reset();
         runBusy_ = false;
         if (runButton_) runButton_->SetEnabled(true);
 
+        bool ok = error.empty() && reply.ok;
         std::wstring report;
-        bool ok = snapshot.invoked && snapshot.reply.ok;
-        if (!snapshot.invoked) {
-            report = L"    客户端错误：" + snapshot.error;
+        if (!error.empty()) {
+            report = L"    客户端错误：" + error;
         } else {
-            const Reply& reply = snapshot.reply;
             report = L"    " + std::wstring(reply.ok ? L"成功" : L"失败") +
                      L" · code=" + reply.code;
             if (reply.pid) report += L" · PID=" + std::to_wstring(*reply.pid);
+            if (reply.taskId) {
+                report += L" · 任务 ID=" + std::to_wstring(*reply.taskId);
+            }
             if (reply.exitCode) {
                 report += L" · 退出码=" +
                           std::to_wstring(*reply.exitCode);
@@ -602,17 +714,7 @@ private:
             if (!reply.privilege.empty()) {
                 report += L" · 权限=" + reply.privilege;
             }
-            report += L"\n    " + reply.message;
-            if (reply.captureRequested) {
-                report += L"\n    stdout:\n" +
-                          (reply.stdoutText.empty() ? L"      <空>"
-                                                    : L"      " +
-                                                          reply.stdoutText);
-                report += L"\n    stderr:\n" +
-                          (reply.stderrText.empty() ? L"      <空>"
-                                                    : L"      " +
-                                                          reply.stderrText);
-            }
+            report += L"\n    " + reply.message + L"\n    STDIO 输出见右侧面板";
         }
         if (runOutput_) {
             runOutput_->AppendPlainText(report);
@@ -621,11 +723,97 @@ private:
         }
         if (runStatusLabel_) {
             runStatusLabel_->SetText(
-                snapshot.displayName +
-                (ok ? L" 执行成功" : L" 执行未成功，详见下方记录"));
+                state->displayName +
+                (ok ? L" 任务执行成功" : L" 任务未成功，详见左侧记录"));
             runStatusLabel_->SetTextColor(
                 ok ? Argb(255, 24, 125, 75) : Argb(255, 170, 35, 24));
-            runStatusLabel_->SetToolTip(snapshot.error);
+            runStatusLabel_->SetToolTip(error);
+        }
+        if (runIoStatusLabel_) {
+            runIoStatusLabel_->SetText(ok ? L"会话结束 · 退出码 0"
+                                          : L"会话结束 · 详见左侧状态");
+        }
+    }
+
+    void RenderInteractiveOutput(const RunUiState& state) {
+        if (!runIoOutput_) return;
+        std::vector<std::uint8_t> stdoutBytes;
+        std::vector<std::uint8_t> stderrBytes;
+        bool truncated = false;
+        {
+            std::lock_guard<std::mutex> lock(
+                const_cast<RunUiState&>(state).ioMutex);
+            stdoutBytes = state.stdoutBytes;
+            stderrBytes = state.stderrBytes;
+            truncated = state.outputTruncated;
+        }
+        std::wstring text =
+            DecodeTextBytes(stdoutBytes, state.encoding);
+        const std::wstring err =
+            DecodeTextBytes(stderrBytes, state.encoding);
+        if (!err.empty()) {
+            if (!text.empty() && text.back() != L'\n') text.push_back(L'\n');
+            text += L"[stderr]\n" + err;
+        }
+        if (truncated) {
+            if (!text.empty() && text.back() != L'\n') text.push_back(L'\n');
+            text += L"[单流输出达到 128 KiB，后续内容未显示]\n";
+        }
+        terminalTranscript_ = text;
+        const std::wstring combined = terminalTranscript_ + terminalDraft_;
+        if (runIoOutput_->GetText() != combined) {
+            syncingTerminal_ = true;
+            runIoOutput_->SetText(combined);
+            runIoOutput_->SetCursorPosition(
+                static_cast<int>(combined.size()));
+            syncingTerminal_ = false;
+        }
+    }
+
+    void SendUiStdin(bool eof) {
+        if (!runState_ || !runState_->session ||
+            !runState_->session->IsActive()) {
+            if (runIoStatusLabel_) {
+                runIoStatusLabel_->SetText(L"当前没有运行中的交互会话");
+            }
+            return;
+        }
+        if (eof) {
+            runState_->session->CloseInput();
+            if (runIoStatusLabel_) runIoStatusLabel_->SetText(L"已发送 EOF");
+            return;
+        }
+        std::wstring text = terminalDraft_;
+        text.erase(std::remove_if(text.begin(), text.end(),
+                                  [](wchar_t ch) {
+                                      return ch == L'\r' || ch == L'\n';
+                                  }),
+                   text.end());
+        if (text.empty()) {
+            if (runIoStatusLabel_) runIoStatusLabel_->SetText(L"STDIN 为空");
+            return;
+        }
+        if (text.back() != L'\n' && text.back() != L'\r') text += L"\r\n";
+        const auto bytes = EncodeText(text, runState_->encoding);
+        if (!runState_->session->SendInput(bytes)) {
+            if (runIoStatusLabel_) {
+                runIoStatusLabel_->SetText(L"发送 STDIN 失败");
+            }
+            return;
+        }
+        terminalDraft_.clear();
+        {
+            const std::wstring combined = terminalTranscript_;
+            syncingTerminal_ = true;
+            runIoOutput_->SetText(combined);
+            runIoOutput_->SetCursorPosition(
+                static_cast<int>(combined.size()));
+            syncingTerminal_ = false;
+        }
+        if (runIoStatusLabel_) {
+            runIoStatusLabel_->SetText(
+                L"已发送 " + std::to_wstring(bytes.size()) + L" 字节 (" +
+                TextEncodingDisplayName(runState_->encoding) + L")");
         }
     }
 
@@ -841,7 +1029,7 @@ private:
                       std::shared_ptr<ToggleSwitch>* target) {
         auto row = std::make_shared<RowBox>();
         row->SetSpacing(12.0f);
-        row->SetHeight(42.0f);
+        row->SetMinHeight(42.0f);
         auto text = std::make_shared<ColumnBox>();
         text->SetSpacing(2.0f);
         text->SetFillWidth(true);
@@ -933,11 +1121,12 @@ private:
                      &policyConfirmTi_);
         AddPolicyRow(behaviorColumn, L"外部 kill 始终确认",
                      L"显示目标 PID 与镜像后由用户选择", &policyConfirmKill_);
-        AddPolicyRow(behaviorColumn, L"允许 --capture",
-                     L"允许显式经 cmd.exe 捕获有界 stdout/stderr",
+        AddPolicyRow(behaviorColumn, L"允许捕获与交互 STDIO",
+                     L"允许 --capture 批处理捕获及 --interactive / UI 长连接输出中转",
                      &policyAllowCapture_);
-        AddPolicyRow(behaviorColumn, L"允许 --console",
-                     L"允许调用者申请 CREATE_NEW_CONSOLE", &policyAllowConsole_);
+        AddPolicyRow(behaviorColumn, L"允许自然窗口模式",
+                     L"允许 --window=auto / 旧别名 --console；不强制新开控制台",
+                     &policyAllowConsole_);
         AddPolicyRow(behaviorColumn, L"允许任务挂起/恢复",
                      L"允许通过 ntdll 的 NtSuspendProcess / NtResumeProcess "
                      L"操作任务及进程树",
@@ -1033,7 +1222,7 @@ private:
         policyConfirmTi_->SetOn(policy.confirmTrustedInstaller);
         policyConfirmKill_->SetOn(policy.confirmKill);
         policyAllowCapture_->SetOn(policy.allowCapture);
-        policyAllowConsole_->SetOn(policy.allowConsole);
+        policyAllowConsole_->SetOn(policy.allowWindow);
         policyAllowSuspend_->SetOn(policy.allowSuspend);
         policyCallerMode_->SetSelectedIndex(
             static_cast<int>(policy.callerMode));
@@ -1061,7 +1250,7 @@ private:
         policy.confirmTrustedInstaller = policyConfirmTi_->IsOn();
         policy.confirmKill = policyConfirmKill_->IsOn();
         policy.allowCapture = policyAllowCapture_->IsOn();
-        policy.allowConsole = policyAllowConsole_->IsOn();
+        policy.allowWindow = policyAllowConsole_->IsOn();
         policy.allowSuspend = policyAllowSuspend_->IsOn();
         policy.callerMode = static_cast<CallerListMode>(
             std::clamp(policyCallerMode_->GetSelectedIndex(), 0, 2));
@@ -1239,9 +1428,14 @@ private:
     std::shared_ptr<TextBox> runDirectory_;
     std::shared_ptr<Button> runButton_;
     std::shared_ptr<Label> runStatusLabel_;
-    std::shared_ptr<ToggleSwitch> runCapture_;
     std::shared_ptr<ToggleSwitch> runConsole_;
     std::shared_ptr<TextEdit> runOutput_;
+    std::shared_ptr<ComboBox> runEncoding_;
+    std::shared_ptr<TextEdit> runIoOutput_;
+    std::shared_ptr<Label> runIoStatusLabel_;
+    std::wstring terminalTranscript_;
+    std::wstring terminalDraft_;
+    bool syncingTerminal_ = false;
     std::shared_ptr<RunUiState> runState_;
     bool runBusy_ = false;
     std::shared_ptr<TableView> taskTable_;

@@ -554,12 +554,18 @@ bool LaunchWithToken(HANDLE token, DWORD logonFlags,
                      const std::wstring& commandLine,
                      const std::wstring& workingDirectory, bool setDesktop,
                      DWORD creationFlags, PROCESS_INFORMATION* process,
-                     std::wstring* error) {
+                     std::wstring* error, const ProcessStdio* stdio) {
     if (!EnablePrivilege(SE_IMPERSONATE_NAME, error)) return false;
     std::vector<wchar_t> mutableLine(commandLine.begin(), commandLine.end());
     mutableLine.push_back(L'\0');
     STARTUPINFOW startup{sizeof(startup)};
     if (setDesktop) startup.lpDesktop = const_cast<LPWSTR>(L"Winsta0\\Default");
+    if (stdio) {
+        startup.dwFlags |= STARTF_USESTDHANDLES;
+        startup.hStdInput = stdio->input;
+        startup.hStdOutput = stdio->output;
+        startup.hStdError = stdio->error;
+    }
     PROCESS_INFORMATION created{};
     if (!CreateProcessWithTokenW(
             token, logonFlags, nullptr, mutableLine.data(),
@@ -645,19 +651,31 @@ bool LaunchProcessWithPrivilege(PrivilegeLevel level,
                                 const std::wstring& commandLine,
                                 const std::wstring& workingDirectory,
                                 PROCESS_INFORMATION* process,
-                                std::wstring* error, bool createConsole) {
+                                std::wstring* error, bool visibleWindow,
+                                const ProcessStdio* stdio) {
     if (!process) return false;
     *process = {};
+    // Natural launch class: inherit the OS decision. Console-subsystem apps
+    // normally get a visible console (like Win+R); GUI apps decide their own
+    // window; background apps stay background. Hidden mode only suppresses a
+    // console via CREATE_NO_WINDOW.
     const DWORD creationFlags =
-        createConsole ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW;
+        visibleWindow ? 0u : CREATE_NO_WINDOW;
 
     if (level == PrivilegeLevel::Admin) {
         std::vector<wchar_t> mutableLine(commandLine.begin(),
                                          commandLine.end());
         mutableLine.push_back(L'\0');
         STARTUPINFOW startup{sizeof(startup)};
+        if (stdio) {
+            startup.dwFlags |= STARTF_USESTDHANDLES;
+            startup.hStdInput = stdio->input;
+            startup.hStdOutput = stdio->output;
+            startup.hStdError = stdio->error;
+        }
         if (!CreateProcessW(
-                nullptr, mutableLine.data(), nullptr, nullptr, FALSE,
+                nullptr, mutableLine.data(), nullptr, nullptr,
+                stdio != nullptr,
                 creationFlags | CREATE_UNICODE_ENVIRONMENT, nullptr,
                 workingDirectory.c_str(), &startup, process)) {
             if (error) {
@@ -675,21 +693,21 @@ bool LaunchProcessWithPrivilege(PrivilegeLevel level,
     if (level == PrivilegeLevel::Standard) {
         rawToken = AcquireStandardToken(error);
         logonFlags = 0;
-        setDesktop = createConsole;
+        setDesktop = visibleWindow;
     } else if (level == PrivilegeLevel::Guest) {
         rawToken = AcquireGuestToken(error);
         logonFlags = 0;
-        setDesktop = createConsole;
+        setDesktop = visibleWindow;
     } else {
         if (!AcquireTrustedInstallerToken(&rawToken, error)) return false;
         logonFlags = LOGON_WITH_PROFILE;
-        setDesktop = createConsole;
+        setDesktop = visibleWindow;
     }
     if (!rawToken) return false;
     UniqueHandle token(rawToken);
     return LaunchWithToken(token.get(), logonFlags, commandLine,
                            workingDirectory, setDesktop, creationFlags,
-                           process, error);
+                           process, error, stdio);
 }
 
 }  // namespace zb
