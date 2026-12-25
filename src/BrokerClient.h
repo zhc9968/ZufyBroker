@@ -47,6 +47,8 @@ public:
     void CloseInput();
     bool Wait(unsigned long timeoutMs = 0xFFFFFFFFul);
     bool IsActive() const;
+    std::uint32_t ProcessId() const;
+    std::uint64_t TaskId() const;
     Reply Result(std::wstring* error = nullptr) const;
 
 private:

@@ -363,14 +363,19 @@ private:
         prompt->SetTextOverflow(Label::TextOverflow::Wrap);
         content->AddChild(prompt);
         auto reasonLabel = std::make_shared<Label>(
-            L"拒绝原因（可填写，拒绝时会写入回复和审计）");
+            request.reasonLabel.empty()
+                ? L"拒绝原因（可填写，拒绝时会写入回复和审计）"
+                : request.reasonLabel);
         reasonLabel->SetFontSize(12.0f);
         content->AddChild(reasonLabel);
         auto reason = std::make_shared<TextBox>();
         reason->SetFillWidth(true);
         reason->SetHeight(34.0f);
         reason->SetMaxLength(300);
-        reason->SetPlaceholder(L"例如：目标不明、来源不可信、当前正在更新");
+        reason->SetPlaceholder(
+            request.reasonPlaceholder.empty()
+                ? L"例如：目标不明、来源不可信、当前正在更新"
+                : request.reasonPlaceholder);
         content->AddChild(reason);
         MessageBox box(&window_, request.title, content,
                        MessageBox::Icon::Warning,
@@ -379,7 +384,7 @@ private:
         box.RunModal(&window_);
         ConfirmationDecision decision;
         decision.confirmed = box.GetResult() == FastButton::Yes;
-        if (!decision.confirmed) decision.reason = Trim(reason->GetText());
+        decision.reason = Trim(reason->GetText());
         return decision;
     }
 
@@ -601,8 +606,8 @@ private:
         title->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD);
         introColumn->AddChild(title);
         auto description = std::make_shared<Label>(
-            L"每次执行选择权限层与编码，并通过长连接实时中转 stdin/stdout/stderr。"
-            L"敏感参数只经 STDIO 输入，不会进入命令行和审计。页面可滚动。");
+            L"选择权限层与编码后：窗口内控制台通过长连接实时中转 STDIO；"
+            L"自然控制台按系统启动类运行。敏感参数只经 STDIO 输入，不会进入命令行和审计。");
         description->SetFontSize(13.0f);
         description->SetTextOverflow(Label::TextOverflow::Wrap);
         introColumn->AddChild(description);
@@ -675,54 +680,37 @@ private:
         directoryRow->AddChild(runDirectory_);
         editorColumn->AddChild(directoryRow);
 
-        auto consoleRow = std::make_shared<RowBox>();
-        consoleRow->SetSpacing(10.0f);
-        consoleRow->SetHeight(36.0f);
-        auto consoleLabel = std::make_shared<Label>(L"真实控制台");
-        consoleLabel->SetWidth(92.0f);
-        consoleLabel->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD);
-        consoleRow->AddChild(consoleLabel);
-        runConsoleMode_ = std::make_shared<ComboBox>();
-        runConsoleMode_->SetWidth(236.0f);
-        runConsoleMode_->SetHeight(36.0f);
-        runConsoleMode_->SetHorizontalStretchWeight(0.0f);
-        runConsoleMode_->AddItem(L"新控制台并重定向");
-        runConsoleMode_->AddItem(L"仅分配新控制台");
-        runConsoleMode_->AddItem(L"重定向到现有控制台");
-        runConsoleMode_->SetSelectedIndex(0);
-        runConsoleMode_->SelectionChanged.connect(
-            [this](int) { UpdateConsoleModeControls(); });
-        consoleRow->AddChild(runConsoleMode_);
-        runConsolePid_ = std::make_shared<TextBox>();
-        runConsolePid_->SetWidth(126.0f);
-        runConsolePid_->SetHeight(36.0f);
-        runConsolePid_->SetMaxLength(10);
-        runConsolePid_->SetPlaceholder(L"目标 PID");
-        consoleRow->AddChild(runConsolePid_);
-        runConsoleModeHint_ = std::make_shared<Label>(L"");
-        runConsoleModeHint_->SetFillWidth(true);
-        runConsoleModeHint_->SetFontSize(12.0f);
-        runConsoleModeHint_->SetTextOverflow(Label::TextOverflow::Ellipsis);
-        consoleRow->AddChild(runConsoleModeHint_);
-        editorColumn->AddChild(consoleRow);
-
         auto actions = std::make_shared<RowBox>();
         actions->SetSpacing(8.0f);
         actions->SetHeight(36.0f);
-        runButton_ = std::make_shared<Button>(L"交互 STDIO 运行");
-        runButton_->SetWidth(146.0f);
+        runButton_ = std::make_shared<SplitButton>(L"窗口内控制台运行");
+        runButton_->SetWidth(176.0f);
         runButton_->SetHeight(36.0f);
         runButton_->SetHorizontalStretchWeight(0.0f);
+        runButton_->SetDropWriteBack(false);
+        runButton_->SetDropOpenOnClick(false);
         runButton_->SetToolTip(
-            L"通过匿名管道建立长连接 STDIO 会话，可在右侧终端实时输入输出");
-        runButton_->Clicked.connect([this] { StartRunFromWindow(); });
+            L"直接在右侧终端中实时输入输出；任务运行时主按钮变为结束任务，右侧箭头提供挂起/恢复");
+        runTaskMenu_ = std::make_shared<Menu>();
+        runTaskMenu_->items.push_back(Menu::MakeItem(
+            L"挂起任务", [this] { ChangeInWindowTaskState(true); }));
+        runTaskMenu_->items.push_back(Menu::MakeItem(
+            L"恢复任务", [this] { ChangeInWindowTaskState(false); }));
+        runTaskMenu_->onOpening = [this](Menu& menu) {
+            if (menu.items.size() >= 2) {
+                menu.items[0]->enabled = !inWindowTaskSuspended_;
+                menu.items[1]->enabled = inWindowTaskSuspended_;
+            }
+        };
+        runButton_->SetMenu(nullptr);
+        runButton_->Clicked.connect([this] { OnRunTaskButtonClicked(); });
         actions->AddChild(runButton_);
-        runConsoleButton_ = std::make_shared<Button>(L"新控制台并重定向");
-        runConsoleButton_->SetWidth(166.0f);
+        runConsoleButton_ = std::make_shared<Button>(L"自然控制台运行");
+        runConsoleButton_->SetWidth(196.0f);
         runConsoleButton_->SetHeight(36.0f);
         runConsoleButton_->SetHorizontalStretchWeight(0.0f);
         runConsoleButton_->SetToolTip(
-            L"使用独立的真实 Windows 控制台 API；不经过右侧管道终端");
+            L"空闲时按自然启动类运行；任务运行时改为分配新控制台并重定向标准输入输出");
         runConsoleButton_->Clicked.connect(
             [this] { StartRealConsoleFromWindow(); });
         actions->AddChild(runConsoleButton_);
@@ -848,7 +836,7 @@ private:
         split->SetSecond(rightColumn);
         content->AddChild(split);
         UpdatePrivilegeDescription();
-        UpdateConsoleModeControls();
+        UpdateRunTaskButtons();
         return page;
     }
 
@@ -860,29 +848,169 @@ private:
         privilegeDetailLabel_->SetToolTip(PrivilegeDescription(level));
     }
 
-    void UpdateConsoleModeControls() {
-        if (!runConsoleMode_ || !runConsolePid_ || !runConsoleButton_ ||
-            !runConsoleModeHint_) {
+    std::uint64_t CurrentInWindowTaskId() const {
+        if (!runState_ || !runState_->session) return 0;
+        return runState_->session->TaskId();
+    }
+
+    std::wstring CurrentInWindowTaskTarget() const {
+        const std::uint64_t taskId = CurrentInWindowTaskId();
+        std::wstring target = L"#" + std::to_wstring(taskId);
+        if (runState_ && runState_->session) {
+            const std::uint32_t pid = runState_->session->ProcessId();
+            if (pid != 0) target += L" PID " + std::to_wstring(pid);
+        }
+        return target;
+    }
+
+    void UpdateRunTaskButtons() {
+        if (!runButton_ || !runConsoleButton_) return;
+        const bool active =
+            runBusy_ && runState_ && runState_->session;
+        if (active) {
+            runButton_->SetMenu(runTaskMenu_);
+            runButton_->SetText(inWindowTaskSuspended_ ? L"恢复任务"
+                                                        : L"结束任务");
+            runButton_->SetEnabled(true);
+            runConsoleButton_->SetText(L"分配新控制台并重定向");
+            runConsoleButton_->SetEnabled(true);
+            runConsoleButton_->SetToolTip(
+                L"窗口内任务运行时：分配新的真实控制台，并把标准输入输出重定向到该控制台");
+        } else {
+            inWindowTaskSuspended_ = false;
+            runButton_->SetMenu(nullptr);
+            runButton_->SetText(L"窗口内控制台运行");
+            runButton_->SetEnabled(true);
+            runConsoleButton_->SetText(L"自然控制台运行");
+            runConsoleButton_->SetEnabled(true);
+            runConsoleButton_->SetToolTip(
+                L"按自然启动类运行命令；不强制分配或重定向真实控制台");
+        }
+    }
+
+    void OnRunTaskButtonClicked() {
+        if (!runBusy_ || !runState_ || !runState_->session) {
+            StartRunFromWindow();
             return;
         }
-        const int index = std::clamp(runConsoleMode_->GetSelectedIndex(), 0, 2);
-        if (index == 0) {
-            runConsoleButton_->SetText(L"新控制台并重定向");
-            runConsoleModeHint_->SetText(
-                L"分配真实控制台并把 stdin/stdout/stderr 绑定到该窗口");
-        } else if (index == 1) {
-            runConsoleButton_->SetText(L"仅分配新控制台");
-            runConsoleModeHint_->SetText(
-                L"直接以 CREATE_NEW_CONSOLE 启动，标准句柄由新控制台初始化");
-        } else {
-            runConsoleButton_->SetText(L"重定向到现有控制台");
-            runConsoleModeHint_->SetText(
-                L"填写已附加控制台的进程 PID；标准输入输出将绑定到该控制台");
+        if (inWindowTaskSuspended_) {
+            ChangeInWindowTaskState(false);
+            return;
         }
-        runConsoleModeHint_->SetToolTip(runConsoleModeHint_->GetText());
-        runConsolePid_->SetEnabled(index == 2);
-        runConsolePid_->SetPlaceholder(
-            index == 2 ? L"控制台进程 PID" : L"仅 attach 模式使用");
+        ConfirmTerminateInWindowTask();
+    }
+
+    void ChangeInWindowTaskState(bool suspend) {
+        if (!runBusy_ || !runState_) return;
+        const std::uint64_t taskId = CurrentInWindowTaskId();
+        if (taskId == 0) {
+            if (runStatusLabel_) {
+                runStatusLabel_->SetText(
+                    L"任务仍在启动，尚未取得可操作的任务 ID");
+            }
+            return;
+        }
+        std::wstring error;
+        const bool ok =
+            suspend ? service_.SuspendTask(taskId, false, &error)
+                    : service_.ResumeTask(taskId, false, &error);
+        if (!ok) {
+            if (runStatusLabel_) {
+                runStatusLabel_->SetText(
+                    (suspend ? L"挂起任务失败：" : L"恢复任务失败：") +
+                    error);
+                runStatusLabel_->SetTextColor(Argb(255, 170, 35, 24));
+            }
+            return;
+        }
+        inWindowTaskSuspended_ = suspend;
+        UpdateRunTaskButtons();
+        const std::wstring message =
+            (suspend ? L"已挂起任务 " : L"已恢复任务 ") +
+            CurrentInWindowTaskTarget();
+        if (runStatusLabel_) {
+            runStatusLabel_->SetText(message);
+            runStatusLabel_->SetTextColor(suspend
+                                               ? Argb(255, 154, 103, 0)
+                                               : Argb(255, 24, 125, 75));
+        }
+        if (runOutput_) {
+            runOutput_->AppendPlainText(L"\n[" + CurrentTimeText() + L"] " +
+                                        message);
+            runOutput_->SetCursorPosition(
+                static_cast<int>(runOutput_->GetText().size()));
+        }
+    }
+
+    void ConfirmTerminateInWindowTask() {
+        if (!runBusy_ || !runState_) return;
+        const std::uint64_t taskId = CurrentInWindowTaskId();
+        if (taskId == 0) {
+            if (runStatusLabel_) {
+                runStatusLabel_->SetText(
+                    L"任务仍在启动，尚未取得可操作的任务 ID");
+            }
+            return;
+        }
+        const std::wstring target = CurrentInWindowTaskTarget();
+        const std::wstring prompt =
+            L"确认结束窗口内控制台任务 " + target + L" 吗？\n"
+            L"结束后右侧 STDIO 会话也会关闭，该操作不可恢复。";
+        ConfirmationRequest request;
+        request.title = L"结束任务确认";
+        request.message = prompt;
+        request.reasonLabel =
+            L"终止原因（可填写，会写入任务结果和审计日志）";
+        request.reasonPlaceholder =
+            L"例如：用户要求停止、任务无响应、需要重新运行";
+        const ConfirmationDecision decision =
+            ShowZufyConfirmation(request);
+        const std::wstring reason =
+            decision.reason.empty() ? L"未填写" : decision.reason;
+        if (!decision.confirmed) {
+            const std::wstring detail =
+                L"用户拒绝终止任务｜原因：" + reason;
+            service_.Audit().Record(
+                GetCurrentProcessId(), GetModulePath(), L"TaskTerminate",
+                target, AuditOutcome::Denied, detail, L"",
+                L"ZBroker 窗口（本进程）");
+            if (runStatusLabel_) {
+                runStatusLabel_->SetText(detail);
+                runStatusLabel_->SetTextColor(Argb(255, 170, 35, 24));
+            }
+            if (runOutput_) {
+                runOutput_->AppendPlainText(
+                    L"\n[" + CurrentTimeText() + L"] " + detail);
+                runOutput_->SetCursorPosition(
+                    static_cast<int>(runOutput_->GetText().size()));
+            }
+            return;
+        }
+
+        std::wstring error;
+        const bool ok =
+            service_.TerminateTask(taskId, false, &error, decision.reason);
+        if (!ok) {
+            if (runStatusLabel_) {
+                runStatusLabel_->SetText(L"结束任务失败：" + error);
+                runStatusLabel_->SetTextColor(Argb(255, 170, 35, 24));
+            }
+            return;
+        }
+        inWindowTaskSuspended_ = false;
+        UpdateRunTaskButtons();
+        const std::wstring detail =
+            L"已结束窗口内控制台任务 " + target + L"｜终止原因：" + reason;
+        if (runStatusLabel_) {
+            runStatusLabel_->SetText(detail);
+            runStatusLabel_->SetTextColor(Argb(255, 170, 35, 24));
+        }
+        if (runOutput_) {
+            runOutput_->AppendPlainText(
+                L"\n[" + CurrentTimeText() + L"] " + detail);
+            runOutput_->SetCursorPosition(
+                static_cast<int>(runOutput_->GetText().size()));
+        }
     }
 
     void StartRunFromWindow() {
@@ -921,7 +1049,6 @@ private:
         state->session = std::make_shared<BrokerInteractiveSession>();
         runState_ = state;
         runBusy_ = true;
-        runButton_->SetEnabled(false);
         terminalBuffer_.Reset();
         terminalConsumedEvents_ = 0;
         terminalTruncNoticeShown_ = false;
@@ -972,7 +1099,7 @@ private:
                 &error, directory)) {
             runState_.reset();
             runBusy_ = false;
-            runButton_->SetEnabled(true);
+            UpdateRunTaskButtons();
             runStatusLabel_->SetText(L"启动交互会话失败：" + error);
             runStatusLabel_->SetTextColor(Argb(255, 170, 35, 24));
             if (runIoStatusLabel_) runIoStatusLabel_->SetText(L"未启动");
@@ -982,11 +1109,12 @@ private:
             runIoStatusLabel_->SetText(
                 L"交互会话运行中 · 可在 STDIN 输入敏感参数");
         }
+        UpdateRunTaskButtons();
     }
 
     void StartRealConsoleFromWindow() {
         if (!runPrivilege_ || !runCommand_ || !runDirectory_ ||
-            !runStatusLabel_ || !runConsoleMode_) {
+            !runStatusLabel_) {
             return;
         }
         const std::wstring command = Trim(runCommand_->GetText());
@@ -1003,31 +1131,30 @@ private:
             runStatusLabel_->SetTextColor(Argb(255, 170, 35, 24));
             return;
         }
-        if (!policy.allowConsole) {
-            runStatusLabel_->SetText(
-                L"持久策略 AllowConsole=0，禁止真实控制台分配/重定向；请在安全设置页启用");
-            runStatusLabel_->SetTextColor(Argb(255, 170, 35, 24));
-            return;
-        }
         RunOptions options;
-        const int modeIndex =
-            std::clamp(runConsoleMode_->GetSelectedIndex(), 0, 2);
-        if (modeIndex == 0) {
-            options.consoleMode = ConsoleMode::CreateAndAttach;
-        } else if (modeIndex == 1) {
-            options.consoleMode = ConsoleMode::Create;
-        } else {
-            std::uint32_t attachPid = 0;
-            const std::wstring pidText =
-                runConsolePid_ ? Trim(runConsolePid_->GetText()) : L"";
-            if (!ParsePid(pidText, &attachPid)) {
+        const bool inWindowTaskActive =
+            runBusy_ && runState_ && runState_->session;
+        std::wstring modeText;
+        if (inWindowTaskActive) {
+            if (!policy.allowConsole) {
                 runStatusLabel_->SetText(
-                    L"重定向模式需要有效的目标控制台 PID");
+                    L"持久策略 AllowConsole=0，禁止分配新控制台并重定向；"
+                    L"请在安全设置页启用");
                 runStatusLabel_->SetTextColor(Argb(255, 170, 35, 24));
                 return;
             }
-            options.consoleMode = ConsoleMode::Attach;
-            options.consoleAttachPid = attachPid;
+            options.consoleMode = ConsoleMode::CreateAndAttach;
+            modeText = L"分配新控制台并重定向标准输入输出";
+        } else {
+            if (!policy.allowWindow) {
+                runStatusLabel_->SetText(
+                    L"持久策略 AllowWindow=0，禁止自然控制台运行；"
+                    L"请在安全设置页启用");
+                runStatusLabel_->SetTextColor(Argb(255, 170, 35, 24));
+                return;
+            }
+            options.visibleWindow = true;
+            modeText = L"自然控制台模式（由目标程序和系统决定窗口）";
         }
         const auto level = static_cast<PrivilegeLevel>(
             std::clamp(runPrivilege_->GetSelectedIndex(), 0, 3));
@@ -1037,16 +1164,9 @@ private:
             RunProcessViaBroker(command, level, options, &ignored,
                                 &ignoredError, directory);
         }).detach();
-        std::wstring modeText = L"新控制台并重定向标准输入输出";
-        if (options.consoleMode == ConsoleMode::Create) {
-            modeText = L"仅分配新真实控制台";
-        } else if (options.consoleMode == ConsoleMode::Attach) {
-            modeText = L"将标准输入输出重定向到控制台 PID " +
-                       std::to_wstring(options.consoleAttachPid);
-        }
         if (runOutput_) {
             runOutput_->AppendPlainText(
-                L"\n[" + CurrentTimeText() + L"] 真实控制台任务（" +
+                L"\n[" + CurrentTimeText() + L"] 控制台任务（" +
                 modeText + L"，" +
                 PrivilegeDisplayName(level) + L"）：\n    " + command +
                 L"\n    该任务在“任务管理”中跟踪；不经过右侧 STDIO 管道。");
@@ -1069,7 +1189,8 @@ private:
         RenderInteractiveOutput(*state);
         runState_.reset();
         runBusy_ = false;
-        if (runButton_) runButton_->SetEnabled(true);
+        inWindowTaskSuspended_ = false;
+        UpdateRunTaskButtons();
 
         bool ok = error.empty() && reply.ok;
         std::wstring report;
@@ -1339,13 +1460,21 @@ private:
             return;
         }
         const bool tree = taskTree_ && taskTree_->IsOn();
+        std::wstring terminationReason;
         if (action == 0) {
             const std::wstring prompt =
                 L"确认终止任务 #" + std::to_wstring(selectedTaskId_) +
                 (tree ? L" 及其子进程树吗？" : L" 吗？") +
                 L"\n该操作不可恢复。";
+            ConfirmationRequest request;
+            request.title = L"终止任务确认";
+            request.message = prompt;
+            request.reasonLabel =
+                L"终止原因（可填写，会写入任务结果和审计日志）";
+            request.reasonPlaceholder =
+                L"例如：用户要求停止、任务无响应、需要重新运行";
             const ConfirmationDecision decision =
-                ShowZufyConfirmation({L"终止任务确认", prompt});
+                ShowZufyConfirmation(request);
             if (!decision.confirmed) {
                 const std::wstring reason =
                     decision.reason.empty() ? L"未填写"
@@ -1371,11 +1500,13 @@ private:
                               false);
                 return;
             }
+            terminationReason = decision.reason;
         }
         std::wstring error;
         bool ok = false;
         if (action == 0) {
-            ok = service_.TerminateTask(selectedTaskId_, tree, &error);
+            ok = service_.TerminateTask(selectedTaskId_, tree, &error,
+                                        terminationReason);
         } else if (action == 1) {
             ok = service_.SuspendTask(selectedTaskId_, tree, &error);
         } else {
@@ -1383,10 +1514,18 @@ private:
         }
         const wchar_t* verb =
             action == 0 ? L"终止" : action == 1 ? L"挂起" : L"恢复";
+        std::wstring resultText =
+            ok ? std::wstring(verb) +
+                     (tree ? L"任务树成功" : L"任务成功")
+               : std::wstring(verb) + L"失败：" + error;
+        if (action == 0) {
+            resultText += L"｜终止原因：" +
+                          (terminationReason.empty()
+                               ? std::wstring(L"未填写")
+                               : terminationReason);
+        }
         SetTaskStatus(
-            ok ? std::wstring(verb) + (tree ? L"任务树成功" : L"任务成功")
-               : std::wstring(verb) + L"失败：" + error,
-            ok);
+            resultText, ok);
         RefreshTasks();
     }
 
@@ -1854,10 +1993,8 @@ private:
     std::shared_ptr<Label> privilegeDetailLabel_;
     std::shared_ptr<TextBox> runCommand_;
     std::shared_ptr<TextBox> runDirectory_;
-    std::shared_ptr<Button> runButton_;
-    std::shared_ptr<ComboBox> runConsoleMode_;
-    std::shared_ptr<TextBox> runConsolePid_;
-    std::shared_ptr<Label> runConsoleModeHint_;
+    std::shared_ptr<SplitButton> runButton_;
+    std::shared_ptr<Menu> runTaskMenu_;
     std::shared_ptr<Button> runConsoleButton_;
     std::shared_ptr<Label> runStatusLabel_;
     std::shared_ptr<TextEdit> runOutput_;
@@ -1869,6 +2006,7 @@ private:
     bool terminalTruncNoticeShown_ = false;
     std::shared_ptr<RunUiState> runState_;
     bool runBusy_ = false;
+    bool inWindowTaskSuspended_ = false;
     std::shared_ptr<TableView> taskTable_;
     std::shared_ptr<Label> taskSummaryLabel_;
     std::shared_ptr<Label> taskStatusLabel_;

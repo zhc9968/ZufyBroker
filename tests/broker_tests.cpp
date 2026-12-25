@@ -803,6 +803,8 @@ void TestServiceIntegration() {
         const Reply interactiveReply = interactive.Result(&interactiveError);
         CHECK(interactiveError.empty());
         CHECK(interactiveReply.ok);
+        CHECK(interactive.TaskId() != 0);
+        CHECK(interactive.ProcessId() != 0);
         const std::string interactiveText(interactiveOutput.begin(),
                                           interactiveOutput.end());
         CHECK(interactiveText.find("interactive-secret-value") !=
@@ -1014,7 +1016,8 @@ void TestServiceIntegration() {
             }
             CHECK(sawSuspended);
             CHECK(service.ResumeTask(trackedTask, true, &longError));
-            CHECK(service.TerminateTask(trackedTask, true, &longError));
+            CHECK(service.TerminateTask(trackedTask, true, &longError,
+                                        L"测试终止原因"));
         }
         longRunner.join();
         CHECK(!longReply.ok);
@@ -1023,6 +1026,7 @@ void TestServiceIntegration() {
 
         const auto snapshot = service.Audit().Snapshot();
         bool sawRunAudit = false;
+        bool sawTerminateReason = false;
         const std::wstring expectedImage = CanonicalPath(GetModulePath());
         for (const auto& event : snapshot) {
             if (event.command == L"RunProcess" &&
@@ -1030,10 +1034,15 @@ void TestServiceIntegration() {
                 event.outcome == AuditOutcome::Success &&
                 SameExecutablePath(event.clientImage, expectedImage)) {
                 sawRunAudit = true;
-                break;
+            }
+            if (event.command == L"TaskTerminate" &&
+                event.result.find(L"终止原因：测试终止原因") !=
+                    std::wstring::npos) {
+                sawTerminateReason = true;
             }
         }
         CHECK(sawRunAudit);
+        CHECK(sawTerminateReason);
         CHECK(service.Audit().LastFileError().empty());
 
         HANDLE stalled = CreateFileW(kPipeName, GENERIC_READ | GENERIC_WRITE, 0,

@@ -559,7 +559,8 @@ public:
     }
 
     bool TerminateTask(std::uint64_t taskId, bool includeTree,
-                       std::wstring* error) {
+                       std::wstring* error,
+                       const std::wstring& reason = {}) {
         auto task = FindTask(taskId, error);
         if (!task) return false;
         std::vector<DWORD> pids = includeTree
@@ -582,13 +583,20 @@ public:
             }
             if (pid != task->info.pid) CloseHandle(process);
         }
+        const std::wstring reasonText =
+            reason.empty() ? L"未填写"
+                           : SanitizeOneLine(reason).substr(0, 300);
         const std::wstring detail =
             ok ? (includeTree ? L"已终止任务树" : L"已终止任务")
                : L"部分进程终止失败：" + FormatWin32Error(lastError);
+        const std::wstring auditedDetail =
+            detail + L"｜终止原因：" + reasonText;
         audit_.Record(GetCurrentProcessId(), serverImage_, L"TaskTerminate",
-                      TaskTarget(*task), AuditOutcome::Success,
-                      detail, L"", L"ZBroker 窗口（本进程）");
-        if (!ok && error) *error = detail;
+                      TaskTarget(*task),
+                      ok ? AuditOutcome::Success
+                         : AuditOutcome::Failure,
+                      auditedDetail, L"", L"ZBroker 窗口（本进程）");
+        if (!ok && error) *error = auditedDetail;
         return ok;
     }
 
@@ -1814,8 +1822,9 @@ std::vector<TaskInfo> BrokerService::ListTasks() const {
 }
 
 bool BrokerService::TerminateTask(std::uint64_t taskId, bool includeTree,
-                                  std::wstring* error) {
-    return impl_->TerminateTask(taskId, includeTree, error);
+                                  std::wstring* error,
+                                  const std::wstring& reason) {
+    return impl_->TerminateTask(taskId, includeTree, error, reason);
 }
 
 bool BrokerService::SuspendTask(std::uint64_t taskId, bool includeTree,

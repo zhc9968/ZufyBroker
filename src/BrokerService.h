@@ -12,6 +12,8 @@ namespace zb {
 struct ConfirmationRequest {
     std::wstring title;
     std::wstring message;
+    std::wstring reasonLabel;
+    std::wstring reasonPlaceholder;
 };
 
 struct ConfirmationDecision {
@@ -54,7 +56,8 @@ public:
     void SetConfirmationHandler(ConfirmationHandler handler);
     std::vector<TaskInfo> ListTasks() const;
     bool TerminateTask(std::uint64_t taskId, bool includeTree,
-                       std::wstring* error = nullptr);
+                       std::wstring* error = nullptr,
+                       const std::wstring& reason = {});
     bool SuspendTask(std::uint64_t taskId, bool includeTree,
                      std::wstring* error = nullptr);
     bool ResumeTask(std::uint64_t taskId, bool includeTree,

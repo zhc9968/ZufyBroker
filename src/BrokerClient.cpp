@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <limits>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -37,6 +38,23 @@ bool QueryCurrentDirectory(std::wstring* directory, std::wstring* error) {
         }
         buffer.resize(length + 1);
     }
+}
+
+bool ParseDecimal64(const std::wstring& text, std::uint64_t* value) {
+    if (!value || text.empty()) return false;
+    std::uint64_t parsed = 0;
+    for (const wchar_t ch : text) {
+        if (ch < L'0' || ch > L'9') return false;
+        if (parsed >
+            ((std::numeric_limits<std::uint64_t>::max)() -
+             static_cast<std::uint64_t>(ch - L'0')) /
+                10) {
+            return false;
+        }
+        parsed = parsed * 10 + static_cast<std::uint64_t>(ch - L'0');
+    }
+    *value = parsed;
+    return true;
 }
 
 }  // namespace
@@ -390,6 +408,8 @@ public:
     }
 
     bool IsActive() const { return !finished.load(); }
+    std::uint32_t ProcessId() const { return startedPid.load(); }
+    std::uint64_t TaskId() const { return startedTaskId.load(); }
 
     Reply Result(std::wstring* error) const {
         std::lock_guard<std::mutex> lock(stateMutex);
@@ -521,6 +541,16 @@ private:
                 continue;
             }
             if (message.command == Command::SessionStarted) {
+                if (message.arguments.size() >= 2) {
+                    std::uint64_t pid = 0;
+                    std::uint64_t task = 0;
+                    if (ParseDecimal64(message.arguments[0], &pid) &&
+                        ParseDecimal64(message.arguments[1], &task) &&
+                        pid > 0 && pid <= 0xFFFFFFFFull) {
+                        startedPid.store(static_cast<std::uint32_t>(pid));
+                        startedTaskId.store(task);
+                    }
+                }
                 continue;
             }
             if (message.command == Command::RunInteractive) {
@@ -559,6 +589,8 @@ private:
     std::condition_variable stateChanged;
     std::atomic<bool> finished{false};
     std::atomic<bool> eofSent{false};
+    std::atomic<std::uint32_t> startedPid{0};
+    std::atomic<std::uint64_t> startedTaskId{0};
     Reply result;
     std::wstring lastError;
 };
@@ -595,6 +627,14 @@ bool BrokerInteractiveSession::Wait(unsigned long timeoutMs) {
 
 bool BrokerInteractiveSession::IsActive() const {
     return impl_->IsActive();
+}
+
+std::uint32_t BrokerInteractiveSession::ProcessId() const {
+    return impl_->ProcessId();
+}
+
+std::uint64_t BrokerInteractiveSession::TaskId() const {
+    return impl_->TaskId();
 }
 
 Reply BrokerInteractiveSession::Result(std::wstring* error) const {

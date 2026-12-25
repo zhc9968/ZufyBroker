@@ -376,7 +376,7 @@ std::wstring UsageText() {
 }
 
 std::wstring VersionText() {
-    return L"ZBroker 2.4.2 (protocol 5, terminal interaction fixes)";
+    return L"ZBroker 2.4.3 (protocol 5, console UX and audit reasons)";
 }
 
 }  // namespace zb

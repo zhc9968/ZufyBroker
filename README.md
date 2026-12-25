@@ -90,12 +90,14 @@ Copy-Item .\tmp_fast\no-kill-时间戳\ZBroker.exe .\standby\ZBroker.exe
   `--console=attach:<PID>`（把 stdin/stdout/stderr 重定向到已有控制台）与
   `--console=create-attach`（分配新控制台并重定向）。标准/访客/TI 档通过
   目标令牌下的短生命周期同 EXE relay 避免 `CreateProcessWithTokenW` 默认另建
-  控制台；运行页默认按钮执行 create-attach，也可切换另外两种模式，不使用右侧终端。
+  控制台。普通界面只暴露两个按钮：空闲时为“窗口内控制台运行 / 自然控制台运行”；
+  窗口内任务运行时第一按钮变为带“挂起任务/恢复任务”菜单的“结束任务”分割按钮，
+  第二按钮变为“分配新控制台并重定向”，任务结束自动恢复。
 - **自然窗口模式**：`--window=auto` 只表示不强制 `CREATE_NO_WINDOW` 的自然启动类，
   由目标程序/系统决定窗口，不再被当作真实控制台绑定接口。
 - **ZufyUI 模态确认**：确认框复用 ZufyUI MessageBox；主窗口和确认框均关闭 UIA。
-- **审计表可读性**：拒绝原因保留在结果列；所有单元格都有完整 tooltip，最后一列
-  随窗口与前四列宽度变化自动填充剩余空间。
+- **审计表可读性**：拒绝原因与终止原因保留在结果列并写入磁盘审计日志；所有单元格
+  都有完整 tooltip，最后一列随窗口与前四列宽度变化自动填充剩余空间。
 - **新版 ZufyUI**：托盘与请求表格使用 `third_party/ZufyUI` 中固定的正式发布
   快照，不使用旧版单个巨型兼容头。
 
@@ -125,7 +127,7 @@ powershell -ExecutionPolicy Bypass -File tools\run_tests.ps1
 
 ## 版本与升级
 
-当前版本为 2.4.2，默认实例使用 `ZBroker.Service.v5` 管道和 protocol 5。
+当前版本为 2.4.3，默认实例使用 `ZBroker.Service.v5` 管道和 protocol 5。
 `--instance=standby` 使用 `ZBroker.Service.standby.v5`、独立单例、独立令牌
 和独立审计目录。
 它与 2.0.x 及更早版本的管道协议不兼容。升级前先从旧托盘菜单退出旧服务；
