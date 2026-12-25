@@ -553,7 +553,8 @@ bool AcquireTrustedInstallerToken(HANDLE* primary, std::wstring* error) {
 bool LaunchWithToken(HANDLE token, DWORD logonFlags,
                      const std::wstring& commandLine,
                      const std::wstring& workingDirectory, bool setDesktop,
-                     PROCESS_INFORMATION* process, std::wstring* error) {
+                     DWORD creationFlags, PROCESS_INFORMATION* process,
+                     std::wstring* error) {
     if (!EnablePrivilege(SE_IMPERSONATE_NAME, error)) return false;
     std::vector<wchar_t> mutableLine(commandLine.begin(), commandLine.end());
     mutableLine.push_back(L'\0');
@@ -562,7 +563,7 @@ bool LaunchWithToken(HANDLE token, DWORD logonFlags,
     PROCESS_INFORMATION created{};
     if (!CreateProcessWithTokenW(
             token, logonFlags, nullptr, mutableLine.data(),
-            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, nullptr,
+            creationFlags | CREATE_UNICODE_ENVIRONMENT, nullptr,
             workingDirectory.c_str(), &startup, &created)) {
         if (error) {
             *error = L"以目标令牌创建进程失败：" +
@@ -644,9 +645,11 @@ bool LaunchProcessWithPrivilege(PrivilegeLevel level,
                                 const std::wstring& commandLine,
                                 const std::wstring& workingDirectory,
                                 PROCESS_INFORMATION* process,
-                                std::wstring* error) {
+                                std::wstring* error, bool createConsole) {
     if (!process) return false;
     *process = {};
+    const DWORD creationFlags =
+        createConsole ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW;
 
     if (level == PrivilegeLevel::Admin) {
         std::vector<wchar_t> mutableLine(commandLine.begin(),
@@ -655,7 +658,7 @@ bool LaunchProcessWithPrivilege(PrivilegeLevel level,
         STARTUPINFOW startup{sizeof(startup)};
         if (!CreateProcessW(
                 nullptr, mutableLine.data(), nullptr, nullptr, FALSE,
-                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, nullptr,
+                creationFlags | CREATE_UNICODE_ENVIRONMENT, nullptr,
                 workingDirectory.c_str(), &startup, process)) {
             if (error) {
                 *error = L"创建管理员进程失败：" +
@@ -672,18 +675,21 @@ bool LaunchProcessWithPrivilege(PrivilegeLevel level,
     if (level == PrivilegeLevel::Standard) {
         rawToken = AcquireStandardToken(error);
         logonFlags = 0;
+        setDesktop = createConsole;
     } else if (level == PrivilegeLevel::Guest) {
         rawToken = AcquireGuestToken(error);
         logonFlags = 0;
+        setDesktop = createConsole;
     } else {
         if (!AcquireTrustedInstallerToken(&rawToken, error)) return false;
         logonFlags = LOGON_WITH_PROFILE;
-        setDesktop = true;
+        setDesktop = createConsole;
     }
     if (!rawToken) return false;
     UniqueHandle token(rawToken);
     return LaunchWithToken(token.get(), logonFlags, commandLine,
-                           workingDirectory, setDesktop, process, error);
+                           workingDirectory, setDesktop, creationFlags,
+                           process, error);
 }
 
 }  // namespace zb

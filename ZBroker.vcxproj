@@ -103,6 +103,7 @@
     <ClInclude Include="src\Cli.h" />
     <ClInclude Include="src\Common.h" />
     <ClInclude Include="src\Privilege.h" />
+    <ClInclude Include="src\Policy.h" />
     <ClInclude Include="src\Protocol.h" />
     <ClInclude Include="src\Security.h" />
   </ItemGroup>
@@ -119,6 +120,7 @@
     <ClCompile Include="src\Cli.cpp" />
     <ClCompile Include="src\Common.cpp" />
     <ClCompile Include="src\Privilege.cpp" />
+    <ClCompile Include="src\Policy.cpp" />
     <ClCompile Include="src\Protocol.cpp" />
     <ClCompile Include="src\Security.cpp" />
     <ClCompile Include="src\main.cpp" />

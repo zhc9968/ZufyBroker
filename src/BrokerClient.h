@@ -20,5 +20,9 @@ bool RunProcessViaBroker(const std::wstring& commandLine,
                          PrivilegeLevel privilege, Reply* reply,
                          std::wstring* error = nullptr,
                          const std::wstring& workingDirectory = {});
+bool RunProcessViaBroker(const std::wstring& commandLine,
+                         PrivilegeLevel privilege, const RunOptions& options,
+                         Reply* reply, std::wstring* error = nullptr,
+                         const std::wstring& workingDirectory = {});
 
 }  // namespace zb

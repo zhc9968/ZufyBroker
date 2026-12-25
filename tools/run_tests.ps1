@@ -14,6 +14,7 @@ $sourceList = @(
     'tests\broker_tests.cpp',
     'src\Common.cpp',
     'src\Privilege.cpp',
+    'src\Policy.cpp',
     'src\Protocol.cpp',
     'src\Cli.cpp',
     'src\Audit.cpp',
@@ -30,7 +31,7 @@ $cmd = 'call "' + $vcvars + '" >nul 2>&1 && ' +
     '/DZBROKER_TEST_NAMESPACE ' +
     '/I"' + $root + '" ' +
     '/Fe:"' + $exe + '" /Fo:"' + $objDir + '" ' + $sources + ' ' +
-    '/link advapi32.lib bcrypt.lib shell32.lib ole32.lib'
+    '/link advapi32.lib bcrypt.lib shell32.lib ole32.lib user32.lib'
 & cmd /c $cmd
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $exe

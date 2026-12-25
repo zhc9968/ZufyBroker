@@ -25,6 +25,7 @@ bool LaunchProcessWithPrivilege(PrivilegeLevel level,
                                 const std::wstring& commandLine,
                                 const std::wstring& workingDirectory,
                                 PROCESS_INFORMATION* process,
-                                std::wstring* error = nullptr);
+                                std::wstring* error = nullptr,
+                                bool createConsole = false);
 
 }  // namespace zb

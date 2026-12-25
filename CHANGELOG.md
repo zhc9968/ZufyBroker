@@ -1,5 +1,30 @@
 # Changelog
 
+## 2.3.0
+
+### 安全策略与参数
+
+- 每个实例使用独立 HKLM `Policy` 键，保存允许权限层、确认策略、捕获、控制台、
+  挂起/恢复和调用者父进程黑/白名单；服务每次请求重新读取。
+- `--as`、`--capture`、`--console` 是单次参数；权限/确认/能力开关是持久策略。
+- `--capture` 显式经 cmd 执行并把 stdout/stderr 有界返回，协议响应和 CLI JSON
+  包含输出；窗口运行页直接显示。
+- `--console` 仅在 `AllowConsole=1` 时使用 `CREATE_NEW_CONSOLE`，否则返回
+  `CONSOLE_DENIED`。
+- 调用者名单可按父进程镜像名或完整路径匹配，支持关闭/白名单/黑名单；窗口
+  自身豁免，且不替代令牌与同路径 EXE 认证。
+
+### 确认、任务和 NT 控制
+
+- 外部 run/TI/kill 的确认框改为 ZufyUI MessageBox，并通过 UI 队列显示；
+  UI 发起的运行由点击按钮视为人工确认。
+- 主窗口关闭 UIA，ZufyUI 确认框也显式关闭 UIA。
+- 新增任务管理页，展示任务 ID、PID、状态、权限、命令、调用者和开始时间。
+- 支持单任务/子进程树终止，支持 `NtSuspendProcess` /
+  `NtResumeProcess` 挂起和恢复，并审计 TaskTerminate/TaskSuspend/TaskResume。
+- `AllowSuspend` 持久策略控制外部/管理面挂起恢复能力。
+- 协议升为 4；运行响应新增 `taskId`、捕获标志、stdout 和 stderr。
+
 ## 2.2.0
 
 ### 隔离备用实例

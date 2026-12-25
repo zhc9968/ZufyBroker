@@ -213,15 +213,30 @@ bool RunProcessViaBroker(const std::wstring& commandLine,
                          PrivilegeLevel privilege, Reply* reply,
                          std::wstring* error,
                          const std::wstring& workingDirectory) {
+    return RunProcessViaBroker(commandLine, privilege, RunOptions{}, reply,
+                               error, workingDirectory);
+}
+
+bool RunProcessViaBroker(const std::wstring& commandLine,
+                         PrivilegeLevel privilege, const RunOptions& options,
+                         Reply* reply, std::wstring* error,
+                         const std::wstring& workingDirectory) {
     std::wstring directory;
     if (workingDirectory.empty()) {
         if (!QueryCurrentDirectory(&directory, error)) return false;
     } else {
         directory = workingDirectory;
     }
+    std::wstring flags;
+    if (options.capture) flags += L"capture";
+    if (options.console) {
+        if (!flags.empty()) flags.push_back(L',');
+        flags += L"console";
+    }
     return InvokeBroker(
         Command::RunProcess,
-        {PrivilegeWireName(privilege), commandLine, directory}, reply, error);
+        {PrivilegeWireName(privilege), flags, commandLine, directory}, reply,
+        error);
 }
 
 }  // namespace zb

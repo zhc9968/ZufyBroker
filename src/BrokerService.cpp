@@ -2,17 +2,30 @@
 
 #include "Cli.h"
 #include "Common.h"
+#include "Policy.h"
 #include "Privilege.h"
 #include "Protocol.h"
 #include "Security.h"
 
 #include <windows.h>
+#include <sddl.h>
+#include <shlobj.h>
+#include <tlhelp32.h>
 
+#include <algorithm>
 #include <atomic>
+#include <climits>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace zb {
@@ -157,6 +170,231 @@ Reply ErrorReply(std::wstring code, std::wstring message) {
     return reply;
 }
 
+DWORD ParentProcessId(DWORD pid) {
+    HANDLE rawSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (rawSnapshot == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W entry{sizeof(entry)};
+    DWORD parent = 0;
+    if (Process32FirstW(rawSnapshot, &entry)) {
+        do {
+            if (entry.th32ProcessID == pid) {
+                parent = entry.th32ParentProcessID;
+                break;
+            }
+        } while (Process32NextW(rawSnapshot, &entry));
+    }
+    CloseHandle(rawSnapshot);
+    return parent;
+}
+
+std::wstring CallerImageFor(DWORD clientPid) {
+    if (clientPid == GetCurrentProcessId()) return L"ZBroker 窗口（本进程）";
+    const DWORD parent = ParentProcessId(clientPid);
+    std::wstring image = ProcessImagePath(parent);
+    if (image.empty()) {
+        image = parent ? L"PID " + std::to_wstring(parent)
+                       : L"未知调用者";
+    }
+    return image;
+}
+
+std::wstring CaptureBaseDirectory() {
+    wchar_t programData[MAX_PATH]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"ProgramData", programData, static_cast<DWORD>(std::size(programData)));
+    if (length == 0 || length >= std::size(programData)) return {};
+    std::filesystem::path path(programData);
+    path /= L"ZBroker";
+    path /= L"captures";
+    if (!ActiveInstance().IsDefault()) path /= ActiveInstance().id;
+    return path.wstring();
+}
+
+bool BuildCaptureSecurityDescriptor(PSECURITY_DESCRIPTOR* descriptor) {
+    // Unique, short-lived capture files must be writable by Low-integrity
+    // guest children and by the servicing identity, then are deleted by the
+    // broker. The parent directory remains protected by ProgramData ACLs.
+    static constexpr wchar_t sddl[] =
+        L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;BU)(A;;FA;;;WD)"
+        L"S:(ML;;NW;;;LW)";
+    return descriptor &&
+           ConvertStringSecurityDescriptorToSecurityDescriptorW(
+               sddl, SDDL_REVISION_1, descriptor, nullptr) != FALSE;
+}
+
+struct CaptureFiles {
+    bool active = false;
+    std::wstring directory;
+    std::wstring stdoutPath;
+    std::wstring stderrPath;
+};
+
+bool CreateLowIntegrityFile(const std::wstring& path) {
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (!BuildCaptureSecurityDescriptor(&descriptor)) return false;
+    SECURITY_ATTRIBUTES attributes{sizeof(attributes)};
+    attributes.lpSecurityDescriptor = descriptor;
+    HANDLE file = CreateFileW(
+        path.c_str(), GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &attributes,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_TEMPORARY | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
+        nullptr);
+    LocalFree(descriptor);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(file);
+    return true;
+}
+
+bool CreateCaptureFiles(CaptureFiles* files, std::wstring* error) {
+    if (!files) return false;
+    *files = {};
+    const std::wstring base = CaptureBaseDirectory();
+    if (base.empty()) {
+        if (error) *error = L"无法确定输出捕获目录";
+        return false;
+    }
+    static std::atomic<unsigned long long> sequence{0};
+    const std::wstring name =
+        L"run-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+        std::to_wstring(GetTickCount64()) + L"-" +
+        std::to_wstring(++sequence);
+    std::filesystem::path directory =
+        std::filesystem::path(base) / name;
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    if (ec) {
+        if (error) {
+            *error = L"创建输出捕获目录失败：" +
+                     FormatWin32Error(static_cast<DWORD>(ec.value()));
+        }
+        return false;
+    }
+    files->directory = directory.wstring();
+    files->stdoutPath = (directory / L"stdout.bin").wstring();
+    files->stderrPath = (directory / L"stderr.bin").wstring();
+    if (!CreateLowIntegrityFile(files->stdoutPath) ||
+        !CreateLowIntegrityFile(files->stderrPath)) {
+        if (error) {
+            *error = L"创建低完整性捕获文件失败：" +
+                     FormatWin32Error(GetLastError());
+        }
+        DeleteFileW(files->stdoutPath.c_str());
+        DeleteFileW(files->stderrPath.c_str());
+        RemoveDirectoryW(files->directory.c_str());
+        *files = {};
+        return false;
+    }
+    files->active = true;
+    return true;
+}
+
+std::wstring DecodeCapturedBytes(const std::vector<unsigned char>& bytes) {
+    if (bytes.empty()) return {};
+    const char* data = reinterpret_cast<const char*>(bytes.data());
+    const int size = static_cast<int>(
+        std::min<std::size_t>(bytes.size(),
+                              static_cast<std::size_t>(INT_MAX)));
+    auto convert = [&](UINT codePage, DWORD flags,
+                       std::wstring* output) -> bool {
+        const int chars = MultiByteToWideChar(codePage, flags, data, size,
+                                              nullptr, 0);
+        if (chars <= 0) return false;
+        output->resize(static_cast<std::size_t>(chars));
+        return MultiByteToWideChar(codePage, flags, data, size,
+                                   output->data(), chars) > 0;
+    };
+    std::wstring text;
+    std::size_t offset = 0;
+    UINT firstCodePage = CP_UTF8;
+    DWORD firstFlags = MB_ERR_INVALID_CHARS;
+    if (bytes.size() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB &&
+        bytes[2] == 0xBF) {
+        offset = 3;
+    } else if (bytes.size() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) {
+        offset = 2;
+        firstCodePage = 1200;  // UTF-16LE handled below.
+    }
+    if (firstCodePage == 1200) {
+        const std::size_t units = (bytes.size() - offset) / 2;
+        text.resize(units);
+        memcpy(text.data(), bytes.data() + offset, units * 2);
+        return text;
+    }
+    if (offset != 0) {
+        const int chars = MultiByteToWideChar(
+            CP_UTF8, MB_ERR_INVALID_CHARS,
+            reinterpret_cast<const char*>(bytes.data() + offset),
+            static_cast<int>(bytes.size() - offset), nullptr, 0);
+        if (chars > 0) {
+            text.resize(static_cast<std::size_t>(chars));
+            MultiByteToWideChar(
+                CP_UTF8, MB_ERR_INVALID_CHARS,
+                reinterpret_cast<const char*>(bytes.data() + offset),
+                static_cast<int>(bytes.size() - offset), text.data(), chars);
+            return text;
+        }
+    }
+    if (!convert(firstCodePage, firstFlags, &text) &&
+        !convert(CP_OEMCP, 0, &text) &&
+        !convert(CP_ACP, 0, &text)) {
+        return {};
+    }
+    return text;
+}
+
+std::wstring ReadCapturedFile(const std::wstring& path,
+                              std::size_t maxCharacters) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                  FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return {};
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(file, &size)) {
+        CloseHandle(file);
+        return {};
+    }
+    const std::size_t byteLimit = 96 * 1024;
+    const std::size_t toRead = static_cast<std::size_t>(
+        std::min<LONGLONG>(size.QuadPart, byteLimit));
+    std::vector<unsigned char> bytes(toRead);
+    DWORD read = 0;
+    const bool ok = toRead == 0 ||
+                    ReadFile(file, bytes.data(), static_cast<DWORD>(toRead),
+                             &read, nullptr) != FALSE;
+    CloseHandle(file);
+    if (!ok) return {};
+    bytes.resize(read);
+    std::wstring text = DecodeCapturedBytes(bytes);
+    if (text.size() > maxCharacters ||
+        size.QuadPart > static_cast<LONGLONG>(read)) {
+        if (text.size() > maxCharacters) text.resize(maxCharacters);
+        text += L"\n…[输出已截断]";
+    }
+    return text;
+}
+
+void FinishCapture(CaptureFiles* files, Reply* reply) {
+    if (!files || !files->active || !reply) return;
+    reply->captureRequested = true;
+    reply->stdoutText = ReadCapturedFile(files->stdoutPath, 8000);
+    reply->stderrText = ReadCapturedFile(files->stderrPath, 8000);
+    DeleteFileW(files->stdoutPath.c_str());
+    DeleteFileW(files->stderrPath.c_str());
+    RemoveDirectoryW(files->directory.c_str());
+    *files = {};
+}
+
+void DiscardCapture(CaptureFiles* files) {
+    if (!files || !files->active) return;
+    DeleteFileW(files->stdoutPath.c_str());
+    DeleteFileW(files->stderrPath.c_str());
+    RemoveDirectoryW(files->directory.c_str());
+    *files = {};
+}
+
 }  // namespace
 
 class BrokerService::Impl {
@@ -286,7 +524,246 @@ public:
     AuditLog& Audit() { return audit_; }
     const AuditLog& Audit() const { return audit_; }
 
+    void SetConfirmationHandler(ConfirmationHandler handler) {
+        std::lock_guard<std::mutex> lock(confirmationMutex_);
+        confirmationHandler_ = std::move(handler);
+    }
+
+    std::vector<TaskInfo> ListTasks() const {
+        std::lock_guard<std::mutex> lock(tasksMutex_);
+        for (auto iterator = tasks_.begin(); iterator != tasks_.end();) {
+            if (WaitForSingleObject(iterator->second->process, 0) ==
+                WAIT_OBJECT_0) {
+                iterator = tasks_.erase(iterator);
+            } else {
+                ++iterator;
+            }
+        }
+        std::vector<TaskInfo> result;
+        result.reserve(tasks_.size());
+        for (const auto& [id, task] : tasks_) {
+            TaskInfo info = task->info;
+            info.suspended = task->suspended;
+            result.push_back(std::move(info));
+        }
+        std::sort(result.begin(), result.end(),
+                  [](const TaskInfo& left, const TaskInfo& right) {
+                      return left.id < right.id;
+                  });
+        return result;
+    }
+
+    bool TerminateTask(std::uint64_t taskId, bool includeTree,
+                       std::wstring* error) {
+        auto task = FindTask(taskId, error);
+        if (!task) return false;
+        std::vector<DWORD> pids = includeTree
+                                      ? CollectProcessTree(task->info.pid)
+                                      : std::vector<DWORD>{task->info.pid};
+        bool ok = true;
+        DWORD lastError = ERROR_SUCCESS;
+        for (DWORD pid : pids) {
+            HANDLE process = pid == task->info.pid
+                                 ? task->process
+                                 : OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+            if (!process) {
+                ok = false;
+                lastError = GetLastError();
+                continue;
+            }
+            if (!TerminateProcess(process, 1)) {
+                ok = false;
+                lastError = GetLastError();
+            }
+            if (pid != task->info.pid) CloseHandle(process);
+        }
+        const std::wstring detail =
+            ok ? (includeTree ? L"已终止任务树" : L"已终止任务")
+               : L"部分进程终止失败：" + FormatWin32Error(lastError);
+        audit_.Record(GetCurrentProcessId(), serverImage_, L"TaskTerminate",
+                      TaskTarget(*task), AuditOutcome::Success,
+                      detail, L"", L"ZBroker 窗口（本进程）");
+        if (!ok && error) *error = detail;
+        return ok;
+    }
+
+    bool SuspendTask(std::uint64_t taskId, bool includeTree,
+                     std::wstring* error) {
+        return ChangeTaskSuspend(taskId, includeTree, true, error);
+    }
+
+    bool ResumeTask(std::uint64_t taskId, bool includeTree,
+                    std::wstring* error) {
+        return ChangeTaskSuspend(taskId, includeTree, false, error);
+    }
+
 private:
+    struct ManagedTask {
+        explicit ManagedTask(HANDLE processHandle) : process(processHandle) {}
+        ~ManagedTask() {
+            if (process) CloseHandle(process);
+        }
+        TaskInfo info;
+        HANDLE process = nullptr;
+        bool suspended = false;
+    };
+
+    static std::wstring TaskTarget(const ManagedTask& task) {
+        return L"#" + std::to_wstring(task.info.id) + L" PID " +
+               std::to_wstring(task.info.pid);
+    }
+
+    std::shared_ptr<ManagedTask> FindTask(std::uint64_t taskId,
+                                          std::wstring* error) const {
+        std::lock_guard<std::mutex> lock(tasksMutex_);
+        const auto found = tasks_.find(taskId);
+        if (found == tasks_.end()) {
+            if (error) *error = L"任务不存在或已经退出";
+            return {};
+        }
+        return found->second;
+    }
+
+    std::uint64_t RegisterTask(HANDLE process, const TaskInfo& info) {
+        HANDLE duplicate = nullptr;
+        if (!DuplicateHandle(GetCurrentProcess(), process, GetCurrentProcess(),
+                             &duplicate, SYNCHRONIZE |
+                                              PROCESS_TERMINATE |
+                                              PROCESS_SUSPEND_RESUME |
+                                              PROCESS_QUERY_LIMITED_INFORMATION,
+                             FALSE, 0)) {
+            return 0;
+        }
+        auto task = std::make_shared<ManagedTask>(duplicate);
+        task->info = info;
+        task->info.id = nextTaskId_.fetch_add(1);
+        {
+            std::lock_guard<std::mutex> lock(tasksMutex_);
+            tasks_[task->info.id] = task;
+        }
+        return task->info.id;
+    }
+
+    void UnregisterTask(std::uint64_t taskId) {
+        std::lock_guard<std::mutex> lock(tasksMutex_);
+        tasks_.erase(taskId);
+    }
+
+    std::vector<DWORD> CollectProcessTree(DWORD rootPid) const {
+        std::unordered_map<DWORD, std::vector<DWORD>> children;
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snapshot != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W entry{sizeof(entry)};
+            if (Process32FirstW(snapshot, &entry)) {
+                do {
+                    children[entry.th32ParentProcessID].push_back(
+                        entry.th32ProcessID);
+                } while (Process32NextW(snapshot, &entry));
+            }
+            CloseHandle(snapshot);
+        }
+        std::vector<DWORD> result;
+        std::vector<DWORD> pending{rootPid};
+        while (!pending.empty()) {
+            const DWORD pid = pending.back();
+            pending.pop_back();
+            if (std::find(result.begin(), result.end(), pid) != result.end()) {
+                continue;
+            }
+            result.push_back(pid);
+            const auto found = children.find(pid);
+            if (found != children.end()) {
+                pending.insert(pending.end(), found->second.begin(),
+                               found->second.end());
+            }
+        }
+        return result;
+    }
+
+    bool ChangeTaskSuspend(std::uint64_t taskId, bool includeTree,
+                           bool suspend, std::wstring* error) {
+        SecurityPolicy policy;
+        std::wstring policyError;
+        if (!LoadPolicy(&policy, &policyError)) {
+            if (error) *error = policyError;
+            return false;
+        }
+        if (!policy.allowSuspend) {
+            if (error) *error = L"持久策略禁止挂起/恢复任务";
+            return false;
+        }
+        auto task = FindTask(taskId, error);
+        if (!task) return false;
+
+        using NtProcessFn = LONG(NTAPI*)(HANDLE);
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        auto ntProcess = reinterpret_cast<NtProcessFn>(
+            ntdll ? GetProcAddress(
+                        ntdll, suspend ? "NtSuspendProcess"
+                                       : "NtResumeProcess")
+                  : nullptr);
+        if (!ntProcess) {
+            if (error) *error = L"当前系统未导出 NtSuspend/NtResumeProcess";
+            return false;
+        }
+
+        const std::vector<DWORD> pids =
+            includeTree ? CollectProcessTree(task->info.pid)
+                        : std::vector<DWORD>{task->info.pid};
+        bool ok = true;
+        LONG lastStatus = 0;
+        for (DWORD pid : pids) {
+            HANDLE process =
+                pid == task->info.pid
+                    ? task->process
+                    : OpenProcess(PROCESS_SUSPEND_RESUME, FALSE, pid);
+            if (!process) {
+                ok = false;
+                lastStatus = static_cast<LONG>(GetLastError());
+                continue;
+            }
+            const LONG status = ntProcess(process);
+            if (status < 0) {
+                ok = false;
+                lastStatus = status;
+            }
+            if (pid != task->info.pid) CloseHandle(process);
+        }
+        {
+            std::lock_guard<std::mutex> lock(tasksMutex_);
+            if (ok || suspend) task->suspended = suspend;
+        }
+        const wchar_t* name = suspend ? L"TaskSuspend" : L"TaskResume";
+        const std::wstring detail =
+            ok ? (suspend ? (includeTree ? L"已挂起任务树" : L"已挂起任务")
+                          : (includeTree ? L"已恢复任务树" : L"已恢复任务"))
+               : L"NT 进程操作部分失败，NTSTATUS=0x" +
+                     ToHex32(static_cast<DWORD>(lastStatus));
+        audit_.Record(GetCurrentProcessId(), serverImage_, name,
+                      TaskTarget(*task),
+                      ok ? AuditOutcome::Success : AuditOutcome::Failure,
+                      detail, L"", L"ZBroker 窗口（本进程）");
+        if (!ok && error) *error = detail;
+        return ok;
+    }
+
+    static std::wstring ToHex32(DWORD value) {
+        wchar_t buffer[16]{};
+        swprintf_s(buffer, L"%08X", value);
+        return buffer;
+    }
+
+    bool RequestConfirmation(const std::wstring& title,
+                             const std::wstring& message) {
+        ConfirmationHandler handler;
+        {
+            std::lock_guard<std::mutex> lock(confirmationMutex_);
+            handler = confirmationHandler_;
+        }
+        if (!handler) return false;
+        return handler(ConfirmationRequest{title, message});
+    }
+
     void WorkerLoop(HANDLE pipe) {
         HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (event) {
@@ -365,16 +842,40 @@ private:
             return;
         }
 
+        SecurityPolicy policy;
+        std::wstring policyError;
+        if (!LoadPolicy(&policy, &policyError)) {
+            audit_.Record(clientPid, auditImage, CommandName(command), L"",
+                          AuditOutcome::Denied,
+                          L"安全策略加载失败：" + policyError);
+            SendReply(pipe, event, command,
+                      ErrorReply(L"POLICY_ERROR", policyError));
+            return;
+        }
+        const bool uiOrigin = clientPid == GetCurrentProcessId();
+        const std::wstring callerImage = CallerImageFor(clientPid);
+        if (!uiOrigin && !CallerAllowed(policy, callerImage)) {
+            const std::wstring detail =
+                L"调用者策略拒绝：" + callerImage;
+            audit_.Record(clientPid, auditImage, CommandName(command), L"",
+                          AuditOutcome::Denied, detail, L"", callerImage);
+            SendReply(pipe, event, command,
+                      ErrorReply(L"CALLER_DENIED", detail));
+            return;
+        }
+
         Reply reply;
         switch (command) {
             case Command::Ping:
                 reply = HandlePing(clientPid, auditImage, message.arguments);
                 break;
             case Command::KillProcess:
-                reply = HandleKill(clientPid, auditImage, message.arguments);
+                reply = HandleKill(clientPid, auditImage, policy,
+                                   callerImage, uiOrigin, message.arguments);
                 break;
             case Command::RunProcess:
-                reply = HandleRun(clientPid, auditImage, message.arguments);
+                reply = HandleRun(clientPid, auditImage, policy, callerImage,
+                                  uiOrigin, message.arguments);
                 break;
             default:
                 reply = ErrorReply(L"UNKNOWN_COMMAND", L"未知命令");
@@ -406,11 +907,14 @@ private:
     }
 
     Reply HandleKill(DWORD clientPid, const std::wstring& clientImage,
+                     const SecurityPolicy& policy,
+                     const std::wstring& callerImage, bool uiOrigin,
                      const std::vector<std::wstring>& arguments) {
         std::uint32_t pidValue = 0;
         if (arguments.size() != 2 || !ParsePid(arguments[1], &pidValue)) {
             audit_.Record(clientPid, clientImage, L"KillProcess", L"",
-                          AuditOutcome::Denied, L"PID 参数无效");
+                          AuditOutcome::Denied, L"PID 参数无效", L"",
+                          callerImage);
             return ErrorReply(L"INVALID_ARGUMENTS", L"PID 参数无效");
         }
 
@@ -420,8 +924,22 @@ private:
         if (targetPid == 0 || targetPid == 4 ||
             targetPid == GetCurrentProcessId()) {
             audit_.Record(clientPid, clientImage, L"KillProcess", target,
-                          AuditOutcome::Denied, L"拒绝：受保护 PID");
+                          AuditOutcome::Denied, L"拒绝：受保护 PID", L"",
+                          callerImage);
             return ErrorReply(L"PROTECTED_PID", L"拒绝结束受保护进程");
+        }
+
+        if (!uiOrigin && policy.confirmKill) {
+            const std::wstring prompt =
+                L"调用者：" + callerImage + L"\n目标 PID：" +
+                std::to_wstring(targetPid) + L"\n目标镜像：" + target +
+                L"\n\n确认允许结束该进程吗？";
+            if (!RequestConfirmation(L"ZBroker 危险命令确认", prompt)) {
+                audit_.Record(clientPid, clientImage, L"KillProcess", target,
+                              AuditOutcome::Denied, L"用户拒绝 KillProcess",
+                              L"", callerImage);
+                return ErrorReply(L"USER_DENIED", L"用户拒绝结束该进程");
+            }
         }
 
         HANDLE process =
@@ -431,7 +949,7 @@ private:
             const std::wstring detail = L"无法打开进程：" +
                                         FormatWin32Error(code);
             audit_.Record(clientPid, clientImage, L"KillProcess", target,
-                          AuditOutcome::Failure, detail);
+                          AuditOutcome::Failure, detail, L"", callerImage);
             return ErrorReply(L"OPEN_PROCESS_FAILED", detail);
         }
 
@@ -442,7 +960,7 @@ private:
             const std::wstring detail =
                 L"结束进程失败：" + FormatWin32Error(code);
             audit_.Record(clientPid, clientImage, L"KillProcess", target,
-                          AuditOutcome::Failure, detail);
+                          AuditOutcome::Failure, detail, L"", callerImage);
             return ErrorReply(L"TERMINATE_FAILED", detail);
         }
 
@@ -457,34 +975,92 @@ private:
                 : L"已请求结束 PID " + std::to_wstring(targetPid) +
                       L"（仍在退出）";
         audit_.Record(clientPid, clientImage, L"KillProcess", target,
-                      AuditOutcome::Success, reply.message);
+                      AuditOutcome::Success, reply.message, L"", callerImage);
         return reply;
     }
 
     Reply HandleRun(DWORD clientPid, const std::wstring& clientImage,
+                    const SecurityPolicy& policy,
+                    const std::wstring& callerImage, bool uiOrigin,
                     const std::vector<std::wstring>& arguments) {
-        if (arguments.size() != 4) {
+        if (arguments.size() != 5) {
             audit_.Record(clientPid, clientImage, L"RunProcess", L"",
-                          AuditOutcome::Denied, L"RunProcess 参数数量无效");
-            return ErrorReply(L"INVALID_ARGUMENTS",
-                              L"RunProcess 需要权限级别、命令与工作目录");
+                          AuditOutcome::Denied, L"RunProcess 参数数量无效",
+                          L"", callerImage);
+            return ErrorReply(
+                L"INVALID_ARGUMENTS",
+                L"RunProcess 需要权限级别、标志、命令与工作目录");
         }
         PrivilegeLevel privilege{};
         if (!ParsePrivilege(arguments[1], &privilege)) {
             audit_.Record(clientPid, clientImage, L"RunProcess", L"",
-                          AuditOutcome::Denied, L"未知权限级别：" + arguments[1]);
+                          AuditOutcome::Denied,
+                          L"未知权限级别：" + arguments[1], L"", callerImage);
             return ErrorReply(L"INVALID_PRIVILEGE",
                               L"未知权限级别：" + arguments[1]);
         }
         const std::wstring privilegeName = PrivilegeWireName(privilege);
-        const std::wstring& commandLine = arguments[2];
-        const std::wstring& workingDirectory = arguments[3];
+
+        RunOptions options;
+        if (!arguments[2].empty()) {
+            std::wstringstream flags(arguments[2]);
+            std::wstring flag;
+            while (std::getline(flags, flag, L',')) {
+                if (flag == L"capture") {
+                    options.capture = true;
+                } else if (flag == L"console") {
+                    options.console = true;
+                } else if (!flag.empty()) {
+                    const std::wstring detail = L"未知运行标志：" + flag;
+                    audit_.Record(clientPid, clientImage, L"RunProcess",
+                                  arguments[3], AuditOutcome::Denied, detail,
+                                  privilegeName, callerImage);
+                    return ErrorReply(L"INVALID_RUN_OPTION", detail);
+                }
+            }
+        }
+
+        const bool tierAllowed =
+            privilege == PrivilegeLevel::Admin
+                ? policy.allowAdmin
+                : privilege == PrivilegeLevel::TrustedInstaller
+                      ? policy.allowTrustedInstaller
+                      : privilege == PrivilegeLevel::Standard
+                            ? policy.allowStandard
+                            : policy.allowGuest;
+        const std::wstring& commandLine = arguments[3];
+        const std::wstring& workingDirectory = arguments[4];
+        if (!tierAllowed) {
+            const std::wstring detail =
+                L"持久策略禁止权限层：" + privilegeName;
+            audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
+                          AuditOutcome::Denied, detail, privilegeName,
+                          callerImage);
+            return ErrorReply(L"PRIVILEGE_DENIED", detail);
+        }
+        if (options.capture && !policy.allowCapture) {
+            const std::wstring detail = L"持久策略禁止输出捕获";
+            audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
+                          AuditOutcome::Denied, detail, privilegeName,
+                          callerImage);
+            return ErrorReply(L"CAPTURE_DENIED", detail);
+        }
+        if (options.console && !policy.allowConsole) {
+            const std::wstring detail =
+                L"持久策略禁止弹出控制台；需在设置页启用 AllowConsole";
+            audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
+                          AuditOutcome::Denied, detail, privilegeName,
+                          callerImage);
+            return ErrorReply(L"CONSOLE_DENIED", detail);
+        }
         if (commandLine.empty() || commandLine.size() >= 32767) {
             audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
-                          AuditOutcome::Denied, L"命令行为空或超过 Windows 上限",
-                          privilegeName);
-            return ErrorReply(L"INVALID_COMMAND",
-                              L"命令行为空或超过 Windows 32767 字符上限");
+                          AuditOutcome::Denied,
+                          L"命令行为空或超过 Windows 上限", privilegeName,
+                          callerImage);
+            return ErrorReply(
+                L"INVALID_COMMAND",
+                L"命令行为空或超过 Windows 32767 字符上限");
         }
         const DWORD attributes = GetFileAttributesW(workingDirectory.c_str());
         if (workingDirectory.empty() ||
@@ -492,26 +1068,104 @@ private:
             (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
             audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
                           AuditOutcome::Denied, L"工作目录不存在或不可用",
-                          privilegeName);
+                          privilegeName, callerImage);
             return ErrorReply(L"INVALID_WORKING_DIRECTORY",
                               L"当前工作目录在管理员服务中不可用");
         }
 
+        const bool needsConfirmation =
+            policy.confirmRun ||
+            (privilege == PrivilegeLevel::TrustedInstaller &&
+             policy.confirmTrustedInstaller);
+        if (!uiOrigin && needsConfirmation) {
+            const std::wstring prompt =
+                L"调用者：" + callerImage + L"\n执行权限：" +
+                PrivilegeDisplayName(privilege) + L"\n工作目录：" +
+                workingDirectory + L"\n输出捕获：" +
+                (options.capture ? L"是（经 cmd.exe）" : L"否") +
+                L"\n控制台：" + (options.console ? L"新窗口" : L"隐藏") +
+                L"\n\n命令：\n" + commandLine +
+                L"\n\n确认允许执行吗？";
+            if (!RequestConfirmation(L"ZBroker 命令执行确认", prompt)) {
+                audit_.Record(clientPid, clientImage, L"RunProcess",
+                              commandLine, AuditOutcome::Denied,
+                              L"用户拒绝 RunProcess", privilegeName,
+                              callerImage);
+                Reply denied =
+                    ErrorReply(L"USER_DENIED", L"用户拒绝执行该命令");
+                denied.privilege = privilegeName;
+                return denied;
+            }
+        }
+
+        CaptureFiles capture;
+        std::wstring launchCommand = commandLine;
+        if (options.capture) {
+            std::wstring captureError;
+            if (!CreateCaptureFiles(&capture, &captureError)) {
+                audit_.Record(clientPid, clientImage, L"RunProcess",
+                              commandLine, AuditOutcome::Failure,
+                              captureError, privilegeName, callerImage);
+                Reply failed = ErrorReply(L"CAPTURE_FAILED", captureError);
+                failed.privilege = privilegeName;
+                failed.captureRequested = true;
+                return failed;
+            }
+            launchCommand = L"cmd.exe /d /s /c \"(" + commandLine +
+                            L") > \"" + capture.stdoutPath + L"\" 2> \"" +
+                            capture.stderrPath + L"\"\"";
+            if (launchCommand.size() >= 32767) {
+                DiscardCapture(&capture);
+                const std::wstring detail =
+                    L"启用输出捕获后的命令行超过 Windows 上限";
+                audit_.Record(clientPid, clientImage, L"RunProcess",
+                              commandLine, AuditOutcome::Denied, detail,
+                              privilegeName, callerImage);
+                return ErrorReply(L"INVALID_COMMAND", detail);
+            }
+        }
+
         PROCESS_INFORMATION process{};
         std::wstring launchError;
-        if (!LaunchProcessWithPrivilege(privilege, commandLine,
-                                        workingDirectory, &process,
-                                        &launchError)) {
+        if (!LaunchProcessWithPrivilege(
+                privilege, launchCommand, workingDirectory, &process,
+                &launchError, options.console)) {
+            DiscardCapture(&capture);
             const std::wstring detail =
                 std::wstring(PrivilegeDisplayName(privilege)) +
                 L" 权限启动失败：" + launchError;
             audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
-                          AuditOutcome::Failure, detail, privilegeName);
-            Reply reply = ErrorReply(L"CREATE_PROCESS_FAILED", detail);
-            reply.privilege = privilegeName;
-            return reply;
+                          AuditOutcome::Failure, detail, privilegeName,
+                          callerImage);
+            Reply failed = ErrorReply(L"CREATE_PROCESS_FAILED", detail);
+            failed.privilege = privilegeName;
+            failed.captureRequested = options.capture;
+            return failed;
         }
         CloseHandle(process.hThread);
+        TaskInfo taskInfo;
+        taskInfo.pid = process.dwProcessId;
+        taskInfo.privilege = privilegeName;
+        taskInfo.command = commandLine;
+        taskInfo.workingDirectory = workingDirectory;
+        taskInfo.callerImage = callerImage;
+        taskInfo.startedAt = CurrentTimeText();
+        taskInfo.uiOrigin = uiOrigin;
+        const std::uint64_t taskId =
+            RegisterTask(process.hProcess, taskInfo);
+        if (taskId == 0) {
+            TerminateProcess(process.hProcess, 1);
+            CloseHandle(process.hProcess);
+            DiscardCapture(&capture);
+            const std::wstring detail = L"无法登记任务进程";
+            audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
+                          AuditOutcome::Failure, detail, privilegeName,
+                          callerImage);
+            Reply failed = ErrorReply(L"TASK_REGISTRATION_FAILED", detail);
+            failed.privilege = privilegeName;
+            failed.captureRequested = options.capture;
+            return failed;
+        }
 
         const HANDLE waits[] = {process.hProcess, stopEvent_};
         const DWORD wait =
@@ -522,10 +1176,13 @@ private:
                 L"服务正在停止；子进程 PID " +
                 std::to_wstring(process.dwProcessId) + L" 继续运行";
             audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
-                          AuditOutcome::Failure, detail, privilegeName);
+                          AuditOutcome::Failure, detail, privilegeName,
+                          callerImage);
             Reply reply = ErrorReply(L"SERVICE_STOPPING", detail);
             reply.pid = process.dwProcessId;
+            reply.taskId = taskId;
             reply.privilege = privilegeName;
+            FinishCapture(&capture, &reply);
             return reply;
         }
         if (wait == WAIT_TIMEOUT) {
@@ -534,13 +1191,16 @@ private:
                 L"已启动，120 秒内未退出；子进程 PID " +
                 std::to_wstring(process.dwProcessId) + L" 仍在运行";
             audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
-                          AuditOutcome::Info, detail, privilegeName);
+                          AuditOutcome::Info, detail, privilegeName,
+                          callerImage);
             Reply reply;
             reply.ok = true;
             reply.code = L"STILL_RUNNING";
             reply.message = L"子进程已启动，120 秒内未退出";
             reply.pid = process.dwProcessId;
+            reply.taskId = taskId;
             reply.privilege = privilegeName;
+            FinishCapture(&capture, &reply);
             return reply;
         }
 
@@ -550,18 +1210,23 @@ private:
             GetExitCodeProcess(process.hProcess, &exitCode) != FALSE;
         const DWORD exitCodeError = exitCodeOk ? ERROR_SUCCESS : GetLastError();
         CloseHandle(process.hProcess);
+        UnregisterTask(taskId);
         if (!exitCodeOk) {
             const std::wstring detail =
                 L"等待进程失败：" + FormatWin32Error(exitCodeError);
             audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
-                          AuditOutcome::Failure, detail, privilegeName);
+                          AuditOutcome::Failure, detail, privilegeName,
+                          callerImage);
             Reply reply = ErrorReply(L"WAIT_FAILED", detail);
+            reply.taskId = taskId;
             reply.privilege = privilegeName;
+            FinishCapture(&capture, &reply);
             return reply;
         }
 
         Reply reply;
         reply.pid = process.dwProcessId;
+        reply.taskId = taskId;
         reply.exitCode = exitCode;
         reply.privilege = privilegeName;
         if (exitCode == 0) {
@@ -569,15 +1234,18 @@ private:
             reply.code = L"OK";
             reply.message = L"执行成功";
             audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
-                          AuditOutcome::Success, L"退出码 0", privilegeName);
+                          AuditOutcome::Success, L"退出码 0", privilegeName,
+                          callerImage);
         } else {
             reply.ok = false;
             reply.code = L"PROCESS_EXIT_NONZERO";
             reply.message = L"进程退出码 " + std::to_wstring(exitCode);
             audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
                           AuditOutcome::Failure,
-                          L"退出码 " + std::to_wstring(exitCode), privilegeName);
+                          L"退出码 " + std::to_wstring(exitCode),
+                          privilegeName, callerImage);
         }
+        FinishCapture(&capture, &reply);
         return reply;
     }
 
@@ -625,6 +1293,12 @@ private:
     std::vector<HANDLE> pipes_;
     std::vector<std::thread> workers_;
     std::atomic<int> activeWorkers_{0};
+    mutable std::mutex tasksMutex_;
+    mutable std::unordered_map<std::uint64_t, std::shared_ptr<ManagedTask>>
+        tasks_;
+    std::atomic<std::uint64_t> nextTaskId_{1};
+    std::mutex confirmationMutex_;
+    ConfirmationHandler confirmationHandler_;
     ULONGLONG startedTick_ = 0;
     bool started_ = false;
 };
@@ -660,6 +1334,29 @@ AuditLog& BrokerService::Audit() {
 
 const AuditLog& BrokerService::Audit() const {
     return impl_->Audit();
+}
+
+void BrokerService::SetConfirmationHandler(ConfirmationHandler handler) {
+    impl_->SetConfirmationHandler(std::move(handler));
+}
+
+std::vector<TaskInfo> BrokerService::ListTasks() const {
+    return impl_->ListTasks();
+}
+
+bool BrokerService::TerminateTask(std::uint64_t taskId, bool includeTree,
+                                  std::wstring* error) {
+    return impl_->TerminateTask(taskId, includeTree, error);
+}
+
+bool BrokerService::SuspendTask(std::uint64_t taskId, bool includeTree,
+                                std::wstring* error) {
+    return impl_->SuspendTask(taskId, includeTree, error);
+}
+
+bool BrokerService::ResumeTask(std::uint64_t taskId, bool includeTree,
+                               std::wstring* error) {
+    return impl_->ResumeTask(taskId, includeTree, error);
 }
 
 }  // namespace zb

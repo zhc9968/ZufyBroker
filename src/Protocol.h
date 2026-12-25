@@ -11,11 +11,11 @@ namespace zb {
 
 #ifdef ZBROKER_TEST_NAMESPACE
 inline constexpr wchar_t kPipeName[] =
-    L"\\\\.\\pipe\\ZBroker.UnitTest.v3";
+    L"\\\\.\\pipe\\ZBroker.UnitTest.v4";
 inline constexpr wchar_t kRegistryKey[] = L"Software\\ZBroker.UnitTest";
 inline constexpr bool kEnforcePipeIntegrityLabel = false;
 #else
-inline constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\ZBroker.Service.v3";
+inline constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\ZBroker.Service.v4";
 inline constexpr wchar_t kRegistryKey[] = L"Software\\ZBroker";
 inline constexpr bool kEnforcePipeIntegrityLabel = true;
 #endif
@@ -24,7 +24,7 @@ inline constexpr std::size_t kTokenBytes = 32;
 inline constexpr std::size_t kMaxPayloadBytes = 64u * 1024u;
 inline constexpr std::size_t kMaxArguments = 64;
 inline constexpr std::uint32_t kProtocolMagic = 0x314B425Au;  // ZBK1
-inline constexpr std::uint16_t kProtocolVersion = 3;
+inline constexpr std::uint16_t kProtocolVersion = 4;
 inline constexpr std::size_t kFrameHeaderBytes = 16;
 inline constexpr std::size_t kMaxFrameBytes = kFrameHeaderBytes + kMaxPayloadBytes;
 inline constexpr std::uint32_t kRunTimeoutMs = 120000;
@@ -64,6 +64,15 @@ struct Reply {
     std::optional<std::uint32_t> pid;
     std::optional<std::uint32_t> exitCode;
     std::wstring privilege;
+    bool captureRequested = false;
+    std::wstring stdoutText;
+    std::wstring stderrText;
+    std::optional<std::uint64_t> taskId;
+};
+
+struct RunOptions {
+    bool capture = false;
+    bool console = false;
 };
 
 bool EncodeMessage(const Message& message, std::vector<std::uint8_t>* output,

@@ -41,6 +41,8 @@ std::wstring EventJson(const AuditEvent& event) {
     json += std::to_wstring(event.clientPid);
     json += L",\"image\":\"";
     json += JsonEscape(event.clientImage);
+    json += L"\",\"callerImage\":\"";
+    json += JsonEscape(event.callerImage);
     json += L"\",\"command\":\"";
     json += JsonEscape(event.command);
     json += L"\",\"privilege\":\"";
@@ -115,13 +117,14 @@ bool AuditLog::Initialize(std::wstring* error) {
 bool AuditLog::Record(DWORD clientPid, std::wstring clientImage,
                       std::wstring command, std::wstring target,
                       AuditOutcome outcome, std::wstring result,
-                      std::wstring privilege) {
+                      std::wstring privilege, std::wstring callerImage) {
     AuditEvent event;
     std::lock_guard<std::mutex> lock(mutex_);
     event.sequence = ++sequence_;
     event.time = CurrentTimeText();
     event.clientPid = clientPid;
     event.clientImage = std::move(clientImage);
+    event.callerImage = std::move(callerImage);
     event.command = std::move(command);
     event.privilege = std::move(privilege);
     event.target = std::move(target);

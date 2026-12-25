@@ -97,7 +97,7 @@ InstanceConfig BuildInstanceConfig(const std::wstring& id) {
     const std::wstring baseRegistry = L"Software\\ZBroker";
     const std::wstring baseSingleton = L"ZBroker.Service.Singleton";
 #endif
-    const std::wstring suffix = id.empty() ? L"v3" : id + L".v3";
+    const std::wstring suffix = id.empty() ? L"v4" : id + L".v4";
     config.pipeName = L"\\\\.\\pipe\\" + basePipe + L"." + suffix;
     config.registryKey = id.empty()
                              ? baseRegistry
@@ -240,13 +240,17 @@ bool DecodeMessage(const std::uint8_t* data, std::size_t bytes, Message* message
 bool EncodeReply(Command echoCommand, const Reply& reply,
                  std::vector<std::uint8_t>* output, std::wstring* error) {
     std::vector<std::wstring> fields;
-    fields.reserve(6);
+    fields.reserve(10);
     fields.push_back(reply.ok ? L"1" : L"0");
     fields.push_back(reply.code);
     fields.push_back(reply.message);
     fields.push_back(reply.pid ? std::to_wstring(*reply.pid) : L"");
     fields.push_back(reply.exitCode ? std::to_wstring(*reply.exitCode) : L"");
     fields.push_back(reply.privilege);
+    fields.push_back(reply.captureRequested ? L"1" : L"0");
+    fields.push_back(reply.stdoutText);
+    fields.push_back(reply.stderrText);
+    fields.push_back(reply.taskId ? std::to_wstring(*reply.taskId) : L"");
     return EncodeFields(static_cast<std::uint32_t>(echoCommand), fields, output,
                         error);
 }
@@ -255,7 +259,8 @@ bool DecodeReply(const std::uint8_t* data, std::size_t bytes, Reply* reply,
                  std::optional<Command>* echoCommand, std::wstring* error) {
     Message decoded;
     if (!DecodeMessage(data, bytes, &decoded, error) || !reply) return false;
-    if ((decoded.arguments.size() != 5 && decoded.arguments.size() != 6) ||
+    if ((decoded.arguments.size() != 5 && decoded.arguments.size() != 6 &&
+         decoded.arguments.size() != 9 && decoded.arguments.size() != 10) ||
         decoded.arguments[0].size() != 1 ||
         (decoded.arguments[0][0] != L'0' && decoded.arguments[0][0] != L'1')) {
         if (error) *error = L"服务端响应字段无效";
@@ -286,6 +291,41 @@ bool DecodeReply(const std::uint8_t* data, std::size_t bytes, Reply* reply,
         return false;
     }
     if (decoded.arguments.size() == 6) parsed.privilege = decoded.arguments[5];
+    if (decoded.arguments.size() == 9) {
+        parsed.privilege = decoded.arguments[5];
+        if (decoded.arguments[6] != L"0" &&
+            decoded.arguments[6] != L"1") {
+            if (error) *error = L"服务端响应捕获标志无效";
+            return false;
+        }
+        parsed.captureRequested = decoded.arguments[6] == L"1";
+        parsed.stdoutText = decoded.arguments[7];
+        parsed.stderrText = decoded.arguments[8];
+    }
+    if (decoded.arguments.size() == 10) {
+        if (decoded.arguments[6] != L"0" &&
+            decoded.arguments[6] != L"1") {
+            if (error) *error = L"服务端响应捕获标志无效";
+            return false;
+        }
+        parsed.privilege = decoded.arguments[5];
+        parsed.captureRequested = decoded.arguments[6] == L"1";
+        parsed.stdoutText = decoded.arguments[7];
+        parsed.stderrText = decoded.arguments[8];
+        std::uint64_t id = 0;
+        for (const wchar_t ch : decoded.arguments[9]) {
+            if (ch < L'0' || ch > L'9') {
+                if (error) *error = L"服务端响应任务 ID 无效";
+                return false;
+            }
+            if (id > (std::numeric_limits<std::uint64_t>::max() - 9) / 10) {
+                if (error) *error = L"服务端响应任务 ID 溢出";
+                return false;
+            }
+            id = id * 10 + static_cast<unsigned>(ch - L'0');
+        }
+        if (!decoded.arguments[9].empty()) parsed.taskId = id;
+    }
     *reply = std::move(parsed);
     if (echoCommand) *echoCommand = decoded.command;
     return true;

@@ -18,8 +18,8 @@ ZBroker.exe
 
 | 资源 | 默认实例 | standby 实例 |
 | --- | --- | --- |
-| 管道 | `\\.\pipe\ZBroker.Service.v3` | `\\.\pipe\ZBroker.Service.standby.v3` |
-| 单例 | `Local\ZBroker.Service.Singleton.v3` | `Local\ZBroker.Service.Singleton.standby.v3` |
+| 管道 | `\\.\pipe\ZBroker.Service.v4` | `\\.\pipe\ZBroker.Service.standby.v4` |
+| 单例 | `Local\ZBroker.Service.Singleton.v4` | `Local\ZBroker.Service.Singleton.standby.v4` |
 | 令牌 | `HKCU\Software\ZBroker\Token` | `HKCU\Software\ZBroker\Instances\standby\Token` |
 | 审计 | `%LOCALAPPDATA%\ZBroker\broker-audit.log` | `%LOCALAPPDATA%\ZBroker\instances\standby\broker-audit.log` |
 
@@ -72,7 +72,7 @@ Copy-Item .\tmp_fast\no-kill-时间戳\ZBroker.exe .\standby\ZBroker.exe
 .\ZBroker.exe status
 ```
 
-验证管道、protocol 3、客户端同路径认证和共享令牌。`pid` 字段是管理员服务
+验证管道、protocol 4、客户端同路径认证和共享令牌。`pid` 字段是管理员服务
 进程 ID，不是调用方 PID。
 
 ### `kill`
@@ -128,6 +128,8 @@ TI 档位遵守保守的服务策略：
 .\ZBroker.exe run --as=standard -- 'cmd.exe /d /c whoami /groups'
 .\ZBroker.exe run --as=guest -- 'cmd.exe /d /c exit 0'
 .\ZBroker.exe run --as=trustedinstaller -- 'whoami.exe /user'
+.\ZBroker.exe run --as=guest --capture -- 'echo hello& whoami /groups'
+.\ZBroker.exe run --as=standard --console -- 'cmd.exe /d /c echo visible'
 ```
 
 也可以传多个参数，客户端会按 Windows 命令行规则加引号并用空格连接：
@@ -144,6 +146,11 @@ TI 档位遵守保守的服务策略：
   初始化阶段出现 `0xC0000142`。
 - `trustedinstaller` 使用从 TI 服务复制的 `TokenPrimary`，不是直接对 Broker
   自己的令牌提权。
+- `--capture` 是单次显式选项：服务经 `cmd.exe /d /s /c` 分组命令并把
+  stdout/stderr 重定向到 Low 完整性临时文件，最多各返回 8000 字符，随后删除。
+  它不改变默认 run 的无 shell 语义。
+- `--console` 只表达“申请新控制台”；只有持久策略 `AllowConsole=1` 才使用
+  `CREATE_NEW_CONSOLE`，否则返回 `CONSOLE_DENIED`。
 - 工作目录取客户端提交请求时的当前目录；环境变量继承管理员服务启动时的环境。
 - 不捕获 stdout/stderr，需要输出时在命令内重定向。
 - 子进程 `CREATE_NO_WINDOW` 启动，不继承客户端标准句柄。
@@ -178,16 +185,39 @@ TI 档位遵守保守的服务策略：
 
 ## 管理界面与托盘
 
-窗口有两页：
+窗口有四页：
 
 - **服务概览**：统计卡片、最近审计请求与日志操作。
 - **运行命令**：选择四档权限之一、输入原始命令行与工作目录，在后台提交给
   同一个客户端管道。默认选中“标准用户”，避免窗口里无意以管理员执行。
+  页面还提供“捕获 stdout/stderr”和“弹出控制台”两个单次开关。
+- **任务管理**：列出正在运行的任务，可选择“包含子进程树”，执行终止、挂起、
+  恢复；每 400ms 刷新。挂起/恢复使用 ntdll 的 `NtSuspendProcess` /
+  `NtResumeProcess`，受 `AllowSuspend` 策略约束。
+- **安全设置**：修改持久策略、调用者名单并保存/重新加载。策略保存在当前实例
+  独立的 HKLM 键；窗口自身不受调用者名单限制。
 
 运行页不会把普通命令隐式交给 shell，也不捕获子进程 stdout/stderr；执行记录
 显示所选权限、PID、退出码、结果码、消息与审计摘要。需要正文输出时请在命令
-中重定向到文件。运行页提交期间可以继续切页或操作窗口，结果由 UI 定时轮询
-取回，不阻塞界面线程。
+中重定向到文件，或勾选单次“捕获 stdout/stderr”。运行页提交期间可以继续
+切页或操作窗口，结果由 UI 定时轮询取回，不阻塞界面线程。
+
+## 持久策略与单次参数
+
+单次参数只影响当前 `run`：`--as`、`--capture`、`--console`、命令行与工作目录。
+持久策略由安全设置页写入 HKLM，普通 CLI 参数不能覆盖：
+
+- `AllowAdmin/AllowStandard/AllowGuest/AllowTrustedInstaller`
+- `ConfirmRun/ConfirmTrustedInstaller/ConfirmKill`
+- `AllowCapture/AllowConsole/AllowSuspend`
+- `CallerMode=off|whitelist|blacklist` 与 `CallerList`
+
+外部高权限请求需要确认时会弹出 ZufyUI 模态框；窗口运行页的 Run 点击本身
+视为人工确认。调用者名单按父进程 EXE 名（不含分隔符）或完整路径匹配。
+它只是来源策略，不会替代共享令牌与同路径客户端认证。
+
+主窗口与 ZufyUI 确认框显式关闭 UI Automation。管理员窗口无法被普通权限的
+UIA/CUA 操作是预期行为；自动化应使用 CLI、管道和审计日志。
 
 界面显示服务 PID、审计事件统计以及最近请求：
 
@@ -244,7 +274,7 @@ PID 与审计日志确认状态。
 ### 管理员服务未运行
 
 先运行 `ZBroker.exe ensure`。若已有旧版托盘服务，请先从旧托盘退出；
-2.2.0 使用独立管道与 protocol 3，并会轮换当前实例自己的 HKCU 令牌。
+2.3.0 使用独立管道与 protocol 4，并会轮换当前实例自己的 HKCU 令牌。
 
 ### 认证失败 / 客户端未获授权
 

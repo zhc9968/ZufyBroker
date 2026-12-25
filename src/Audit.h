@@ -23,6 +23,7 @@ struct AuditEvent {
     std::wstring time;
     DWORD clientPid = 0;
     std::wstring clientImage;
+    std::wstring callerImage;
     std::wstring command;
     std::wstring privilege;
     std::wstring target;
@@ -38,7 +39,8 @@ public:
     bool Record(DWORD clientPid, std::wstring clientImage,
                 std::wstring command, std::wstring target,
                 AuditOutcome outcome, std::wstring result,
-                std::wstring privilege = {});
+                std::wstring privilege = {},
+                std::wstring callerImage = {});
 
     std::vector<AuditEvent> Snapshot() const;
     std::uint64_t TotalCount() const;

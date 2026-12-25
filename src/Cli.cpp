@@ -222,6 +222,16 @@ bool ParseCommandLine(const std::vector<std::wstring>& arguments,
                 ++first;
                 break;
             }
+            if (EqualsIgnoreCase(token, L"--capture")) {
+                parsed->captureOutput = true;
+                ++first;
+                continue;
+            }
+            if (EqualsIgnoreCase(token, L"--console")) {
+                parsed->console = true;
+                ++first;
+                continue;
+            }
             if (StartsWithIgnoreCase(token, L"--as=")) {
                 privilegeText = token.substr(5);
                 ++first;
@@ -273,7 +283,7 @@ bool ParseCommandLine(const std::vector<std::wstring>& arguments,
 
 std::wstring UsageText() {
     return
-        L"ZBroker 2.2 - 支持隔离备用实例的多权限本机代理\n"
+        L"ZBroker 2.3 - 策略、任务管理与备用实例\n"
         L"\n"
         L"用法：\n"
         L"  ZBroker.exe                       启动管理员服务与托盘界面\n"
@@ -281,7 +291,7 @@ std::wstring UsageText() {
         L"  ZBroker.exe ping                  检查服务、协议与认证\n"
         L"  ZBroker.exe kill --pid=<PID>      结束指定进程并等待退出\n"
         L"  ZBroker.exe run [--as=<级别>] -- <命令行>\n"
-        L"                                     以指定权限层启动子进程\n"
+        L"    [--capture] [--console]          以指定权限层启动子进程\n"
         L"  ZBroker.exe help | version        显示帮助或版本\n"
         L"  全局选项：--instance=<id>         使用隔离的备用实例（独立管道/令牌/审计）\n"
         L"\n"
@@ -291,12 +301,17 @@ std::wstring UsageText() {
         L"  standard           当前用户的标准/非提升令牌\n"
         L"  guest              受限且低完整性的访客令牌\n"
         L"\n"
+        L"run 单次选项（不写入持久设置）：\n"
+        L"  --capture          显式经 cmd.exe 捕获有界 stdout/stderr\n"
+        L"  --console          请求新控制台；仅持久策略 AllowConsole=1 时生效\n"
+        L"\n"
+        L"持久安全策略在管理窗口的设置页修改，普通调用参数不能绕过。\n"
         L"兼容旧调用：ZBroker.exe --client <命令>\n"
         L"run 最多等待 120 秒；超时会返回仍存活子进程的 PID。\n";
 }
 
 std::wstring VersionText() {
-    return L"ZBroker 2.2.0 (protocol 3, isolated standby instances)";
+    return L"ZBroker 2.3.0 (protocol 4, policy and task control)";
 }
 
 }  // namespace zb

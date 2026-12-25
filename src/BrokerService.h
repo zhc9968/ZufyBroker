@@ -2,10 +2,32 @@
 
 #include "Audit.h"
 
+#include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace zb {
+
+struct ConfirmationRequest {
+    std::wstring title;
+    std::wstring message;
+};
+
+using ConfirmationHandler =
+    std::function<bool(const ConfirmationRequest& request)>;
+
+struct TaskInfo {
+    std::uint64_t id = 0;
+    unsigned long pid = 0;
+    std::wstring privilege;
+    std::wstring command;
+    std::wstring workingDirectory;
+    std::wstring callerImage;
+    std::wstring startedAt;
+    bool suspended = false;
+    bool uiOrigin = false;
+};
 
 class BrokerService {
 public:
@@ -23,6 +45,15 @@ public:
 
     AuditLog& Audit();
     const AuditLog& Audit() const;
+
+    void SetConfirmationHandler(ConfirmationHandler handler);
+    std::vector<TaskInfo> ListTasks() const;
+    bool TerminateTask(std::uint64_t taskId, bool includeTree,
+                       std::wstring* error = nullptr);
+    bool SuspendTask(std::uint64_t taskId, bool includeTree,
+                     std::wstring* error = nullptr);
+    bool ResumeTask(std::uint64_t taskId, bool includeTree,
+                    std::wstring* error = nullptr);
 
 private:
     class Impl;

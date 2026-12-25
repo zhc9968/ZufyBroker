@@ -49,8 +49,15 @@ std::wstring JsonMessage(bool ok, const std::wstring& message,
     if (reply && reply->exitCode) {
         json += L",\"exitCode\":" + std::to_wstring(*reply->exitCode);
     }
+    if (reply && reply->taskId) {
+        json += L",\"taskId\":" + std::to_wstring(*reply->taskId);
+    }
     if (reply && !reply->privilege.empty()) {
         json += L",\"privilege\":\"" + zb::JsonEscape(reply->privilege) + L"\"";
+    }
+    if (reply && reply->captureRequested) {
+        json += L",\"stdout\":\"" + zb::JsonEscape(reply->stdoutText) + L"\"";
+        json += L",\"stderr\":\"" + zb::JsonEscape(reply->stderrText) + L"\"";
     }
     json += L"}\r\n";
     return json;
@@ -204,8 +211,12 @@ int wmain(int argc, wchar_t** argv) {
         case Action::Run: {
             Reply reply;
             std::wstring error;
+            RunOptions options;
+            options.capture = parsed.captureOutput;
+            options.console = parsed.console;
             return RunProcessViaBroker(parsed.processCommandLine,
-                                       parsed.privilege, &reply, &error)
+                                       parsed.privilege, options, &reply,
+                                       &error)
                        ? WriteReply(reply)
                        : WriteFailure(error);
         }

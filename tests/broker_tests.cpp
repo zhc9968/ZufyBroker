@@ -3,6 +3,7 @@
 #include "src/BrokerService.h"
 #include "src/Cli.h"
 #include "src/Common.h"
+#include "src/Policy.h"
 #include "src/Protocol.h"
 #include "src/Security.h"
 
@@ -53,6 +54,10 @@ void TestProtocolRoundTrip() {
     expected.pid = 43210;
     expected.exitCode = 0;
     expected.privilege = L"standard";
+    expected.captureRequested = true;
+    expected.stdoutText = L"hello";
+    expected.stderrText = L"warn";
+    expected.taskId = 99;
     std::vector<std::uint8_t> replyFrame;
     CHECK(EncodeReply(Command::RunProcess, expected, &replyFrame, &error));
     Reply actual;
@@ -66,6 +71,10 @@ void TestProtocolRoundTrip() {
     CHECK(actual.pid == expected.pid);
     CHECK(actual.exitCode == expected.exitCode);
     CHECK(actual.privilege == expected.privilege);
+    CHECK(actual.captureRequested == expected.captureRequested);
+    CHECK(actual.stdoutText == expected.stdoutText);
+    CHECK(actual.stderrText == expected.stderrText);
+    CHECK(actual.taskId == expected.taskId);
 }
 
 void TestProtocolRejectsMalformedFrames() {
@@ -245,6 +254,12 @@ void TestCommandLineParser() {
         &error));
     CHECK(parsed.privilege == PrivilegeLevel::Guest);
     CHECK(parsed.processCommandLine == L"cmd.exe /c whoami");
+    CHECK(ParseCommandLine(
+        {L"run", L"--capture", L"--console", L"--as=standard", L"--",
+         L"cmd.exe /c echo hello"},
+        &parsed, &error));
+    CHECK(parsed.captureOutput && parsed.console);
+    CHECK(parsed.privilege == PrivilegeLevel::Standard);
     CHECK(!ParseCommandLine(
         {L"run", L"--as=system", L"--", L"cmd.exe"}, &parsed, &error));
     CHECK(ParseCommandLine(
@@ -262,6 +277,23 @@ void TestCommandLineParser() {
     CHECK(ParsePrivilege(L"untrusted", &privilege) &&
           privilege == PrivilegeLevel::Guest);
     CHECK(!ParsePrivilege(L"system", &privilege));
+
+    SecurityPolicy callerPolicy;
+    callerPolicy.callerMode = CallerListMode::Whitelist;
+    callerPolicy.callerList = {L"powershell.exe",
+                               L"C:\\Windows\\System32\\cmd.exe"};
+    CHECK(CallerAllowed(callerPolicy,
+                        L"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"));
+    CHECK(CallerAllowed(callerPolicy, L"C:\\Windows\\System32\\cmd.exe"));
+    CHECK(!CallerAllowed(callerPolicy, L"C:\\Tools\\rogue.exe"));
+    callerPolicy.callerMode = CallerListMode::Blacklist;
+    CHECK(!CallerAllowed(callerPolicy, L"C:\\Windows\\System32\\cmd.exe"));
+    CHECK(CallerAllowed(callerPolicy, L"C:\\Tools\\other.exe"));
+    CallerListMode mode{};
+    CHECK(ParseCallerListMode(L"whitelist", &mode) &&
+          mode == CallerListMode::Whitelist);
+    CHECK(ParseCallerListMode(L"blacklist", &mode) &&
+          mode == CallerListMode::Blacklist);
 
     std::wstring normalized;
     CHECK(NormalizeInstanceId(L"StandBy_01", &normalized, &error));
@@ -459,6 +491,31 @@ void TestServiceIntegration() {
         std::getline(output, outputText);
         CHECK(outputText.find("broker-ok") != std::string::npos);
 
+        reply = {};
+        RunOptions captureOptions;
+        captureOptions.capture = true;
+        CHECK(RunProcessViaBroker(
+            L"echo capture-out& echo capture-err 1>&2", PrivilegeLevel::Admin,
+            captureOptions, &reply, &error));
+        CHECK(reply.ok);
+        CHECK(reply.captureRequested);
+        if (reply.stdoutText.find(L"capture-out") == std::wstring::npos ||
+            reply.stderrText.find(L"capture-err") == std::wstring::npos) {
+            std::printf("  captured stdout=[%ls] stderr=[%ls]\n",
+                        reply.stdoutText.c_str(), reply.stderrText.c_str());
+        }
+        CHECK(reply.stdoutText.find(L"capture-out") != std::wstring::npos);
+        CHECK(reply.stderrText.find(L"capture-err") != std::wstring::npos);
+
+        reply = {};
+        RunOptions consoleOptions;
+        consoleOptions.console = true;
+        CHECK(RunProcessViaBroker(
+            L"cmd.exe /d /c exit 0", PrivilegeLevel::Admin, consoleOptions,
+            &reply, &error));
+        CHECK(!reply.ok);
+        CHECK(reply.code == L"CONSOLE_DENIED");
+
         STARTUPINFOW startup{sizeof(startup)};
         PROCESS_INFORMATION child{};
         std::vector<wchar_t> victimLine;
@@ -478,6 +535,35 @@ void TestServiceIntegration() {
             CloseHandle(child.hThread);
             CloseHandle(child.hProcess);
         }
+
+        Reply longReply;
+        std::wstring longError;
+        std::thread longRunner([&] {
+            RunProcessViaBroker(
+                L"cmd.exe /d /c ping -n 30 127.0.0.1 >nul",
+                PrivilegeLevel::Admin, &longReply, &longError);
+        });
+        std::uint64_t trackedTask = 0;
+        for (int attempt = 0; attempt < 100; ++attempt) {
+            const auto tasks = service.ListTasks();
+            if (!tasks.empty()) {
+                trackedTask = tasks.front().id;
+                break;
+            }
+            Sleep(20);
+        }
+        CHECK(trackedTask != 0);
+        if (trackedTask != 0) {
+            CHECK(service.SuspendTask(trackedTask, true, &longError));
+            const auto suspendedTasks = service.ListTasks();
+            CHECK(!suspendedTasks.empty() && suspendedTasks.front().suspended);
+            CHECK(service.ResumeTask(trackedTask, true, &longError));
+            CHECK(service.TerminateTask(trackedTask, true, &longError));
+        }
+        longRunner.join();
+        CHECK(!longReply.ok);
+        CHECK(longReply.code == L"PROCESS_EXIT_NONZERO");
+        CHECK(service.ListTasks().empty());
 
         const auto snapshot = service.Audit().Snapshot();
         bool sawRunAudit = false;
