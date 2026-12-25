@@ -1,0 +1,8 @@
+x64/
+tmp_fast/
+*.user
+*.ipdb
+*.iobj
+*.pdb
+*.dmp
+*.obj

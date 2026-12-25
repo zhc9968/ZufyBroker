@@ -1,0 +1,7 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+  </Configurations>
+  <Project Path="ZBroker.vcxproj" Id="b90f2a41-7c5d-4f39-91ee-4f2b6a0d5421" />
+  <Project Path="ZBrokerClient.vcxproj" Id="1df9d142-2c37-4e8c-a4c3-0d02d77a9561" />
+</Solution>
