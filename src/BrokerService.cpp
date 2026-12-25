@@ -1162,7 +1162,7 @@ private:
                         stdinOpen = false;
                     }
                 } else if (message.command == Command::SessionCancel) {
-                    TerminateProcess(process.hProcess, 1);
+                    TerminateTask(taskId, true, nullptr);
                     break;
                 }
             }
@@ -1171,7 +1171,7 @@ private:
                 childInputWrite = nullptr;
             }
             if (!sessionDone.load() && !IsStopping()) {
-                TerminateProcess(process.hProcess, 1);
+                TerminateTask(taskId, true, nullptr);
             }
         });
 
@@ -1190,8 +1190,20 @@ private:
             WaitForMultipleObjects(2, waits, FALSE, INFINITE);
         sessionDone.store(true);
         if (wait == WAIT_OBJECT_0 + 1) {
-            TerminateProcess(process.hProcess, 1);
+            TerminateTask(taskId, true, nullptr);
             WaitForSingleObject(process.hProcess, 5000);
+        } else {
+            // If the root shell exits while descendants still hold inherited
+            // STDIO handles, reader threads would never reach EOF. The
+            // interactive session owns its whole tree, so close it out.
+            for (const DWORD pid : CollectProcessTree(process.dwProcessId)) {
+                if (pid == process.dwProcessId) continue;
+                HANDLE child = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+                if (child) {
+                    TerminateProcess(child, 1);
+                    CloseHandle(child);
+                }
+            }
         }
         if (inputThread.joinable()) {
             if (inputEvent) CancelSynchronousIo(inputThread.native_handle());

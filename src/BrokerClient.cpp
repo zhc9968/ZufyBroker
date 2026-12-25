@@ -265,7 +265,8 @@ public:
         for (int attempt = 0; attempt < 3; ++attempt) {
             pipe = CreateFileW(
                 ActiveInstance().pipeName.c_str(),
-                GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0,
+                GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
                 nullptr);
             if (pipe != INVALID_HANDLE_VALUE) break;
             const DWORD code = GetLastError();
@@ -294,6 +295,19 @@ public:
             pipe = INVALID_HANDLE_VALUE;
             return false;
         }
+        if (!DuplicateHandle(GetCurrentProcess(), pipe, GetCurrentProcess(),
+                             &readPipe, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            if (error) *error = L"复制交互管道读取句柄失败";
+            CloseHandle(pipe);
+            pipe = INVALID_HANDLE_VALUE;
+            return false;
+        }
+        cancelEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        writeEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!cancelEvent || !writeEvent) {
+            if (error) *error = L"创建交互管道事件失败";
+            return false;
+        }
 
         std::wstring directory;
         if (workingDirectory.empty()) {
@@ -314,6 +328,10 @@ public:
             if (error && error->empty()) *error = L"发送交互请求失败";
             CloseHandle(pipe);
             pipe = INVALID_HANDLE_VALUE;
+            if (readPipe != INVALID_HANDLE_VALUE) {
+                CloseHandle(readPipe);
+                readPipe = INVALID_HANDLE_VALUE;
+            }
             return false;
         }
         reader = std::thread([self = shared_from_this()] { self->ReadLoop(); });
@@ -375,19 +393,11 @@ public:
             std::vector<std::uint8_t> frame;
             if (EncodeMessage(cancel, &frame)) WriteFrameLocked(frame);
         }
+        if (cancelEvent) SetEvent(cancelEvent);
         if (reader.joinable()) {
-            bool ended = false;
-            {
-                std::unique_lock<std::mutex> lock(stateMutex);
-                ended = stateChanged.wait_for(
-                    lock, std::chrono::seconds(3),
-                    [this] { return finished.load(); });
-            }
-            if (!ended) {
-                CancelSynchronousIo(reader.native_handle());
-                if (pipe != INVALID_HANDLE_VALUE) {
-                    CancelIoEx(pipe, nullptr);
-                }
+            CancelSynchronousIo(reader.native_handle());
+            if (readPipe != INVALID_HANDLE_VALUE) {
+                CancelIoEx(readPipe, nullptr);
             }
             JoinReader();
         }
@@ -396,17 +406,39 @@ public:
             CloseHandle(pipe);
             pipe = INVALID_HANDLE_VALUE;
         }
+        if (readPipe != INVALID_HANDLE_VALUE) {
+            CloseHandle(readPipe);
+            readPipe = INVALID_HANDLE_VALUE;
+        }
+        if (cancelEvent) {
+            CloseHandle(cancelEvent);
+            cancelEvent = nullptr;
+        }
+        if (writeEvent) {
+            CloseHandle(writeEvent);
+            writeEvent = nullptr;
+        }
     }
 
 private:
     bool WriteFrameLocked(const std::vector<std::uint8_t>& frame) {
         std::lock_guard<std::mutex> lock(writeMutex);
-        if (pipe == INVALID_HANDLE_VALUE) return false;
+        if (pipe == INVALID_HANDLE_VALUE || !writeEvent) return false;
+        OVERLAPPED overlapped{};
+        overlapped.hEvent = writeEvent;
+        ResetEvent(writeEvent);
         DWORD written = 0;
-        return WriteFile(pipe, frame.data(),
-                         static_cast<DWORD>(frame.size()), &written,
-                         nullptr) &&
-               written == frame.size();
+        const DWORD length = static_cast<DWORD>(frame.size());
+        if (!WriteFile(pipe, frame.data(), length, &written, &overlapped)) {
+            if (GetLastError() != ERROR_IO_PENDING) return false;
+            if (WaitForSingleObject(writeEvent, INFINITE) != WAIT_OBJECT_0) {
+                return false;
+            }
+            if (!GetOverlappedResult(pipe, &overlapped, &written, FALSE)) {
+                return false;
+            }
+        }
+        return written == length;
     }
 
     void Complete(Reply value, std::wstring error) {
@@ -421,12 +453,41 @@ private:
 
     void ReadLoop() {
         std::vector<std::uint8_t> buffer(kMaxFrameBytes);
+        HANDLE readEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!readEvent || !readPipe || !cancelEvent) {
+            if (readEvent) CloseHandle(readEvent);
+            Complete({}, L"交互读取事件初始化失败");
+            return;
+        }
         for (;;) {
+            OVERLAPPED overlapped{};
+            overlapped.hEvent = readEvent;
+            ResetEvent(readEvent);
             DWORD read = 0;
-            if (!ReadFile(pipe, buffer.data(),
-                          static_cast<DWORD>(buffer.size()), &read, nullptr)) {
-                Complete({}, FormatWin32Error(GetLastError()));
-                break;
+            BOOL readOk = ReadFile(readPipe, buffer.data(),
+                                   static_cast<DWORD>(buffer.size()), &read,
+                                   &overlapped);
+            if (!readOk) {
+                const DWORD readError = GetLastError();
+                if (readError != ERROR_IO_PENDING) {
+                    Complete({}, FormatWin32Error(readError));
+                    break;
+                }
+                const HANDLE waits[] = {cancelEvent, readEvent};
+                const DWORD wait =
+                    WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                if (wait == WAIT_OBJECT_0) {
+                    CancelIoEx(readPipe, &overlapped);
+                    DWORD ignored = 0;
+                    GetOverlappedResult(readPipe, &overlapped, &ignored, TRUE);
+                    Complete({}, L"交互会话已取消");
+                    break;
+                }
+                if (wait != WAIT_OBJECT_0 + 1 ||
+                    !GetOverlappedResult(readPipe, &overlapped, &read, FALSE)) {
+                    Complete({}, FormatWin32Error(GetLastError()));
+                    break;
+                }
             }
             Message message;
             std::wstring decodeError;
@@ -466,6 +527,7 @@ private:
             Complete({}, L"交互会话收到未知帧");
             break;
         }
+        CloseHandle(readEvent);
     }
 
     void JoinReader() {
@@ -476,6 +538,9 @@ private:
     }
 
     HANDLE pipe = INVALID_HANDLE_VALUE;
+    HANDLE readPipe = INVALID_HANDLE_VALUE;
+    HANDLE cancelEvent = nullptr;
+    HANDLE writeEvent = nullptr;
     std::mutex writeMutex;
     std::thread reader;
     OutputHandler outputHandler;

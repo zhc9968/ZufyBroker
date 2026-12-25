@@ -6,6 +6,7 @@
 #include "src/Policy.h"
 #include "src/Protocol.h"
 #include "src/Security.h"
+#include "src/TerminalBuffer.h"
 
 #include <windows.h>
 
@@ -366,6 +367,24 @@ void TestTextUtilities() {
     }
 }
 
+void TestTerminalBuffer() {
+    zb::TerminalBuffer terminal;
+    terminal.Feed(L"10%\r20%\r100%\n");
+    CHECK(terminal.Text() == L"100%\n");
+    terminal.Reset();
+    terminal.Feed(L"\x1b[31mred\x1b[0m normal\n");
+    CHECK(terminal.Text() == L"red normal\n");
+    terminal.Reset();
+    terminal.Feed(L"\x1b]0;window title\x07ok");
+    CHECK(terminal.Text() == L"ok");
+    terminal.Reset();
+    terminal.Feed(L"abc\b\bX\n\tZ");
+    CHECK(terminal.Text() == L"aXc\n        Z");
+    terminal.Reset();
+    terminal.Feed(L"progress\x1b[2Kdone");
+    CHECK(terminal.Text() == L"done");
+}
+
 void TestAuditLog() {
     using namespace zb;
     wchar_t tempRoot[MAX_PATH]{};
@@ -564,6 +583,18 @@ void TestServiceIntegration() {
                                           interactiveOutput.end());
         CHECK(interactiveText.find("interactive-secret-value") !=
               std::string::npos);
+        const ULONGLONG cancelStarted = GetTickCount64();
+        {
+            BrokerInteractiveSession cancelled;
+            RunOptions cancelOptions;
+            cancelOptions.interactive = true;
+            CHECK(cancelled.Start(
+                L"cmd.exe /d /c ping -n 30 127.0.0.1 >nul",
+                PrivilegeLevel::Admin, cancelOptions,
+                [](bool, const std::vector<std::uint8_t>&) {}));
+            Sleep(100);
+        }
+        CHECK(GetTickCount64() - cancelStarted < 4000);
         {
             std::ifstream auditFile(auditPath, std::ios::binary);
             const std::string auditText(
@@ -606,23 +637,32 @@ void TestServiceIntegration() {
         std::wstring longError;
         std::thread longRunner([&] {
             RunProcessViaBroker(
-                L"cmd.exe /d /c ping -n 30 127.0.0.1 >nul",
+                L"cmd.exe /d /c ping -n 29 127.0.0.1 >nul",
                 PrivilegeLevel::Admin, &longReply, &longError);
         });
         std::uint64_t trackedTask = 0;
         for (int attempt = 0; attempt < 100; ++attempt) {
             const auto tasks = service.ListTasks();
-            if (!tasks.empty()) {
-                trackedTask = tasks.front().id;
-                break;
+            for (auto iterator = tasks.rbegin(); iterator != tasks.rend();
+                 ++iterator) {
+                if (iterator->command.find(L"ping -n 29") !=
+                    std::wstring::npos) {
+                    trackedTask = iterator->id;
+                    break;
+                }
             }
+            if (trackedTask != 0) break;
             Sleep(20);
         }
         CHECK(trackedTask != 0);
         if (trackedTask != 0) {
             CHECK(service.SuspendTask(trackedTask, true, &longError));
             const auto suspendedTasks = service.ListTasks();
-            CHECK(!suspendedTasks.empty() && suspendedTasks.front().suspended);
+            bool sawSuspended = false;
+            for (const auto& item : suspendedTasks) {
+                if (item.id == trackedTask) sawSuspended = item.suspended;
+            }
+            CHECK(sawSuspended);
             CHECK(service.ResumeTask(trackedTask, true, &longError));
             CHECK(service.TerminateTask(trackedTask, true, &longError));
         }
@@ -676,6 +716,7 @@ int main() {
     TestReplyRejectsMalformedFields();
     TestCommandLineParser();
     TestTextUtilities();
+    TestTerminalBuffer();
     TestAuditLog();
     TestServiceIntegration();
     std::printf("\n%d passed, %d failed\n", g_passed, g_failed);

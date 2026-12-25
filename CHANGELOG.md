@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.4.1
+
+- 删除运行页 Send、EOF 按钮；交互终端改为原地编辑：
+  Enter 提交当前行，↑/↓ 浏览历史，Ctrl+U 清空草稿，Ctrl+D 结束输入。
+- 专用 `TerminalEdit` 固定历史输出边界，Backspace/Delete/选择/鼠标不能改写历史 transcript。
+- 新增 `TerminalBuffer`：消费 ANSI CSI/SGR、OSC 标题，处理 `\\r` 进度覆盖、`\\b`、Tab、
+  清行与清屏等常见控制序列，输出按 stdout/stderr 实际到达顺序增量显示。
+- 输出增量刷新不再整框重置；界面更新时保留当前输入、光标相对位置和编辑历史。
+- 客户端交互读句柄改为 Overlapped + cancelEvent；活动会话销毁、EOF/Ctrl+D 或 UI 关闭
+  不再等待子进程自然退出。服务端取消交互会话时终止整棵任务树，避免孙进程继承
+  STDIO 句柄导致永久等待。
+- 回归测试新增 ANSI/CR/退格/Tab 终端缓冲断言和活动长任务取消时延断言。
+
 ## 2.4.0
 
 - 协议升为 5，新增 `RunInteractive` 与 SessionStarted/Input/Output/Error/Eof/Cancel 流式消息。

@@ -107,6 +107,7 @@
     <ClInclude Include="src\Protocol.h" />
     <ClInclude Include="src\Security.h" />
     <ClInclude Include="src\TextCodec.h" />
+    <ClInclude Include="src\TerminalBuffer.h" />
   </ItemGroup>
 
   <ItemGroup>
@@ -125,6 +126,7 @@
     <ClCompile Include="src\Protocol.cpp" />
     <ClCompile Include="src\Security.cpp" />
     <ClCompile Include="src\TextCodec.cpp" />
+    <ClCompile Include="src\TerminalBuffer.cpp" />
     <ClCompile Include="src\main.cpp" />
   </ItemGroup>
 

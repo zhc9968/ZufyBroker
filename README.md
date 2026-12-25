@@ -83,7 +83,8 @@ Copy-Item .\tmp_fast\no-kill-时间戳\ZBroker.exe .\standby\ZBroker.exe
   恢复。挂起/恢复调用 ntdll 的 `NtSuspendProcess` / `NtResumeProcess`。
 - **长连接 STDIO 会话**：`run --interactive` 保持客户端进程存活，原始字节经
   Base64 帧双向中转 stdin/stdout/stderr；敏感参数只在 stdin 传输，不进入
-  命令行与审计。UI 右栏是可编辑终端和发送图标，左栏是应用执行记录。
+  命令行与审计。UI 右栏是单一可编辑终端：Enter 发送、↑/↓ 历史、Ctrl+U 清行、
+  Ctrl+D 结束输入；左栏是应用执行记录。
 - **ZufyUI 模态确认**：确认框复用 ZufyUI MessageBox；主窗口和确认框均关闭 UIA。
 - **新版 ZufyUI**：托盘与请求表格使用 `third_party/ZufyUI` 中固定的正式发布
   快照，不使用旧版单个巨型兼容头。
@@ -114,7 +115,7 @@ powershell -ExecutionPolicy Bypass -File tools\run_tests.ps1
 
 ## 版本与升级
 
-当前版本为 2.4.0，默认实例使用 `ZBroker.Service.v5` 管道和 protocol 5。
+当前版本为 2.4.1，默认实例使用 `ZBroker.Service.v5` 管道和 protocol 5。
 `--instance=standby` 使用 `ZBroker.Service.standby.v5`、独立单例、独立令牌
 和独立审计目录。
 它与 2.0.x 及更早版本的管道协议不兼容。升级前先从旧托盘菜单退出旧服务；

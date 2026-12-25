@@ -350,7 +350,7 @@ std::wstring UsageText() {
 }
 
 std::wstring VersionText() {
-    return L"ZBroker 2.4.0 (protocol 5, interactive stdio sessions)";
+    return L"ZBroker 2.4.1 (protocol 5, interactive stdio sessions)";
 }
 
 }  // namespace zb

@@ -5,6 +5,7 @@
 #include "Common.h"
 #include "Policy.h"
 #include "Privilege.h"
+#include "TerminalBuffer.h"
 
 #include "ZDataViewer.h"
 #include "ZufyUI.h"
@@ -61,6 +62,208 @@ std::wstring CurrentDirectory() {
     }
 }
 
+class TerminalEdit final : public TextEdit {
+public:
+    TerminalEdit() {
+        SetShowLineNumbers(false);
+        SetWrapMode(WrapMode::WidgetWidth);
+        SetPlaceholder(
+            L"终端：stdout/stderr 实时显示；直接在末尾输入，Enter 发送");
+    }
+
+    void SetSubmitHandler(std::function<void(const std::wstring&)> handler) {
+        submitHandler_ = std::move(handler);
+    }
+
+    void SetEofHandler(std::function<void()> handler) {
+        eofHandler_ = std::move(handler);
+    }
+
+    void ResetSession() {
+        transcript_.clear();
+        input_.clear();
+        ApplyCombined(input_.size(), true);
+    }
+
+    void SetTranscript(const std::wstring& transcript) {
+        if (transcript == transcript_) return;
+        const int oldStart = static_cast<int>(transcript_.size());
+        const int relativeCursor =
+            (std::max)(0, GetCursorPosition() - oldStart);
+        transcript_ = transcript;
+        const int newCursor = static_cast<int>(
+            transcript_.size() +
+            std::min<std::size_t>(
+                static_cast<std::size_t>(relativeCursor), input_.size()));
+        ApplyCombined(static_cast<std::size_t>(newCursor), false);
+    }
+
+    std::wstring Draft() const { return input_; }
+
+protected:
+    void OnKeyDown(WPARAM key, LPARAM lParam) override {
+        const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (key == VK_RETURN && !shift) {
+            std::wstring line = input_;
+            if (submitHandler_) submitHandler_(line);
+            AddHistory(std::move(line));
+            input_.clear();
+            ApplyCombined(transcript_.size(), true);
+            return;
+        }
+        if (key == VK_UP && !shift && !ctrl) {
+            NavigateHistory(-1);
+            return;
+        }
+        if (key == VK_DOWN && !shift && !ctrl) {
+            NavigateHistory(1);
+            return;
+        }
+        if (ctrl && key == 'A') {
+            SetSelection(static_cast<int>(transcript_.size()),
+                         static_cast<int>(GetText().size()));
+            return;
+        }
+        if (ctrl && key == 'D') {
+            if (eofHandler_) eofHandler_();
+            return;
+        }
+        if (ctrl && key == 'U') {
+            input_.clear();
+            ApplyCombined(transcript_.size(), true);
+            return;
+        }
+        EnsureCursorInInput();
+        if ((key == VK_BACK || key == VK_DELETE) && !HasSelection() &&
+            GetCursorPosition() <= static_cast<int>(transcript_.size())) {
+            return;
+        }
+        if (HasSelection() &&
+            GetSelectionStart() < static_cast<int>(transcript_.size())) {
+            const int selectionEnd = (std::max)(
+                GetSelectionEnd(), static_cast<int>(transcript_.size()));
+            SetSelection(static_cast<int>(transcript_.size()), selectionEnd);
+            if ((key == VK_BACK || key == VK_DELETE) &&
+                GetSelectionStart() == GetSelectionEnd()) {
+                return;
+            }
+        }
+        TextEdit::OnKeyDown(key, lParam);
+        SyncFromControl();
+    }
+
+    void OnChar(wchar_t ch) override {
+        EnsureCursorInInput();
+        if (HasSelection() &&
+            GetSelectionStart() < static_cast<int>(transcript_.size())) {
+            SetSelection(static_cast<int>(transcript_.size()),
+                         (std::max)(GetSelectionEnd(),
+                                  static_cast<int>(transcript_.size())));
+        }
+        TextEdit::OnChar(ch);
+        SyncFromControl();
+    }
+
+    void OnMouseDown(float x, float y) override {
+        TextEdit::OnMouseDown(x, y);
+        EnsureCursorInInput();
+    }
+
+private:
+    void EnsureCursorInInput() {
+        const int boundary = static_cast<int>(transcript_.size());
+        if (GetCursorPosition() < boundary) {
+            SetCursorPosition(boundary);
+        }
+        if (HasSelection() && GetSelectionStart() < boundary) {
+            SetSelection(boundary,
+                         (std::max)(GetSelectionEnd(), boundary));
+        }
+    }
+
+    void SyncFromControl() {
+        const std::wstring full = GetText();
+        if (full.rfind(transcript_, 0) != 0) {
+            // Keep the immutable transcript authoritative if a weird edit
+            // path touched it.
+            ApplyCombined(transcript_.size(), true);
+            return;
+        }
+        input_ = full.substr(transcript_.size());
+        std::wstring singleLine;
+        singleLine.reserve(input_.size());
+        for (const wchar_t ch : input_) {
+            if (ch != L'\r' && ch != L'\n') singleLine.push_back(ch);
+        }
+        const bool changed = singleLine != input_;
+        const int cursor = GetCursorPosition();
+        if (changed) {
+            input_ = std::move(singleLine);
+            ApplyCombined(transcript_.size() + input_.size(), true);
+            return;
+        }
+        const int boundary = static_cast<int>(transcript_.size());
+        if (cursor < boundary) SetCursorPosition(boundary);
+    }
+
+    void ApplyCombined(std::size_t cursorPosition, bool revealCursor) {
+        syncing_ = true;
+        SetText(transcript_ + input_);
+        SetCursorPosition(static_cast<int>(
+            (std::min)(cursorPosition, transcript_.size() + input_.size())));
+        if (revealCursor) {
+            SetCursorPosition(
+                static_cast<int>(transcript_.size() + input_.size()));
+        }
+        syncing_ = false;
+    }
+
+    void AddHistory(std::wstring line) {
+        if (!line.empty() &&
+            (history_.empty() || history_.back() != line)) {
+            history_.push_back(std::move(line));
+            if (history_.size() > 200) history_.erase(history_.begin());
+        }
+        historyIndex_ = history_.size();
+        savedDraft_.clear();
+    }
+
+    void NavigateHistory(int direction) {
+        if (history_.empty()) return;
+        if (historyIndex_ == history_.size()) savedDraft_ = input_;
+        if (direction < 0) {
+            if (historyIndex_ == 0) return;
+            --historyIndex_;
+        } else {
+            if (historyIndex_ + 1 < history_.size()) {
+                ++historyIndex_;
+            } else {
+                historyIndex_ = history_.size();
+                input_ = savedDraft_;
+                ApplyCombined(transcript_.size() + input_.size(), true);
+                return;
+            }
+        }
+        input_ = history_[historyIndex_];
+        ApplyCombined(transcript_.size() + input_.size(), true);
+    }
+
+    std::wstring transcript_;
+    std::wstring input_;
+    std::wstring savedDraft_;
+    std::vector<std::wstring> history_;
+    std::size_t historyIndex_ = 0;
+    std::function<void(const std::wstring&)> submitHandler_;
+    std::function<void()> eofHandler_;
+    bool syncing_ = false;
+};
+
+struct OutputChunk {
+    bool stderrStream = false;
+    std::vector<std::uint8_t> bytes;
+};
+
 struct RunUiState {
     std::mutex mutex;
     std::wstring command;
@@ -72,8 +275,8 @@ struct RunUiState {
     TextEncoding encoding = TextEncoding::Utf8;
     std::shared_ptr<BrokerInteractiveSession> session;
     std::mutex ioMutex;
-    std::vector<std::uint8_t> stdoutBytes;
-    std::vector<std::uint8_t> stderrBytes;
+    std::vector<OutputChunk> output;
+    std::size_t outputBytes = 0;
     bool outputTruncated = false;
 };
 
@@ -528,47 +731,31 @@ private:
         runEncoding_->SetSelectedIndex(0);
         ioHeader->AddChild(runEncoding_);
         rightColumn->AddChild(ioHeader);
-        runIoOutput_ = std::make_shared<TextEdit>();
+        auto terminal = std::make_shared<TerminalEdit>();
+        runIoOutput_ = terminal;
         runIoOutput_->SetFillWidth(true);
         runIoOutput_->SetFillHeight(true);
-        runIoOutput_->SetShowLineNumbers(false);
-        runIoOutput_->SetWrapMode(TextEdit::WrapMode::WidgetWidth);
-        runIoOutput_->SetPlaceholder(
-            L"终端：stdout/stderr 实时显示；可直接在本框末尾输入 STDIN，点击右侧发送");
-        runIoOutput_->TextChanged.connect(
-            [this](const std::wstring& value) {
-                if (syncingTerminal_) return;
-                if (value.rfind(terminalTranscript_, 0) == 0) {
-                    terminalDraft_ = value.substr(terminalTranscript_.size());
-                } else {
-                    terminalTranscript_ = value;
-                    terminalDraft_.clear();
+        terminal->SetSubmitHandler(
+            [this](const std::wstring& line) { SubmitUiLine(line); });
+        terminal->SetEofHandler([this] {
+            if (runState_ && runState_->session &&
+                runState_->session->IsActive()) {
+                runState_->session->CloseInput();
+                if (runIoStatusLabel_) {
+                    runIoStatusLabel_->SetText(L"已发送输入结束（Ctrl+D）");
                 }
-            });
+            }
+        });
         rightColumn->AddChild(runIoOutput_);
         auto ioActions = std::make_shared<RowBox>();
         ioActions->SetSpacing(8.0f);
         ioActions->SetHeight(30.0f);
         runIoStatusLabel_ = std::make_shared<Label>(
-            L"在终端末尾直接输入一行，点击发送图标提交 STDIN");
+            L"直接在右侧终端末尾输入，Enter 发送；↑/↓ 历史；Ctrl+U 清行；Ctrl+D 结束输入");
         runIoStatusLabel_->SetFillWidth(true);
         runIoStatusLabel_->SetFontSize(11.5f);
         runIoStatusLabel_->SetTextOverflow(Label::TextOverflow::Ellipsis);
         ioActions->AddChild(runIoStatusLabel_);
-        auto sendInput = std::make_shared<Button>(L"➤");
-        sendInput->SetWidth(38.0f);
-        sendInput->SetHeight(28.0f);
-        sendInput->SetHorizontalStretchWeight(0.0f);
-        sendInput->SetToolTip(L"发送终端末尾当前一行（自动追加换行）");
-        sendInput->Clicked.connect([this] { SendUiStdin(false); });
-        ioActions->AddChild(sendInput);
-        auto sendEof = std::make_shared<Button>(L"EOF");
-        sendEof->SetWidth(46.0f);
-        sendEof->SetHeight(28.0f);
-        sendEof->SetHorizontalStretchWeight(0.0f);
-        sendEof->SetToolTip(L"关闭子进程 STDIN");
-        sendEof->Clicked.connect([this] { SendUiStdin(true); });
-        ioActions->AddChild(sendEof);
         rightColumn->AddChild(ioActions);
 
         split->SetFirst(leftColumn);
@@ -624,12 +811,11 @@ private:
         runState_ = state;
         runBusy_ = true;
         runButton_->SetEnabled(false);
-        terminalTranscript_.clear();
-        terminalDraft_.clear();
+        terminalBuffer_.Reset();
+        terminalConsumedEvents_ = 0;
+        terminalTruncNoticeShown_ = false;
         if (runIoOutput_) {
-            syncingTerminal_ = true;
-            runIoOutput_->Clear();
-            syncingTerminal_ = false;
+            runIoOutput_->ResetSession();
         }
         if (runIoStatusLabel_) {
             runIoStatusLabel_->SetText(L"正在建立交互 STDIO 会话…");
@@ -657,16 +843,21 @@ private:
                     auto current = weakState.lock();
                     if (!current) return;
                     std::lock_guard<std::mutex> lock(current->ioMutex);
-                    auto& target = stderrStream ? current->stderrBytes
-                                                : current->stdoutBytes;
                     constexpr std::size_t kLimit = 128 * 1024;
-                    if (target.size() < kLimit) {
-                        const std::size_t room = kLimit - target.size();
-                        target.insert(target.end(), bytes.begin(),
-                                      bytes.begin() +
-                                          (std::min)(room, bytes.size()));
+                    if (current->outputBytes < kLimit) {
+                        const std::size_t room =
+                            kLimit - current->outputBytes;
+                        const std::size_t take =
+                            (std::min)(room, bytes.size());
+                        OutputChunk chunk;
+                        chunk.stderrStream = stderrStream;
+                        chunk.bytes.assign(bytes.begin(), bytes.begin() + take);
+                        current->output.push_back(std::move(chunk));
+                        current->outputBytes += take;
                     }
-                    if (target.size() >= kLimit) current->outputTruncated = true;
+                    if (current->outputBytes >= kLimit) {
+                        current->outputTruncated = true;
+                    }
                 },
                 &error, directory)) {
             runState_.reset();
@@ -737,40 +928,33 @@ private:
 
     void RenderInteractiveOutput(const RunUiState& state) {
         if (!runIoOutput_) return;
-        std::vector<std::uint8_t> stdoutBytes;
-        std::vector<std::uint8_t> stderrBytes;
+        std::vector<OutputChunk> pending;
         bool truncated = false;
         {
             std::lock_guard<std::mutex> lock(
                 const_cast<RunUiState&>(state).ioMutex);
-            stdoutBytes = state.stdoutBytes;
-            stderrBytes = state.stderrBytes;
+            if (terminalConsumedEvents_ < state.output.size()) {
+                pending.assign(
+                    state.output.begin() +
+                        static_cast<std::ptrdiff_t>(terminalConsumedEvents_),
+                    state.output.end());
+                terminalConsumedEvents_ = state.output.size();
+            }
             truncated = state.outputTruncated;
         }
-        std::wstring text =
-            DecodeTextBytes(stdoutBytes, state.encoding);
-        const std::wstring err =
-            DecodeTextBytes(stderrBytes, state.encoding);
-        if (!err.empty()) {
-            if (!text.empty() && text.back() != L'\n') text.push_back(L'\n');
-            text += L"[stderr]\n" + err;
+        for (const auto& chunk : pending) {
+            terminalBuffer_.Feed(
+                DecodeTextBytes(chunk.bytes, state.encoding));
         }
-        if (truncated) {
-            if (!text.empty() && text.back() != L'\n') text.push_back(L'\n');
-            text += L"[单流输出达到 128 KiB，后续内容未显示]\n";
+        if (truncated && !terminalTruncNoticeShown_) {
+            terminalBuffer_.Feed(
+                L"\n[STDIO 达到 128 KiB，后续内容未显示]\n");
+            terminalTruncNoticeShown_ = true;
         }
-        terminalTranscript_ = text;
-        const std::wstring combined = terminalTranscript_ + terminalDraft_;
-        if (runIoOutput_->GetText() != combined) {
-            syncingTerminal_ = true;
-            runIoOutput_->SetText(combined);
-            runIoOutput_->SetCursorPosition(
-                static_cast<int>(combined.size()));
-            syncingTerminal_ = false;
-        }
+        runIoOutput_->SetTranscript(terminalBuffer_.Text());
     }
 
-    void SendUiStdin(bool eof) {
+    void SubmitUiLine(const std::wstring& rawLine) {
         if (!runState_ || !runState_->session ||
             !runState_->session->IsActive()) {
             if (runIoStatusLabel_) {
@@ -778,22 +962,8 @@ private:
             }
             return;
         }
-        if (eof) {
-            runState_->session->CloseInput();
-            if (runIoStatusLabel_) runIoStatusLabel_->SetText(L"已发送 EOF");
-            return;
-        }
-        std::wstring text = terminalDraft_;
-        text.erase(std::remove_if(text.begin(), text.end(),
-                                  [](wchar_t ch) {
-                                      return ch == L'\r' || ch == L'\n';
-                                  }),
-                   text.end());
-        if (text.empty()) {
-            if (runIoStatusLabel_) runIoStatusLabel_->SetText(L"STDIN 为空");
-            return;
-        }
-        if (text.back() != L'\n' && text.back() != L'\r') text += L"\r\n";
+        std::wstring text = rawLine;
+        text += L"\r\n";
         const auto bytes = EncodeText(text, runState_->encoding);
         if (!runState_->session->SendInput(bytes)) {
             if (runIoStatusLabel_) {
@@ -801,15 +971,8 @@ private:
             }
             return;
         }
-        terminalDraft_.clear();
-        {
-            const std::wstring combined = terminalTranscript_;
-            syncingTerminal_ = true;
-            runIoOutput_->SetText(combined);
-            runIoOutput_->SetCursorPosition(
-                static_cast<int>(combined.size()));
-            syncingTerminal_ = false;
-        }
+        terminalBuffer_.Feed(L"\r\n");
+        runIoOutput_->SetTranscript(terminalBuffer_.Text());
         if (runIoStatusLabel_) {
             runIoStatusLabel_->SetText(
                 L"已发送 " + std::to_wstring(bytes.size()) + L" 字节 (" +
@@ -1431,11 +1594,11 @@ private:
     std::shared_ptr<ToggleSwitch> runConsole_;
     std::shared_ptr<TextEdit> runOutput_;
     std::shared_ptr<ComboBox> runEncoding_;
-    std::shared_ptr<TextEdit> runIoOutput_;
+    std::shared_ptr<TerminalEdit> runIoOutput_;
     std::shared_ptr<Label> runIoStatusLabel_;
-    std::wstring terminalTranscript_;
-    std::wstring terminalDraft_;
-    bool syncingTerminal_ = false;
+    TerminalBuffer terminalBuffer_;
+    std::size_t terminalConsumedEvents_ = 0;
+    bool terminalTruncNoticeShown_ = false;
     std::shared_ptr<RunUiState> runState_;
     bool runBusy_ = false;
     std::shared_ptr<TableView> taskTable_;

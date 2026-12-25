@@ -1,0 +1,41 @@
+﻿#pragma once
+
+#include <cstddef>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace zb {
+
+// Small terminal screen model used by the GUI STDIO pane. It is intentionally
+// line oriented rather than a full VT emulator, but handles the sequences that
+// commonly corrupt command-line output: SGR/CSI, OSC titles, CR progress,
+// backspace and tabs.
+class TerminalBuffer {
+public:
+    TerminalBuffer();
+
+    void Reset();
+    void Feed(std::wstring_view text);
+    std::wstring Text() const;
+
+private:
+    enum class EscapeState {
+        Normal,
+        Escape,
+        Csi,
+        Osc,
+        OscEscape,
+    };
+
+    void Put(wchar_t ch);
+    void ExecuteCsi(wchar_t finalCharacter);
+    void Trim();
+
+    std::vector<std::wstring> lines_;
+    std::size_t cursorColumn_ = 0;
+    EscapeState state_ = EscapeState::Normal;
+    std::wstring csiParameters_;
+};
+
+}  // namespace zb
