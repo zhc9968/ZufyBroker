@@ -1,6 +1,7 @@
 ﻿#include "Protocol.h"
 
 #include <algorithm>
+#include <cwctype>
 #include <limits>
 
 namespace zb {
@@ -84,7 +85,74 @@ bool EncodeFields(std::uint32_t command,
     return true;
 }
 
+InstanceConfig BuildInstanceConfig(const std::wstring& id) {
+    InstanceConfig config;
+    config.id = id;
+#ifdef ZBROKER_TEST_NAMESPACE
+    const std::wstring basePipe = L"ZBroker.UnitTest";
+    const std::wstring baseRegistry = L"Software\\ZBroker.UnitTest";
+    const std::wstring baseSingleton = L"ZBroker.UnitTest.Singleton";
+#else
+    const std::wstring basePipe = L"ZBroker.Service";
+    const std::wstring baseRegistry = L"Software\\ZBroker";
+    const std::wstring baseSingleton = L"ZBroker.Service.Singleton";
+#endif
+    const std::wstring suffix = id.empty() ? L"v3" : id + L".v3";
+    config.pipeName = L"\\\\.\\pipe\\" + basePipe + L"." + suffix;
+    config.registryKey = id.empty()
+                             ? baseRegistry
+                             : baseRegistry + L"\\Instances\\" + id;
+    config.singletonName =
+        L"Local\\" + baseSingleton + L"." + suffix;
+    return config;
+}
+
+InstanceConfig g_activeInstance = BuildInstanceConfig(L"");
+
 }  // namespace
+
+bool NormalizeInstanceId(std::wstring_view input, std::wstring* normalized,
+                         std::wstring* error) {
+    if (!normalized) return false;
+    if (input.empty()) {
+        normalized->clear();
+        return true;
+    }
+    if (input.size() > 32) {
+        if (error) *error = L"实例名不能超过 32 个字符";
+        return false;
+    }
+    std::wstring result;
+    result.reserve(input.size());
+    for (std::size_t index = 0; index < input.size(); ++index) {
+        wchar_t ch = input[index];
+        if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        const bool alphaNumeric =
+            (ch >= L'a' && ch <= L'z') || (ch >= L'0' && ch <= L'9');
+        const bool separator = ch == L'-' || ch == L'_';
+        if (!alphaNumeric && !(separator && index > 0)) {
+            if (error) {
+                *error =
+                    L"实例名只允许字母、数字、连字符和下划线，且首字符必须是字母或数字";
+            }
+            return false;
+        }
+        result.push_back(ch);
+    }
+    *normalized = std::move(result);
+    return true;
+}
+
+bool SetActiveInstance(const std::wstring& id, std::wstring* error) {
+    std::wstring normalized;
+    if (!NormalizeInstanceId(id, &normalized, error)) return false;
+    g_activeInstance = BuildInstanceConfig(normalized);
+    return true;
+}
+
+const InstanceConfig& ActiveInstance() {
+    return g_activeInstance;
+}
 
 const wchar_t* CommandName(Command command) {
     switch (command) {

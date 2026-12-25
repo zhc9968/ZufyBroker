@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace zb {
@@ -27,6 +28,21 @@ inline constexpr std::uint16_t kProtocolVersion = 3;
 inline constexpr std::size_t kFrameHeaderBytes = 16;
 inline constexpr std::size_t kMaxFrameBytes = kFrameHeaderBytes + kMaxPayloadBytes;
 inline constexpr std::uint32_t kRunTimeoutMs = 120000;
+
+struct InstanceConfig {
+    std::wstring id;
+    std::wstring pipeName;
+    std::wstring registryKey;
+    std::wstring singletonName;
+
+    bool IsDefault() const { return id.empty(); }
+};
+
+bool NormalizeInstanceId(std::wstring_view input, std::wstring* normalized,
+                         std::wstring* error = nullptr);
+bool SetActiveInstance(const std::wstring& id,
+                       std::wstring* error = nullptr);
+const InstanceConfig& ActiveInstance();
 
 enum class Command : std::uint32_t {
     Ping = 1,

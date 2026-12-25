@@ -11,6 +11,39 @@ ZBroker.exe
 无参数运行进入管理员托盘服务；带子命令运行则作为命令行客户端。不要复制并
 改名客户端：服务端只接受与自身镜像路径完全一致的进程。
 
+## 隔离实例与备用更新
+
+所有命令都接受全局选项 `--instance=<id>`。不写时使用默认实例；写
+`--instance=standby` 时使用完全隔离的备用命名空间：
+
+| 资源 | 默认实例 | standby 实例 |
+| --- | --- | --- |
+| 管道 | `\\.\pipe\ZBroker.Service.v3` | `\\.\pipe\ZBroker.Service.standby.v3` |
+| 单例 | `Local\ZBroker.Service.Singleton.v3` | `Local\ZBroker.Service.Singleton.standby.v3` |
+| 令牌 | `HKCU\Software\ZBroker\Token` | `HKCU\Software\ZBroker\Instances\standby\Token` |
+| 审计 | `%LOCALAPPDATA%\ZBroker\broker-audit.log` | `%LOCALAPPDATA%\ZBroker\instances\standby\broker-audit.log` |
+
+实例名只允许字母、数字、`-`、`_`，最长 32 字符，首字符必须为字母或数字，
+并规范化为小写。每个实例仍各自严格单实例，但不同实例可以同时运行。
+
+推荐的无中断更新流程：
+
+```powershell
+# 默认实例继续运行，不结束它
+powershell -ExecutionPolicy Bypass -File build.ps1 -NoKill
+New-Item -ItemType Directory -Force .\standby
+Copy-Item .\tmp_fast\no-kill-时间戳\ZBroker.exe .\standby\ZBroker.exe
+
+# 用独立路径、独立实例验证
+.\standby\ZBroker.exe --instance=standby ensure
+.\standby\ZBroker.exe --instance=standby ping
+.\standby\ZBroker.exe --instance=standby run --as=guest -- 'cmd.exe /d /c exit 0'
+```
+
+默认实例的客户端继续使用原命令，不会连到 standby；验证完成后再选择适当时机
+退出旧默认实例并切换到正式构建。`ensure` 内部重新启动自身时会保留同一个
+`--instance`，窗口标题和托盘提示也会显示备用实例名。
+
 ## 首次启动
 
 ```powershell
@@ -211,7 +244,7 @@ PID 与审计日志确认状态。
 ### 管理员服务未运行
 
 先运行 `ZBroker.exe ensure`。若已有旧版托盘服务，请先从旧托盘退出；
-2.1.0 使用独立管道与 protocol 3，并会轮换 HKCU 中的共享令牌。
+2.2.0 使用独立管道与 protocol 3，并会轮换当前实例自己的 HKCU 令牌。
 
 ### 认证失败 / 客户端未获授权
 

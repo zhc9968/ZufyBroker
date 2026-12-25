@@ -1,5 +1,7 @@
 ﻿#include "Cli.h"
 
+#include "Protocol.h"
+
 #include <algorithm>
 #include <cwctype>
 #include <limits>
@@ -76,25 +78,62 @@ bool ParseCommandLine(const std::vector<std::wstring>& arguments,
     *parsed = {};
     if (arguments.empty()) return true;
 
+    std::vector<std::wstring> filtered;
+    filtered.reserve(arguments.size());
+    bool afterDoubleDash = false;
+    for (std::size_t i = 0; i < arguments.size(); ++i) {
+        const std::wstring& argument = arguments[i];
+        if (!afterDoubleDash && argument == L"--") {
+            afterDoubleDash = true;
+            filtered.push_back(argument);
+            continue;
+        }
+        if (!afterDoubleDash && StartsWithIgnoreCase(argument, L"--instance=")) {
+            std::wstring normalized;
+            if (!NormalizeInstanceId(argument.substr(11), &normalized, error)) {
+                return false;
+            }
+            parsed->instanceId = std::move(normalized);
+            continue;
+        }
+        if (!afterDoubleDash && EqualsIgnoreCase(argument, L"--instance")) {
+            if (i + 1 >= arguments.size()) {
+                if (error) *error = L"--instance 后缺少实例名";
+                return false;
+            }
+            std::wstring normalized;
+            if (!NormalizeInstanceId(arguments[++i], &normalized, error)) {
+                return false;
+            }
+            parsed->instanceId = std::move(normalized);
+            continue;
+        }
+        filtered.push_back(argument);
+    }
+    if (filtered.empty()) {
+        parsed->action = Action::Serve;
+        return true;
+    }
+
     std::vector<std::wstring> tokens;
-    tokens.reserve(arguments.size());
+    tokens.reserve(filtered.size());
     std::size_t index = 0;
-    if (EqualsIgnoreCase(arguments[0], L"--client")) {
-        if (arguments.size() < 2) {
+    if (EqualsIgnoreCase(filtered[0], L"--client")) {
+        if (filtered.size() < 2) {
             if (error) *error = L"--client 后缺少命令";
             return false;
         }
         index = 1;
-    } else if (StartsWithIgnoreCase(arguments[0], L"--client=")) {
-        tokens.push_back(arguments[0].substr(9));
+    } else if (StartsWithIgnoreCase(filtered[0], L"--client=")) {
+        tokens.push_back(filtered[0].substr(9));
         if (tokens[0].empty()) {
             if (error) *error = L"--client= 后缺少命令";
             return false;
         }
         index = 1;
     }
-    tokens.insert(tokens.end(), arguments.begin() + static_cast<long long>(index),
-                  arguments.end());
+    tokens.insert(tokens.end(), filtered.begin() + static_cast<long long>(index),
+                  filtered.end());
     if (tokens.empty()) return true;
 
     const std::wstring& verb = tokens[0];
@@ -234,7 +273,7 @@ bool ParseCommandLine(const std::vector<std::wstring>& arguments,
 
 std::wstring UsageText() {
     return
-        L"ZBroker 2.1 - 单一可执行文件的多权限本机代理\n"
+        L"ZBroker 2.2 - 支持隔离备用实例的多权限本机代理\n"
         L"\n"
         L"用法：\n"
         L"  ZBroker.exe                       启动管理员服务与托盘界面\n"
@@ -244,6 +283,7 @@ std::wstring UsageText() {
         L"  ZBroker.exe run [--as=<级别>] -- <命令行>\n"
         L"                                     以指定权限层启动子进程\n"
         L"  ZBroker.exe help | version        显示帮助或版本\n"
+        L"  全局选项：--instance=<id>         使用隔离的备用实例（独立管道/令牌/审计）\n"
         L"\n"
         L"run 权限级别（省略时为 admin，保持向后兼容）：\n"
         L"  admin              提升后的管理员令牌\n"
@@ -256,7 +296,7 @@ std::wstring UsageText() {
 }
 
 std::wstring VersionText() {
-    return L"ZBroker 2.1.0 (protocol 3, four privilege layers)";
+    return L"ZBroker 2.2.0 (protocol 3, isolated standby instances)";
 }
 
 }  // namespace zb

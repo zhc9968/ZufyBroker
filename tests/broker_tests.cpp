@@ -211,6 +211,26 @@ void TestCommandLineParser() {
     CHECK(!ParseCommandLine({L"unknown"}, &parsed, &error));
     CHECK(!ParseCommandLine({L"ping", L"extra"}, &parsed, &error));
 
+    CHECK(ParseCommandLine({L"--instance=STANDBY", L"ping"}, &parsed,
+                           &error));
+    CHECK(parsed.action == Action::Ping);
+    CHECK(parsed.instanceId == L"standby");
+    CHECK(ParseCommandLine({L"ensure", L"--instance", L"Backup-2"}, &parsed,
+                           &error));
+    CHECK(parsed.action == Action::Ensure);
+    CHECK(parsed.instanceId == L"backup-2");
+    CHECK(ParseCommandLine(
+        {L"--instance=standby", L"run", L"--as=guest", L"--", L"cmd.exe",
+         L"--instance=child"},
+        &parsed, &error));
+    CHECK(parsed.instanceId == L"standby");
+    CHECK(parsed.privilege == PrivilegeLevel::Guest);
+    CHECK(parsed.processCommandLine == L"cmd.exe --instance=child");
+    CHECK(!ParseCommandLine({L"--instance=bad name", L"ping"}, &parsed,
+                            &error));
+    CHECK(!ParseCommandLine({L"--instance=-bad", L"ping"}, &parsed, &error));
+    CHECK(!ParseCommandLine({L"--instance"}, &parsed, &error));
+
     CHECK(ParseCommandLine(
         {L"run", L"--as=trustedinstaller", L"--", L"cmd.exe", L"/c", L"ver"},
         &parsed, &error));
@@ -242,6 +262,21 @@ void TestCommandLineParser() {
     CHECK(ParsePrivilege(L"untrusted", &privilege) &&
           privilege == PrivilegeLevel::Guest);
     CHECK(!ParsePrivilege(L"system", &privilege));
+
+    std::wstring normalized;
+    CHECK(NormalizeInstanceId(L"StandBy_01", &normalized, &error));
+    CHECK(normalized == L"standby_01");
+    CHECK(SetActiveInstance(L"standby", &error));
+    CHECK(!ActiveInstance().IsDefault());
+    CHECK(ActiveInstance().pipeName.find(L"standby") != std::wstring::npos);
+    CHECK(ActiveInstance().registryKey.find(L"standby") !=
+          std::wstring::npos);
+    CHECK(ActiveInstance().singletonName.find(L"standby") !=
+          std::wstring::npos);
+    CHECK(AuditPathForInstance(L"standby").find(L"instances\\standby") !=
+          std::wstring::npos);
+    CHECK(SetActiveInstance(L"", &error));
+    CHECK(ActiveInstance().IsDefault());
 
     CHECK(QuoteArgument(L"plain") == L"plain");
     CHECK(QuoteArgument(L"a b") == L"\"a b\"");

@@ -23,6 +23,7 @@ struct ParsedCommand {
     std::uint32_t pid = 0;
     std::wstring processCommandLine;
     PrivilegeLevel privilege = PrivilegeLevel::Admin;
+    std::wstring instanceId;
     bool hideServiceConsole = false;
 };
 

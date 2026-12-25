@@ -6,6 +6,7 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace zb {
@@ -60,5 +61,6 @@ private:
 };
 
 const wchar_t* OutcomeWireName(AuditOutcome outcome);
+std::wstring AuditPathForInstance(std::wstring_view instanceId);
 
 }  // namespace zb

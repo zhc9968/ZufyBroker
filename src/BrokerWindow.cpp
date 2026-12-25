@@ -78,7 +78,11 @@ public:
 
     bool Start() {
         ThemeManager::SetFollowSystem(true);
-        if (!window_.Create(1120, 700, L"ZBroker 管理员服务")) return false;
+        std::wstring title = L"ZBroker 管理员服务";
+        if (!ActiveInstance().IsDefault()) {
+            title += L" · 实例 " + ActiveInstance().id;
+        }
+        if (!window_.Create(1120, 700, title)) return false;
         window_.SetMinSize(900, 560);
         window_.SetBackdrop(Backdrop::Mica, 0x00000000);
         window_.SetIcon(LoadAppIcon(GetSystemMetrics(SM_CXICON),
@@ -167,8 +171,12 @@ private:
         title->SetFontSize(29.0f);
         title->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD);
         brand->AddChild(title);
-        auto subtitle = std::make_shared<Label>(
-            L"单文件 Windows 管理员处理服务 · 8 路本机管道 · 请求全程审计");
+        std::wstring subtitleText =
+            L"单文件 Windows 管理员处理服务 · 8 路本机管道 · 请求全程审计";
+        if (!ActiveInstance().IsDefault()) {
+            subtitleText += L" · 备用实例 " + ActiveInstance().id;
+        }
+        auto subtitle = std::make_shared<Label>(subtitleText);
         subtitle->SetFontSize(14.0f);
         subtitle->SetTextOverflow(Label::TextOverflow::Ellipsis);
         brand->AddChild(subtitle);
@@ -548,7 +556,11 @@ private:
         exitItem->danger = true;
         trayMenu_->items.push_back(exitItem);
 
-        trayAdded_ = tray_.Add(LoadAppIcon(16, 16), L"ZBroker 管理员服务");
+        std::wstring trayText = L"ZBroker 管理员服务";
+        if (!ActiveInstance().IsDefault()) {
+            trayText += L" [" + ActiveInstance().id + L"]";
+        }
+        trayAdded_ = tray_.Add(LoadAppIcon(16, 16), trayText);
         tray_.SetMenu(trayMenu_);
         tray_.DoubleClicked.connect([this] { ShowFromTray(); });
         tray_.Clicked.connect([this] { ShowFromTray(); });

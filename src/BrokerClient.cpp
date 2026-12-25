@@ -48,12 +48,13 @@ bool InvokeBroker(Command command, const std::vector<std::wstring>& arguments,
     HANDLE pipe = INVALID_HANDLE_VALUE;
     DWORD openError = ERROR_FILE_NOT_FOUND;
     for (int attempt = 0; attempt < 3; ++attempt) {
-        pipe = CreateFileW(kPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+        pipe = CreateFileW(ActiveInstance().pipeName.c_str(),
+                           GENERIC_READ | GENERIC_WRITE, 0, nullptr,
                            OPEN_EXISTING, 0, nullptr);
         if (pipe != INVALID_HANDLE_VALUE) break;
         openError = GetLastError();
         if (openError != ERROR_PIPE_BUSY) break;
-        if (!WaitNamedPipeW(kPipeName, 2000)) {
+        if (!WaitNamedPipeW(ActiveInstance().pipeName.c_str(), 2000)) {
             openError = GetLastError();
         }
     }
@@ -143,8 +144,8 @@ bool EnsureBroker(Reply* reply, std::wstring* error) {
     std::wstring lastError;
     if (PingBroker(reply, &lastError) && reply->ok) return true;
 
-    HANDLE existing =
-        OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\ZBroker.Service.Singleton.v3");
+    HANDLE existing = OpenMutexW(SYNCHRONIZE, FALSE,
+                                 ActiveInstance().singletonName.c_str());
     if (existing) {
         CloseHandle(existing);
         for (int attempt = 0; attempt < 100; ++attempt) {
@@ -168,7 +169,11 @@ bool EnsureBroker(Reply* reply, std::wstring* error) {
     execute.fMask = SEE_MASK_NOCLOSEPROCESS;
     execute.lpVerb = L"runas";
     execute.lpFile = self.c_str();
-    execute.lpParameters = L"--service --hidden-console";
+    std::wstring parameters = L"--service --hidden-console";
+    if (!ActiveInstance().IsDefault()) {
+        parameters += L" --instance=" + ActiveInstance().id;
+    }
+    execute.lpParameters = parameters.c_str();
     execute.nShow = SW_SHOWNORMAL;
     if (!ShellExecuteExW(&execute)) {
         const DWORD code = GetLastError();

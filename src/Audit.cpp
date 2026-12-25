@@ -12,7 +12,7 @@ namespace {
 
 constexpr std::size_t kRetainedEvents = 250;
 
-std::wstring AuditFilePath() {
+std::filesystem::path AuditDirectory() {
     PWSTR localAppData = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DEFAULT,
                                     nullptr, &localAppData)) ||
@@ -22,6 +22,12 @@ std::wstring AuditFilePath() {
     std::filesystem::path path(localAppData);
     CoTaskMemFree(localAppData);
     path /= L"ZBroker";
+    return path;
+}
+
+std::wstring AuditFilePath() {
+    auto path = AuditDirectory();
+    if (path.empty()) return {};
     path /= L"broker-audit.log";
     return path.wstring();
 }
@@ -59,6 +65,16 @@ const wchar_t* OutcomeWireName(AuditOutcome outcome) {
         case AuditOutcome::Failure: return L"failure";
         default: return L"unknown";
     }
+}
+
+std::wstring AuditPathForInstance(std::wstring_view instanceId) {
+    if (instanceId.empty()) return AuditFilePath();
+    auto path = AuditDirectory();
+    if (path.empty()) return {};
+    path /= L"instances";
+    path /= std::wstring(instanceId);
+    path /= L"broker-audit.log";
+    return path.wstring();
 }
 
 AuditLog::AuditLog(std::wstring path)

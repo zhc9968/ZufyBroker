@@ -18,6 +18,16 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 `dist` 服务，可加 `-NoKill`，输出会写到
 `tmp_fast\no-kill-时间戳\ZBroker.exe`。
 
+更新/验证候选版本时，把候选 EXE 放到独立的 `standby\ZBroker.exe`，用
+`--instance=standby` 启动。它拥有独立的管道、单例互斥体、HKCU 令牌和审计
+目录，不会停掉或污染默认实例：
+
+```powershell
+Copy-Item .\tmp_fast\no-kill-时间戳\ZBroker.exe .\standby\ZBroker.exe
+.\standby\ZBroker.exe --instance=standby ensure
+.\standby\ZBroker.exe --instance=standby ping
+```
+
 首次启动：
 
 ```powershell
@@ -54,6 +64,9 @@ powershell -ExecutionPolicy Bypass -File build.ps1
   从不申请停止权限、不停止或重配 Windows Modules Installer。
 - **并发管道**：8 个命名管道实例并行服务。握手与响应各有 5 秒超时；一个
   `run` 等待子进程时不会冻结 UI，也不会堵住其他客户端。
+- **隔离实例**：`--instance=<id>` 为每个实例派生独立的命名管道、单实例
+  互斥体、HKCU 令牌键与审计路径。默认实例与备用实例可同时运行，各自仍严格
+  单实例；实例名只允许字母、数字、`-`、`_`。
 - **严格进程认证**：管道 DACL 只授予当前用户、Administrators 和 SYSTEM，
   并设置 Low 完整性标签。客户端还必须来自与管理员服务完全相同的 EXE 路径，
   并提交管理员服务生成的 256 位随机令牌。
@@ -92,6 +105,8 @@ powershell -ExecutionPolicy Bypass -File tools\run_tests.ps1
 
 ## 版本与升级
 
-当前版本为 2.1.0，使用独立的 `ZBroker.Service.v3` 管道和 protocol 3。
+当前版本为 2.2.0，默认实例使用 `ZBroker.Service.v3` 管道和 protocol 3。
+`--instance=standby` 使用 `ZBroker.Service.standby.v3`、独立单例、独立令牌
+和独立审计目录。默认实例名称与 2.1.0 保持一致。
 它与 2.0.x 及更早版本的管道协议不兼容。升级前先从旧托盘菜单退出旧服务；
 不要同时保留两个版本的托盘服务。

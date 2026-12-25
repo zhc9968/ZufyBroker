@@ -212,7 +212,7 @@ public:
             DWORD openMode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
             if (index == 0) openMode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
             pipes_[index] = CreateNamedPipeW(
-                kPipeName, openMode,
+                ActiveInstance().pipeName.c_str(), openMode,
                 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT |
                     PIPE_REJECT_REMOTE_CLIENTS,
                 static_cast<DWORD>(kWorkerCount),

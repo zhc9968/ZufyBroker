@@ -23,9 +23,13 @@
    身份。只允许查询状态和按需启动；禁止申请停止权限、调用
    `ControlService(...STOP)`、停止或重配 Windows Modules Installer，也不得
    新增通用 SYSTEM 提权档位。
-9. `.h/.cpp` 使用 UTF-8 BOM；`.ps1` 与 `.md` 使用纯 ASCII/UTF-8 无 BOM。
+9. `--instance=<id>` 是进程级命名空间，必须派生独立管道、单例、令牌与审计；
+   默认实例的旧名称不可改变。实例名仅允许规范化后的 `[a-z0-9][a-z0-9_-]*`，
+   不得用环境变量或未校验字符串拼接内核对象名。默认与备用实例互不停止、
+   互不覆盖令牌和日志。
+10. `.h/.cpp` 使用 UTF-8 BOM；`.ps1` 与 `.md` 使用纯 ASCII/UTF-8 无 BOM。
    PowerShell 脚本保持 Windows PowerShell 5.1 可解析。
-10. UI 使用 `third_party/ZufyUI` 的正式提交快照。更新时必须记录上游版本和
+11. UI 使用 `third_party/ZufyUI` 的正式提交快照。更新时必须记录上游版本和
    commit，先确认上游工作区已提交且干净，再整份复制公共头；不得复制未提交
    文件、构建缓存、Demo 产物或 `temp/`。
 

@@ -29,13 +29,15 @@ bool IsTokenHex(const std::wstring& token) {
 std::wstring LoadToken() {
     DWORD type = 0;
     DWORD bytes = 0;
-    if (RegGetValueW(HKEY_CURRENT_USER, kRegistryKey, kTokenValue,
+    if (RegGetValueW(HKEY_CURRENT_USER, ActiveInstance().registryKey.c_str(),
+                     kTokenValue,
                      RRF_RT_REG_SZ, &type, nullptr, &bytes) != ERROR_SUCCESS ||
         bytes < sizeof(wchar_t) || bytes > 4096) {
         return {};
     }
     std::wstring token(bytes / sizeof(wchar_t), L'\0');
-    if (RegGetValueW(HKEY_CURRENT_USER, kRegistryKey, kTokenValue,
+    if (RegGetValueW(HKEY_CURRENT_USER, ActiveInstance().registryKey.c_str(),
+                     kTokenValue,
                      RRF_RT_REG_SZ, &type, token.data(), &bytes) !=
         ERROR_SUCCESS) {
         return {};
@@ -64,9 +66,9 @@ bool GenerateAndStoreToken(std::wstring* token, std::wstring* error) {
     }
 
     HKEY key = nullptr;
-    LSTATUS result = RegCreateKeyExW(HKEY_CURRENT_USER, kRegistryKey, 0, nullptr,
-                                     REG_OPTION_NON_VOLATILE, KEY_SET_VALUE,
-                                     nullptr, &key, nullptr);
+    LSTATUS result = RegCreateKeyExW(
+        HKEY_CURRENT_USER, ActiveInstance().registryKey.c_str(), 0, nullptr,
+        REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &key, nullptr);
     if (result != ERROR_SUCCESS) {
         if (error) *error = L"无法创建令牌注册表项：" + FormatWin32Error(result);
         return false;

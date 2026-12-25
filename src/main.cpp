@@ -113,7 +113,7 @@ int RunService(bool hideOwnedConsole) {
     FreeConsole();
 
     HANDLE singleton = CreateMutexW(
-        nullptr, TRUE, L"Local\\ZBroker.Service.Singleton.v3");
+        nullptr, TRUE, zb::ActiveInstance().singletonName.c_str());
     const DWORD singletonError = GetLastError();
     if (!singleton) {
         const std::wstring message =
@@ -127,7 +127,8 @@ int RunService(bool hideOwnedConsole) {
         return 0;
     }
 
-    zb::BrokerService service;
+    zb::BrokerService service(
+        zb::AuditPathForInstance(zb::ActiveInstance().id));
     std::wstring error;
     if (!service.Start(&error)) {
         MessageBoxW(nullptr, error.c_str(), L"ZBroker 启动失败",
@@ -168,6 +169,9 @@ int wmain(int argc, wchar_t** argv) {
     std::wstring parseError;
     if (!ParseCommandLine(arguments, &parsed, &parseError)) {
         return WriteFailure(parseError, L"INVALID_ARGUMENTS");
+    }
+    if (!SetActiveInstance(parsed.instanceId, &parseError)) {
+        return WriteFailure(parseError, L"INVALID_INSTANCE");
     }
 
     switch (parsed.action) {
