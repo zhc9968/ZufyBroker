@@ -102,12 +102,14 @@
     <ClInclude Include="src\BrokerWindow.h" />
     <ClInclude Include="src\Cli.h" />
     <ClInclude Include="src\Common.h" />
+    <ClInclude Include="src\ConsoleHost.h" />
     <ClInclude Include="src\Privilege.h" />
     <ClInclude Include="src\Policy.h" />
     <ClInclude Include="src\Protocol.h" />
     <ClInclude Include="src\Security.h" />
     <ClInclude Include="src\TextCodec.h" />
     <ClInclude Include="src\TerminalBuffer.h" />
+    <ClInclude Include="src\TerminalEditModel.h" />
   </ItemGroup>
 
   <ItemGroup>
@@ -121,6 +123,7 @@
     <ClCompile Include="src\BrokerWindow.cpp" />
     <ClCompile Include="src\Cli.cpp" />
     <ClCompile Include="src\Common.cpp" />
+    <ClCompile Include="src\ConsoleHost.cpp" />
     <ClCompile Include="src\Privilege.cpp" />
     <ClCompile Include="src\Policy.cpp" />
     <ClCompile Include="src\Protocol.cpp" />

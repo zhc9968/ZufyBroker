@@ -2,10 +2,12 @@
 
 #include "BrokerClient.h"
 #include "BrokerService.h"
+#include "Cli.h"
 #include "Common.h"
 #include "Policy.h"
 #include "Privilege.h"
 #include "TerminalBuffer.h"
+#include "TerminalEditModel.h"
 
 #include "ZDataViewer.h"
 #include "ZufyUI.h"
@@ -67,6 +69,10 @@ public:
     TerminalEdit() {
         SetShowLineNumbers(false);
         SetWrapMode(WrapMode::WidgetWidth);
+        FontSpec font;
+        font.familyName = L"Consolas";
+        font.size = 13.5f;
+        SetBaseFont(font);
         SetPlaceholder(
             L"终端：stdout/stderr 实时显示；直接在末尾输入，Enter 发送");
     }
@@ -87,15 +93,35 @@ public:
 
     void SetTranscript(const std::wstring& transcript) {
         if (transcript == transcript_) return;
-        const int oldStart = static_cast<int>(transcript_.size());
-        const int relativeCursor =
-            (std::max)(0, GetCursorPosition() - oldStart);
+        const std::wstring oldTranscript = transcript_;
+        const bool appended =
+            transcript.size() >= oldTranscript.size() &&
+            transcript.compare(0, oldTranscript.size(), oldTranscript) == 0;
+        const int oldCursor = GetCursorPosition();
+        const int oldSelectionStart = GetSelectionStart();
+        const int oldSelectionEnd = GetSelectionEnd();
+        const bool wasAtEnd =
+            oldCursor ==
+            static_cast<int>(oldTranscript.size() + input_.size());
         transcript_ = transcript;
-        const int newCursor = static_cast<int>(
-            transcript_.size() +
-            std::min<std::size_t>(
-                static_cast<std::size_t>(relativeCursor), input_.size()));
-        ApplyCombined(static_cast<std::size_t>(newCursor), false);
+        if (!appended) {
+            ApplyCombined(transcript_.size() + input_.size(), true);
+            return;
+        }
+        const TerminalSelectionMap mapping =
+            RemapTerminalSelectionAfterAppend(
+                static_cast<int>(oldTranscript.size()),
+                static_cast<int>(transcript_.size()), input_.size(),
+                oldCursor, oldSelectionStart, oldSelectionEnd);
+        syncing_ = true;
+        SetText(transcript_ + input_);
+        if (mapping.hasSelection) {
+            SetSelection(mapping.anchor, mapping.cursor);
+        } else {
+            SetCursorPosition(mapping.cursor);
+            if (wasAtEnd) EnsureCursorVisible();
+        }
+        syncing_ = false;
     }
 
     std::wstring Draft() const { return input_; }
@@ -121,8 +147,11 @@ protected:
             return;
         }
         if (ctrl && key == 'A') {
-            SetSelection(static_cast<int>(transcript_.size()),
-                         static_cast<int>(GetText().size()));
+            TextEdit::OnKeyDown(key, lParam);
+            return;
+        }
+        if (ctrl && key == 'C') {
+            TextEdit::OnKeyDown(key, lParam);
             return;
         }
         if (ctrl && key == 'D') {
@@ -163,11 +192,6 @@ protected:
         }
         TextEdit::OnChar(ch);
         SyncFromControl();
-    }
-
-    void OnMouseDown(float x, float y) override {
-        TextEdit::OnMouseDown(x, y);
-        EnsureCursorInInput();
     }
 
 private:
@@ -271,7 +295,6 @@ struct RunUiState {
     std::wstring privilege;
     std::wstring displayName;
     std::wstring startedAt;
-    bool visibleWindow = false;
     TextEncoding encoding = TextEncoding::Utf8;
     std::shared_ptr<BrokerInteractiveSession> session;
     std::mutex ioMutex;
@@ -331,27 +354,47 @@ public:
     void StopFromOwner() { RequestStop(); }
 
 private:
-    bool ShowZufyConfirmation(const ConfirmationRequest& request) {
+    ConfirmationDecision ShowZufyConfirmation(
+        const ConfirmationRequest& request) {
         MessageBox::SetLanguage(MessageBox::Lang::Chinese);
-        MessageBox box(&window_, request.title, request.message,
+        auto content = std::make_shared<ColumnBox>();
+        content->SetSpacing(10.0f);
+        auto prompt = std::make_shared<Label>(request.message);
+        prompt->SetTextOverflow(Label::TextOverflow::Wrap);
+        content->AddChild(prompt);
+        auto reasonLabel = std::make_shared<Label>(
+            L"拒绝原因（可填写，拒绝时会写入回复和审计）");
+        reasonLabel->SetFontSize(12.0f);
+        content->AddChild(reasonLabel);
+        auto reason = std::make_shared<TextBox>();
+        reason->SetFillWidth(true);
+        reason->SetHeight(34.0f);
+        reason->SetMaxLength(300);
+        reason->SetPlaceholder(L"例如：目标不明、来源不可信、当前正在更新");
+        content->AddChild(reason);
+        MessageBox box(&window_, request.title, content,
                        MessageBox::Icon::Warning,
                        FastButton::Yes | FastButton::No, false);
         box.SetAccessibilityEnabled(false);
         box.RunModal(&window_);
-        return box.GetResult() == FastButton::Yes;
+        ConfirmationDecision decision;
+        decision.confirmed = box.GetResult() == FastButton::Yes;
+        if (!decision.confirmed) decision.reason = Trim(reason->GetText());
+        return decision;
     }
 
-    bool ConfirmOnUi(const ConfirmationRequest& request) {
+    ConfirmationDecision ConfirmOnUi(const ConfirmationRequest& request) {
         if (GetCurrentThreadId() == uiThreadId_) {
             return ShowZufyConfirmation(request);
         }
-        auto promise = std::make_shared<std::promise<bool>>();
+        auto promise =
+            std::make_shared<std::promise<ConfirmationDecision>>();
         auto future = promise->get_future();
         const bool queued = detail::QueueToUIThread(
             [this, request, promise] {
                 promise->set_value(ShowZufyConfirmation(request));
             });
-        if (!queued) return false;
+        if (!queued) return {};
         return future.get();
     }
 
@@ -360,7 +403,7 @@ private:
                                          const std::wstring& hint) {
         auto card = std::make_shared<Card>();
         card->SetFillWidth(true);
-        card->SetPadding(16.0f);
+        card->SetPadding(18.0f);
 
         auto column = std::make_shared<ColumnBox>();
         column->SetSpacing(4.0f);
@@ -385,19 +428,18 @@ private:
 
     void BuildLayout() {
         auto root = window_.GetRootColumnBox();
-        root->SetMargin(Thickness(16.0f, 12.0f, 16.0f, 14.0f));
+        root->SetMargin(Thickness(18.0f, 14.0f, 18.0f, 16.0f));
         root->SetSpacing(0.0f);
 
         tabs_ = std::make_shared<TabView>();
         tabs_->SetFillWidth(true);
         tabs_->SetFillHeight(true);
-        tabs_->SetAnimationDuration(0.12f);
 
         auto page = std::make_shared<ColumnBox>();
         page->SetFillWidth(true);
         page->SetFillHeight(true);
-        page->SetSpacing(12.0f);
-        page->SetMargin(Thickness(4.0f, 8.0f, 4.0f, 0.0f));
+        page->SetSpacing(14.0f);
+        page->SetMargin(Thickness(12.0f, 10.0f, 12.0f, 8.0f));
 
         auto heroCard = std::make_shared<Card>();
         heroCard->SetFillWidth(true);
@@ -545,13 +587,13 @@ private:
         auto content = std::make_shared<ColumnBox>();
         content->SetFillWidth(true);
         content->SetSpacing(12.0f);
-        content->SetMargin(Thickness(4.0f, 8.0f, 4.0f, 0.0f));
+        content->SetMargin(Thickness(12.0f, 10.0f, 12.0f, 10.0f));
         pageScroll->SetContent(content);
         page->AddChild(pageScroll);
 
         auto intro = std::make_shared<Card>();
         intro->SetFillWidth(true);
-        intro->SetPadding(18.0f);
+        intro->SetPadding(22.0f);
         auto introColumn = std::make_shared<ColumnBox>();
         introColumn->SetSpacing(5.0f);
         auto title = std::make_shared<Label>(L"在 ZBroker 内运行命令");
@@ -569,7 +611,7 @@ private:
 
         auto editorCard = std::make_shared<Card>();
         editorCard->SetFillWidth(true);
-        editorCard->SetPadding(18.0f);
+        editorCard->SetPadding(20.0f);
         auto editorColumn = std::make_shared<ColumnBox>();
         editorColumn->SetSpacing(10.0f);
 
@@ -633,15 +675,57 @@ private:
         directoryRow->AddChild(runDirectory_);
         editorColumn->AddChild(directoryRow);
 
+        auto consoleRow = std::make_shared<RowBox>();
+        consoleRow->SetSpacing(10.0f);
+        consoleRow->SetHeight(36.0f);
+        auto consoleLabel = std::make_shared<Label>(L"真实控制台");
+        consoleLabel->SetWidth(92.0f);
+        consoleLabel->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        consoleRow->AddChild(consoleLabel);
+        runConsoleMode_ = std::make_shared<ComboBox>();
+        runConsoleMode_->SetWidth(236.0f);
+        runConsoleMode_->SetHeight(36.0f);
+        runConsoleMode_->SetHorizontalStretchWeight(0.0f);
+        runConsoleMode_->AddItem(L"新控制台并重定向");
+        runConsoleMode_->AddItem(L"仅分配新控制台");
+        runConsoleMode_->AddItem(L"重定向到现有控制台");
+        runConsoleMode_->SetSelectedIndex(0);
+        runConsoleMode_->SelectionChanged.connect(
+            [this](int) { UpdateConsoleModeControls(); });
+        consoleRow->AddChild(runConsoleMode_);
+        runConsolePid_ = std::make_shared<TextBox>();
+        runConsolePid_->SetWidth(126.0f);
+        runConsolePid_->SetHeight(36.0f);
+        runConsolePid_->SetMaxLength(10);
+        runConsolePid_->SetPlaceholder(L"目标 PID");
+        consoleRow->AddChild(runConsolePid_);
+        runConsoleModeHint_ = std::make_shared<Label>(L"");
+        runConsoleModeHint_->SetFillWidth(true);
+        runConsoleModeHint_->SetFontSize(12.0f);
+        runConsoleModeHint_->SetTextOverflow(Label::TextOverflow::Ellipsis);
+        consoleRow->AddChild(runConsoleModeHint_);
+        editorColumn->AddChild(consoleRow);
+
         auto actions = std::make_shared<RowBox>();
         actions->SetSpacing(8.0f);
         actions->SetHeight(36.0f);
-        runButton_ = std::make_shared<Button>(L"以所选权限运行");
-        runButton_->SetWidth(152.0f);
+        runButton_ = std::make_shared<Button>(L"交互 STDIO 运行");
+        runButton_->SetWidth(146.0f);
         runButton_->SetHeight(36.0f);
         runButton_->SetHorizontalStretchWeight(0.0f);
+        runButton_->SetToolTip(
+            L"通过匿名管道建立长连接 STDIO 会话，可在右侧终端实时输入输出");
         runButton_->Clicked.connect([this] { StartRunFromWindow(); });
         actions->AddChild(runButton_);
+        runConsoleButton_ = std::make_shared<Button>(L"新控制台并重定向");
+        runConsoleButton_->SetWidth(166.0f);
+        runConsoleButton_->SetHeight(36.0f);
+        runConsoleButton_->SetHorizontalStretchWeight(0.0f);
+        runConsoleButton_->SetToolTip(
+            L"使用独立的真实 Windows 控制台 API；不经过右侧管道终端");
+        runConsoleButton_->Clicked.connect(
+            [this] { StartRealConsoleFromWindow(); });
+        actions->AddChild(runConsoleButton_);
         auto clear = std::make_shared<Button>(L"清空结果");
         clear->SetWidth(104.0f);
         clear->SetHeight(36.0f);
@@ -650,12 +734,6 @@ private:
             if (runOutput_) runOutput_->Clear();
         });
         actions->AddChild(clear);
-        runConsole_ = std::make_shared<ToggleSwitch>(false);
-        runConsole_->SetSize(150.0f, 28.0f);
-        runConsole_->SetLabel(L"自然窗口模式");
-        runConsole_->SetToolTip(
-            L"auto：不强制新控制台，按系统自然启动类决定是否显示窗口；受 AllowWindow 约束");
-        actions->AddChild(runConsole_);
         runStatusLabel_ = std::make_shared<Label>(
             L"选择权限并输入命令。默认选中标准用户。");
         runStatusLabel_->SetFillWidth(true);
@@ -680,6 +758,7 @@ private:
         leftColumn->SetFillWidth(true);
         leftColumn->SetFillHeight(true);
         leftColumn->SetSpacing(6.0f);
+        leftColumn->SetMargin(Thickness(2.0f, 2.0f, 8.0f, 2.0f));
         auto outputTitle = std::make_shared<RowBox>();
         outputTitle->SetSpacing(8.0f);
         auto outputLabel = std::make_shared<Label>(L"应用执行记录");
@@ -701,12 +780,19 @@ private:
         runOutput_->SetShowLineNumbers(false);
         runOutput_->SetWrapMode(TextEdit::WrapMode::WidgetWidth);
         runOutput_->SetPlaceholder(L"应用执行状态将显示在这里");
+        {
+            FontSpec font;
+            font.familyName = L"Consolas";
+            font.size = 13.0f;
+            runOutput_->SetBaseFont(font);
+        }
         leftColumn->AddChild(runOutput_);
 
         auto rightColumn = std::make_shared<ColumnBox>();
         rightColumn->SetFillWidth(true);
         rightColumn->SetFillHeight(true);
         rightColumn->SetSpacing(6.0f);
+        rightColumn->SetMargin(Thickness(8.0f, 2.0f, 2.0f, 2.0f));
         auto ioHeader = std::make_shared<RowBox>();
         ioHeader->SetSpacing(8.0f);
         auto ioTitle = std::make_shared<Label>(L"STDIO 交互输出");
@@ -762,6 +848,7 @@ private:
         split->SetSecond(rightColumn);
         content->AddChild(split);
         UpdatePrivilegeDescription();
+        UpdateConsoleModeControls();
         return page;
     }
 
@@ -771,6 +858,31 @@ private:
         const auto level = static_cast<PrivilegeLevel>(index);
         privilegeDetailLabel_->SetText(PrivilegeDescription(level));
         privilegeDetailLabel_->SetToolTip(PrivilegeDescription(level));
+    }
+
+    void UpdateConsoleModeControls() {
+        if (!runConsoleMode_ || !runConsolePid_ || !runConsoleButton_ ||
+            !runConsoleModeHint_) {
+            return;
+        }
+        const int index = std::clamp(runConsoleMode_->GetSelectedIndex(), 0, 2);
+        if (index == 0) {
+            runConsoleButton_->SetText(L"新控制台并重定向");
+            runConsoleModeHint_->SetText(
+                L"分配真实控制台并把 stdin/stdout/stderr 绑定到该窗口");
+        } else if (index == 1) {
+            runConsoleButton_->SetText(L"仅分配新控制台");
+            runConsoleModeHint_->SetText(
+                L"直接以 CREATE_NEW_CONSOLE 启动，标准句柄由新控制台初始化");
+        } else {
+            runConsoleButton_->SetText(L"重定向到现有控制台");
+            runConsoleModeHint_->SetText(
+                L"填写已附加控制台的进程 PID；标准输入输出将绑定到该控制台");
+        }
+        runConsoleModeHint_->SetToolTip(runConsoleModeHint_->GetText());
+        runConsolePid_->SetEnabled(index == 2);
+        runConsolePid_->SetPlaceholder(
+            index == 2 ? L"控制台进程 PID" : L"仅 attach 模式使用");
     }
 
     void StartRunFromWindow() {
@@ -799,7 +911,6 @@ private:
         state->privilege = PrivilegeWireName(level);
         state->displayName = PrivilegeDisplayName(level);
         state->startedAt = CurrentTimeText();
-        state->visibleWindow = runConsole_ && runConsole_->IsOn();
         const int encodingIndex =
             std::clamp(runEncoding_ ? runEncoding_->GetSelectedIndex() : 0,
                        0, 4);
@@ -832,7 +943,6 @@ private:
 
         RunOptions options;
         options.interactive = true;
-        options.visibleWindow = state->visibleWindow;
         options.encoding = state->encoding;
         std::wstring error;
         auto weakState = std::weak_ptr<RunUiState>(state);
@@ -872,6 +982,80 @@ private:
             runIoStatusLabel_->SetText(
                 L"交互会话运行中 · 可在 STDIN 输入敏感参数");
         }
+    }
+
+    void StartRealConsoleFromWindow() {
+        if (!runPrivilege_ || !runCommand_ || !runDirectory_ ||
+            !runStatusLabel_ || !runConsoleMode_) {
+            return;
+        }
+        const std::wstring command = Trim(runCommand_->GetText());
+        const std::wstring directory = Trim(runDirectory_->GetText());
+        if (command.empty() || directory.empty()) {
+            runStatusLabel_->SetText(L"命令行和工作目录都不能为空");
+            runStatusLabel_->SetTextColor(Argb(255, 170, 35, 24));
+            return;
+        }
+        SecurityPolicy policy;
+        std::wstring policyError;
+        if (!LoadPolicy(&policy, &policyError)) {
+            runStatusLabel_->SetText(policyError);
+            runStatusLabel_->SetTextColor(Argb(255, 170, 35, 24));
+            return;
+        }
+        if (!policy.allowConsole) {
+            runStatusLabel_->SetText(
+                L"持久策略 AllowConsole=0，禁止真实控制台分配/重定向；请在安全设置页启用");
+            runStatusLabel_->SetTextColor(Argb(255, 170, 35, 24));
+            return;
+        }
+        RunOptions options;
+        const int modeIndex =
+            std::clamp(runConsoleMode_->GetSelectedIndex(), 0, 2);
+        if (modeIndex == 0) {
+            options.consoleMode = ConsoleMode::CreateAndAttach;
+        } else if (modeIndex == 1) {
+            options.consoleMode = ConsoleMode::Create;
+        } else {
+            std::uint32_t attachPid = 0;
+            const std::wstring pidText =
+                runConsolePid_ ? Trim(runConsolePid_->GetText()) : L"";
+            if (!ParsePid(pidText, &attachPid)) {
+                runStatusLabel_->SetText(
+                    L"重定向模式需要有效的目标控制台 PID");
+                runStatusLabel_->SetTextColor(Argb(255, 170, 35, 24));
+                return;
+            }
+            options.consoleMode = ConsoleMode::Attach;
+            options.consoleAttachPid = attachPid;
+        }
+        const auto level = static_cast<PrivilegeLevel>(
+            std::clamp(runPrivilege_->GetSelectedIndex(), 0, 3));
+        std::thread([command, directory, level, options] {
+            Reply ignored;
+            std::wstring ignoredError;
+            RunProcessViaBroker(command, level, options, &ignored,
+                                &ignoredError, directory);
+        }).detach();
+        std::wstring modeText = L"新控制台并重定向标准输入输出";
+        if (options.consoleMode == ConsoleMode::Create) {
+            modeText = L"仅分配新真实控制台";
+        } else if (options.consoleMode == ConsoleMode::Attach) {
+            modeText = L"将标准输入输出重定向到控制台 PID " +
+                       std::to_wstring(options.consoleAttachPid);
+        }
+        if (runOutput_) {
+            runOutput_->AppendPlainText(
+                L"\n[" + CurrentTimeText() + L"] 真实控制台任务（" +
+                modeText + L"，" +
+                PrivilegeDisplayName(level) + L"）：\n    " + command +
+                L"\n    该任务在“任务管理”中跟踪；不经过右侧 STDIO 管道。");
+            runOutput_->SetCursorPosition(
+                static_cast<int>(runOutput_->GetText().size()));
+        }
+        runStatusLabel_->SetText(
+            L"已提交真实控制台任务：" + modeText);
+        runStatusLabel_->SetTextColor(Argb(255, 24, 125, 75));
     }
 
     void PollRunFromWindow() {
@@ -971,8 +1155,6 @@ private:
             }
             return;
         }
-        terminalBuffer_.Feed(L"\r\n");
-        runIoOutput_->SetTranscript(terminalBuffer_.Text());
         if (runIoStatusLabel_) {
             runIoStatusLabel_->SetText(
                 L"已发送 " + std::to_wstring(bytes.size()) + L" 字节 (" +
@@ -984,12 +1166,12 @@ private:
         auto page = std::make_shared<ColumnBox>();
         page->SetFillWidth(true);
         page->SetFillHeight(true);
-        page->SetSpacing(12.0f);
-        page->SetMargin(Thickness(4.0f, 8.0f, 4.0f, 0.0f));
+        page->SetSpacing(14.0f);
+        page->SetMargin(Thickness(12.0f, 10.0f, 12.0f, 8.0f));
 
         auto intro = std::make_shared<Card>();
         intro->SetFillWidth(true);
-        intro->SetPadding(18.0f);
+        intro->SetPadding(22.0f);
         auto introColumn = std::make_shared<ColumnBox>();
         introColumn->SetSpacing(5.0f);
         auto title = std::make_shared<Label>(L"任务管理");
@@ -1162,9 +1344,31 @@ private:
                 L"确认终止任务 #" + std::to_wstring(selectedTaskId_) +
                 (tree ? L" 及其子进程树吗？" : L" 吗？") +
                 L"\n该操作不可恢复。";
-            if (!ShowZufyConfirmation(
-                    {L"终止任务确认", prompt})) {
-                SetTaskStatus(L"用户取消终止任务", false);
+            const ConfirmationDecision decision =
+                ShowZufyConfirmation({L"终止任务确认", prompt});
+            if (!decision.confirmed) {
+                const std::wstring reason =
+                    decision.reason.empty() ? L"未填写"
+                                            : decision.reason;
+                std::wstring target =
+                    L"#" + std::to_wstring(selectedTaskId_);
+                if (taskSnapshot_) {
+                    for (const auto& task : *taskSnapshot_) {
+                        if (task.id == selectedTaskId_) {
+                            target += L" PID " +
+                                      std::to_wstring(task.pid);
+                            break;
+                        }
+                    }
+                }
+                const std::wstring detail =
+                    L"用户拒绝终止任务｜原因：" + reason;
+                service_.Audit().Record(
+                    GetCurrentProcessId(), GetModulePath(),
+                    L"TaskTerminate", target, AuditOutcome::Denied,
+                    detail, L"", L"ZBroker 窗口（本进程）");
+                SetTaskStatus(L"用户取消终止任务｜原因：" + reason,
+                              false);
                 return;
             }
         }
@@ -1207,6 +1411,7 @@ private:
         row->AddChild(text);
         auto toggle = std::make_shared<ToggleSwitch>(false);
         toggle->SetSize(48.0f, 24.0f);
+        toggle->Toggled.connect([this](bool) { OnPolicyEdited(); });
         row->AddChild(toggle);
         parent->AddChild(row);
         *target = toggle;
@@ -1216,12 +1421,12 @@ private:
         auto page = std::make_shared<ColumnBox>();
         page->SetFillWidth(true);
         page->SetFillHeight(true);
-        page->SetSpacing(12.0f);
-        page->SetMargin(Thickness(4.0f, 8.0f, 4.0f, 0.0f));
+        page->SetSpacing(14.0f);
+        page->SetMargin(Thickness(12.0f, 10.0f, 12.0f, 8.0f));
 
         auto intro = std::make_shared<Card>();
         intro->SetFillWidth(true);
-        intro->SetPadding(18.0f);
+        intro->SetPadding(22.0f);
         auto introColumn = std::make_shared<ColumnBox>();
         introColumn->SetSpacing(5.0f);
         auto title = std::make_shared<Label>(L"安全策略与调用者名单");
@@ -1230,6 +1435,7 @@ private:
         introColumn->AddChild(title);
         auto text = std::make_shared<Label>(
             L"本页保存到当前实例独立的 HKLM 持久策略，提升后的服务每次请求重新读取。"
+            L"任一开关、名单模式或名单内容修改后都会实时写回。"
             L"普通调用参数只能缩小本次行为，不能绕过这里的权限、捕获、控制台和确认限制。");
         text->SetFontSize(13.0f);
         text->SetTextOverflow(Label::TextOverflow::Wrap);
@@ -1248,7 +1454,7 @@ private:
 
         auto permissions = std::make_shared<Card>();
         permissions->SetFillWidth(true);
-        permissions->SetPadding(18.0f);
+        permissions->SetPadding(20.0f);
         auto permissionColumn = std::make_shared<ColumnBox>();
         permissionColumn->SetSpacing(8.0f);
         auto permissionTitle = std::make_shared<Label>(L"允许执行的权限层");
@@ -1269,7 +1475,7 @@ private:
 
         auto behavior = std::make_shared<Card>();
         behavior->SetFillWidth(true);
-        behavior->SetPadding(18.0f);
+        behavior->SetPadding(20.0f);
         auto behaviorColumn = std::make_shared<ColumnBox>();
         behaviorColumn->SetSpacing(8.0f);
         auto behaviorTitle = std::make_shared<Label>(L"确认与单次能力策略");
@@ -1288,7 +1494,11 @@ private:
                      L"允许 --capture 批处理捕获及 --interactive / UI 长连接输出中转",
                      &policyAllowCapture_);
         AddPolicyRow(behaviorColumn, L"允许自然窗口模式",
-                     L"允许 --window=auto / 旧别名 --console；不强制新开控制台",
+                     L"允许 --window=auto 按自然启动类运行；不承诺真实控制台或 STDIO 绑定",
+                     &policyAllowWindow_);
+        AddPolicyRow(behaviorColumn, L"允许真实控制台分配与重定向",
+                     L"允许 --console=create / attach:<PID> / create-attach "
+                     L"及窗口运行页的真实控制台操作",
                      &policyAllowConsole_);
         AddPolicyRow(behaviorColumn, L"允许任务挂起/恢复",
                      L"允许通过 ntdll 的 NtSuspendProcess / NtResumeProcess "
@@ -1299,7 +1509,7 @@ private:
 
         auto callerCard = std::make_shared<Card>();
         callerCard->SetFillWidth(true);
-        callerCard->SetPadding(18.0f);
+        callerCard->SetPadding(20.0f);
         auto callerColumn = std::make_shared<ColumnBox>();
         callerColumn->SetSpacing(8.0f);
         auto callerTitle = std::make_shared<Label>(L"调用者父进程名单");
@@ -1326,6 +1536,8 @@ private:
         policyCallerMode_->AddItem(L"关闭（仅认证）");
         policyCallerMode_->AddItem(L"白名单（只允许列表）");
         policyCallerMode_->AddItem(L"黑名单（拒绝列表）");
+        policyCallerMode_->SelectionChanged.connect(
+            [this](int) { OnPolicyEdited(); });
         callerModeRow->AddChild(policyCallerMode_);
         callerColumn->AddChild(callerModeRow);
         policyCallerList_ = std::make_shared<TextEdit>();
@@ -1334,6 +1546,8 @@ private:
         policyCallerList_->SetPlaceholder(
             L"powershell.exe\npwsh.exe\nC:\\Windows\\explorer.exe");
         policyCallerList_->SetShowLineNumbers(false);
+        policyCallerList_->TextChanged.connect(
+            [this](const std::wstring&) { OnPolicyEdited(); });
         callerColumn->AddChild(policyCallerList_);
         callerCard->SetContent(callerColumn);
         content->AddChild(callerCard);
@@ -1341,7 +1555,7 @@ private:
         auto actions = std::make_shared<RowBox>();
         actions->SetSpacing(8.0f);
         actions->SetHeight(36.0f);
-        auto save = std::make_shared<Button>(L"保存策略");
+        auto save = std::make_shared<Button>(L"立即写回");
         save->SetWidth(112.0f);
         save->SetHeight(34.0f);
         save->SetHorizontalStretchWeight(0.0f);
@@ -1377,6 +1591,7 @@ private:
             }
             return;
         }
+        policyLoading_ = true;
         policyAllowAdmin_->SetOn(policy.allowAdmin);
         policyAllowTi_->SetOn(policy.allowTrustedInstaller);
         policyAllowStandard_->SetOn(policy.allowStandard);
@@ -1385,7 +1600,8 @@ private:
         policyConfirmTi_->SetOn(policy.confirmTrustedInstaller);
         policyConfirmKill_->SetOn(policy.confirmKill);
         policyAllowCapture_->SetOn(policy.allowCapture);
-        policyAllowConsole_->SetOn(policy.allowWindow);
+        policyAllowWindow_->SetOn(policy.allowWindow);
+        policyAllowConsole_->SetOn(policy.allowConsole);
         policyAllowSuspend_->SetOn(policy.allowSuspend);
         policyCallerMode_->SetSelectedIndex(
             static_cast<int>(policy.callerMode));
@@ -1395,12 +1611,18 @@ private:
             list += entry;
         }
         policyCallerList_->SetText(list);
+        policyLoading_ = false;
         if (policyStatusLabel_) {
             policyStatusLabel_->SetText(
                 L"已加载当前实例的 HKLM 持久策略");
             policyStatusLabel_->SetTextColor(Argb(255, 24, 125, 75));
             policyStatusLabel_->SetToolTip(L"");
         }
+    }
+
+    void OnPolicyEdited() {
+        if (policyLoading_) return;
+        SavePolicyFromUi();
     }
 
     void SavePolicyFromUi() {
@@ -1413,7 +1635,8 @@ private:
         policy.confirmTrustedInstaller = policyConfirmTi_->IsOn();
         policy.confirmKill = policyConfirmKill_->IsOn();
         policy.allowCapture = policyAllowCapture_->IsOn();
-        policy.allowWindow = policyAllowConsole_->IsOn();
+        policy.allowWindow = policyAllowWindow_->IsOn();
+        policy.allowConsole = policyAllowConsole_->IsOn();
         policy.allowSuspend = policyAllowSuspend_->IsOn();
         policy.callerMode = static_cast<CallerListMode>(
             std::clamp(policyCallerMode_->GetSelectedIndex(), 0, 2));
@@ -1431,7 +1654,7 @@ private:
             return;
         }
         policyStatusLabel_->SetText(
-            L"策略已保存并立即生效（每个请求重新读取）");
+            L"策略已实时写入并立即生效（每个请求重新读取）");
         policyStatusLabel_->SetTextColor(Argb(255, 24, 125, 75));
         policyStatusLabel_->SetToolTip(L"");
     }
@@ -1479,6 +1702,36 @@ private:
         if (refreshTimer_) refreshTimer_->SetInterval(50);
     }
 
+    void UpdateAuditTableLastColumnWidth(std::size_t rowCount) {
+        if (!table_) return;
+        const Rect arranged = table_->GetArrangedRect();
+        if (arranged.width <= 1.0f) return;
+        float fixedWidth = 0.0f;
+        for (int column = 0; column < 4; ++column) {
+            fixedWidth += table_->GetColumnWidth(column);
+        }
+        const bool verticalBar =
+            arranged.height > 1.0f &&
+            static_cast<float>(rowCount) * 36.0f + 26.0f >
+                arranged.height + 0.5f;
+        if (auditTableWidth_ > 0.0f &&
+            arranged.width > auditTableWidth_ - 0.5f &&
+            arranged.width < auditTableWidth_ + 0.5f &&
+            fixedWidth > auditTableFixedWidth_ - 0.5f &&
+            fixedWidth < auditTableFixedWidth_ + 0.5f &&
+            verticalBar == auditTableVerticalBar_) {
+            return;
+        }
+        const float reserved =
+            3.0f + (verticalBar ? 8.0f : 0.0f);
+        const float lastWidth =
+            (std::max)(40.0f, arranged.width - reserved - fixedWidth);
+        table_->SetColumnWidth(4, lastWidth);
+        auditTableWidth_ = arranged.width;
+        auditTableFixedWidth_ = fixedWidth;
+        auditTableVerticalBar_ = verticalBar;
+    }
+
     void Refresh() {
         if (exiting_) {
             if (!service_.IsStopped()) {
@@ -1519,6 +1772,7 @@ private:
 
         auto snapshot =
             std::make_shared<const std::vector<AuditEvent>>(events);
+        UpdateAuditTableLastColumnWidth(snapshot->size());
         table_->SetCellLabelProvider(
             static_cast<int>(snapshot->size()), 5,
             [snapshot](int row, int column, Label& label) {
@@ -1529,19 +1783,24 @@ private:
                 const AuditEvent& event =
                     (*snapshot)[static_cast<std::size_t>(row)];
                 label.SetTextOverflow(Label::TextOverflow::Ellipsis);
-                label.SetToolTip(L"");
+                std::wstring tooltip;
                 switch (column) {
                     case 0:
                         label.SetTextFast(event.time);
+                        tooltip = event.time;
                         break;
                     case 1: {
-                        const std::wstring image =
+                        const std::wstring fullImage =
                             event.clientImage.empty() ? L"未知镜像"
-                                                      : FileNameOf(event.clientImage);
+                                                      : event.clientImage;
+                        const std::wstring image =
+                            FileNameOf(fullImage);
                         label.SetTextFast(L"PID " +
                                           std::to_wstring(event.clientPid) +
                                           L" · " + image);
-                        label.SetToolTip(event.clientImage);
+                        tooltip = L"PID " +
+                                  std::to_wstring(event.clientPid) +
+                                  L" · " + fullImage;
                         break;
                     }
                     case 2: {
@@ -1550,26 +1809,29 @@ private:
                                 ? event.command
                                 : event.command + L" · " + event.privilege;
                         label.SetTextFast(command);
-                        label.SetToolTip(command);
+                        tooltip = command;
                         break;
                     }
                     case 3: {
                         const std::wstring target =
                             SanitizeOneLine(event.target);
                         label.SetTextFast(target.empty() ? L"—" : target);
-                        label.SetToolTip(event.target);
+                        tooltip = event.target.empty() ? L"—"
+                                                       : event.target;
                         break;
                     }
                     case 4: {
                         const std::wstring result =
                             SanitizeOneLine(event.result);
                         label.SetTextFast(result);
-                        label.SetToolTip(event.result);
+                        tooltip =
+                            event.result.empty() ? L"—" : event.result;
                         break;
                     }
                     default:
                         break;
                 }
+                label.SetToolTip(tooltip.empty() ? L"—" : tooltip);
             });
         RefreshTasks();
     }
@@ -1585,13 +1847,19 @@ private:
     std::shared_ptr<Label> successValue_;
     std::shared_ptr<Label> problemsValue_;
     std::shared_ptr<TableView> table_;
+    float auditTableWidth_ = -1.0f;
+    float auditTableFixedWidth_ = -1.0f;
+    bool auditTableVerticalBar_ = false;
     std::shared_ptr<ComboBox> runPrivilege_;
     std::shared_ptr<Label> privilegeDetailLabel_;
     std::shared_ptr<TextBox> runCommand_;
     std::shared_ptr<TextBox> runDirectory_;
     std::shared_ptr<Button> runButton_;
+    std::shared_ptr<ComboBox> runConsoleMode_;
+    std::shared_ptr<TextBox> runConsolePid_;
+    std::shared_ptr<Label> runConsoleModeHint_;
+    std::shared_ptr<Button> runConsoleButton_;
     std::shared_ptr<Label> runStatusLabel_;
-    std::shared_ptr<ToggleSwitch> runConsole_;
     std::shared_ptr<TextEdit> runOutput_;
     std::shared_ptr<ComboBox> runEncoding_;
     std::shared_ptr<TerminalEdit> runIoOutput_;
@@ -1615,11 +1883,13 @@ private:
     std::shared_ptr<ToggleSwitch> policyConfirmTi_;
     std::shared_ptr<ToggleSwitch> policyConfirmKill_;
     std::shared_ptr<ToggleSwitch> policyAllowCapture_;
+    std::shared_ptr<ToggleSwitch> policyAllowWindow_;
     std::shared_ptr<ToggleSwitch> policyAllowConsole_;
     std::shared_ptr<ToggleSwitch> policyAllowSuspend_;
     std::shared_ptr<ComboBox> policyCallerMode_;
     std::shared_ptr<TextEdit> policyCallerList_;
     std::shared_ptr<Label> policyStatusLabel_;
+    bool policyLoading_ = false;
     DWORD uiThreadId_ = 0;
     std::shared_ptr<Menu> trayMenu_;
     TrayIcon tray_;

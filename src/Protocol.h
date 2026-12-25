@@ -79,10 +79,19 @@ struct Reply {
     std::optional<std::uint64_t> taskId;
 };
 
+enum class ConsoleMode {
+    None,
+    Create,
+    Attach,
+    CreateAndAttach,
+};
+
 struct RunOptions {
     bool capture = false;
     bool visibleWindow = false;
     bool interactive = false;
+    ConsoleMode consoleMode = ConsoleMode::None;
+    std::uint32_t consoleAttachPid = 0;
     TextEncoding encoding = TextEncoding::Auto;
 };
 

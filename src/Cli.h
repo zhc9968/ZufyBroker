@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include "Privilege.h"
+#include "Protocol.h"
 #include "TextCodec.h"
 
 #include <cstdint>
@@ -28,6 +29,8 @@ struct ParsedCommand {
     bool captureOutput = false;
     bool visibleWindow = false;
     bool interactive = false;
+    ConsoleMode consoleMode = ConsoleMode::None;
+    std::uint32_t consoleAttachPid = 0;
     TextEncoding encoding = TextEncoding::Raw;
     bool hideServiceConsole = false;
 };

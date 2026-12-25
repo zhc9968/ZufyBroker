@@ -2,6 +2,7 @@
 
 #include "Cli.h"
 #include "Common.h"
+#include "ConsoleHost.h"
 #include "Policy.h"
 #include "Privilege.h"
 #include "Protocol.h"
@@ -757,15 +758,19 @@ private:
         return buffer;
     }
 
-    bool RequestConfirmation(const std::wstring& title,
-                             const std::wstring& message) {
+    ConfirmationDecision RequestConfirmation(const std::wstring& title,
+                                             const std::wstring& message) {
         ConfirmationHandler handler;
         {
             std::lock_guard<std::mutex> lock(confirmationMutex_);
             handler = confirmationHandler_;
         }
-        if (!handler) return false;
-        return handler(ConfirmationRequest{title, message});
+        if (!handler) return {};
+        ConfirmationDecision decision =
+            handler(ConfirmationRequest{title, message});
+        decision.reason = SanitizeOneLine(std::move(decision.reason));
+        if (decision.reason.size() > 300) decision.reason.resize(300);
+        return decision;
     }
 
     void WorkerLoop(HANDLE pipe) {
@@ -937,8 +942,19 @@ private:
         while (std::getline(flags, flag, L',')) {
             if (flag == L"interactive") {
                 continue;
-            } else if (flag == L"window" || flag == L"console") {
+            } else if (flag == L"window") {
                 options.visibleWindow = true;
+            } else if (flag == L"console") {
+                options.consoleMode = ConsoleMode::Create;
+            } else if (flag.rfind(L"console=", 0) == 0) {
+                std::wstring consoleError;
+                if (!ParseConsoleMode(flag.substr(8), &options.consoleMode,
+                                      &options.consoleAttachPid,
+                                      &consoleError)) {
+                    reject(L"INVALID_RUN_OPTION", consoleError,
+                           privilegeName, arguments[3]);
+                    return;
+                }
             } else if (flag.rfind(L"encoding=", 0) == 0) {
                 if (!ParseTextEncoding(flag.substr(9), &options.encoding)) {
                     reject(L"INVALID_ENCODING",
@@ -951,6 +967,14 @@ private:
                        privilegeName, arguments[3]);
                 return;
             }
+        }
+        if (options.visibleWindow ||
+            options.consoleMode != ConsoleMode::None) {
+            reject(L"CONSOLE_MODE_CONFLICT",
+                   L"交互 STDIO 使用匿名管道，不能同时绑定真实控制台；"
+                   L"请去掉窗口/控制台参数，或改用非交互控制台模式",
+                   privilegeName, arguments[3]);
+            return;
         }
         const std::wstring& commandLine = arguments[3];
         const std::wstring& workingDirectory = arguments[4];
@@ -1004,8 +1028,14 @@ private:
                 PrivilegeDisplayName(privilege) + L"\n工作目录：" +
                 workingDirectory + L"\n交互模式：实时转发 stdin/stdout/stderr\n\n命令：\n" +
                 commandLine + L"\n\n确认允许执行吗？";
-            if (!RequestConfirmation(L"ZBroker 交互命令确认", prompt)) {
-                reject(L"USER_DENIED", L"用户拒绝执行交互命令",
+            const ConfirmationDecision decision =
+                RequestConfirmation(L"ZBroker 交互命令确认", prompt);
+            if (!decision.confirmed) {
+                const std::wstring detail =
+                    L"用户拒绝执行交互命令｜原因：" +
+                    (decision.reason.empty() ? L"未填写"
+                                             : decision.reason);
+                reject(L"USER_DENIED", detail,
                        privilegeName, commandLine);
                 return;
             }
@@ -1061,7 +1091,7 @@ private:
             sendFinal(reply);
             return;
         }
-        CloseHandle(process.hThread);
+        if (process.hThread) CloseHandle(process.hThread);
         CloseHandle(childInputRead);
         childInputRead = nullptr;
         CloseHandle(childOutputWrite);
@@ -1285,11 +1315,17 @@ private:
                 L"调用者：" + callerImage + L"\n目标 PID：" +
                 std::to_wstring(targetPid) + L"\n目标镜像：" + target +
                 L"\n\n确认允许结束该进程吗？";
-            if (!RequestConfirmation(L"ZBroker 危险命令确认", prompt)) {
+            const ConfirmationDecision decision =
+                RequestConfirmation(L"ZBroker 危险命令确认", prompt);
+            if (!decision.confirmed) {
+                const std::wstring detail =
+                    L"用户拒绝 KillProcess｜原因：" +
+                    (decision.reason.empty() ? L"未填写"
+                                             : decision.reason);
                 audit_.Record(clientPid, clientImage, L"KillProcess", target,
-                              AuditOutcome::Denied, L"用户拒绝 KillProcess",
+                              AuditOutcome::Denied, detail,
                               L"", callerImage);
-                return ErrorReply(L"USER_DENIED", L"用户拒绝结束该进程");
+                return ErrorReply(L"USER_DENIED", detail);
             }
         }
 
@@ -1359,8 +1395,24 @@ private:
             while (std::getline(flags, flag, L',')) {
                 if (flag == L"capture") {
                     options.capture = true;
-                } else if (flag == L"window" || flag == L"console") {
+                } else if (flag == L"window") {
                     options.visibleWindow = true;
+                } else if (flag == L"console") {
+                    options.consoleMode = ConsoleMode::Create;
+                    options.consoleAttachPid = 0;
+                } else if (flag.rfind(L"console=", 0) == 0) {
+                    std::wstring consoleError;
+                    if (!ParseConsoleMode(flag.substr(8),
+                                          &options.consoleMode,
+                                          &options.consoleAttachPid,
+                                          &consoleError)) {
+                        audit_.Record(clientPid, clientImage, L"RunProcess",
+                                      arguments[3], AuditOutcome::Denied,
+                                      consoleError, privilegeName,
+                                      callerImage);
+                        return ErrorReply(L"INVALID_RUN_OPTION",
+                                          consoleError);
+                    }
                 } else if (flag.rfind(L"encoding=", 0) == 0) {
                     if (!ParseTextEncoding(flag.substr(9),
                                            &options.encoding)) {
@@ -1391,6 +1443,14 @@ private:
                             : policy.allowGuest;
         const std::wstring& commandLine = arguments[3];
         const std::wstring& workingDirectory = arguments[4];
+        const auto rejectConflict = [&](const std::wstring& detail) {
+            audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
+                          AuditOutcome::Denied, detail, privilegeName,
+                          callerImage);
+            Reply conflict = ErrorReply(L"CONSOLE_MODE_CONFLICT", detail);
+            conflict.privilege = privilegeName;
+            return conflict;
+        };
         if (!tierAllowed) {
             const std::wstring detail =
                 L"持久策略禁止权限层：" + privilegeName;
@@ -1398,6 +1458,16 @@ private:
                           AuditOutcome::Denied, detail, privilegeName,
                           callerImage);
             return ErrorReply(L"PRIVILEGE_DENIED", detail);
+        }
+        if (options.capture && options.consoleMode != ConsoleMode::None) {
+            return rejectConflict(
+                L"输出捕获与真实控制台互斥；请二选一");
+        }
+        if (options.visibleWindow &&
+            options.consoleMode != ConsoleMode::None) {
+            return rejectConflict(
+                L"自然窗口模式与真实控制台分配/重定向互斥；"
+                L"请只选择一种启动方式");
         }
         if (options.capture && !policy.allowCapture) {
             const std::wstring detail = L"持久策略禁止输出捕获";
@@ -1413,6 +1483,17 @@ private:
                           AuditOutcome::Denied, detail, privilegeName,
                           callerImage);
             return ErrorReply(L"WINDOW_MODE_DENIED", detail);
+        }
+        if (options.consoleMode != ConsoleMode::None &&
+            !policy.allowConsole) {
+            const std::wstring detail =
+                L"持久策略禁止真实控制台分配/重定向（AllowConsole）";
+            audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
+                          AuditOutcome::Denied, detail, privilegeName,
+                          callerImage);
+            Reply denied = ErrorReply(L"CONSOLE_MODE_DENIED", detail);
+            denied.privilege = privilegeName;
+            return denied;
         }
         if (commandLine.empty() || commandLine.size() >= 32767) {
             audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
@@ -1439,22 +1520,41 @@ private:
             (privilege == PrivilegeLevel::TrustedInstaller &&
              policy.confirmTrustedInstaller);
         if (!uiOrigin && needsConfirmation) {
+            std::wstring consoleDescription = L"hidden";
+            if (options.consoleMode == ConsoleMode::Create) {
+                consoleDescription = L"create（新分配真实控制台）";
+            } else if (options.consoleMode == ConsoleMode::Attach) {
+                consoleDescription =
+                    L"attach（标准输入输出重定向到控制台 PID " +
+                    std::to_wstring(options.consoleAttachPid) + L"）";
+            } else if (options.consoleMode ==
+                       ConsoleMode::CreateAndAttach) {
+                consoleDescription =
+                    L"create-attach（新分配真实控制台并重定向标准输入输出）";
+            } else if (options.visibleWindow) {
+                consoleDescription = L"auto（自然启动类）";
+            }
             const std::wstring prompt =
                 L"调用者：" + callerImage + L"\n执行权限：" +
                 PrivilegeDisplayName(privilege) + L"\n工作目录：" +
                 workingDirectory + L"\n输出捕获：" +
                 (options.capture ? L"是（经 cmd.exe）" : L"否") +
-                L"\n启动窗口类：" +
-                (options.visibleWindow ? L"auto（自然）" : L"hidden") +
+                L"\n控制台/启动类：" + consoleDescription +
                 L"\n\n命令：\n" + commandLine +
                 L"\n\n确认允许执行吗？";
-            if (!RequestConfirmation(L"ZBroker 命令执行确认", prompt)) {
+            const ConfirmationDecision decision =
+                RequestConfirmation(L"ZBroker 命令执行确认", prompt);
+            if (!decision.confirmed) {
+                const std::wstring detail =
+                    L"用户拒绝 RunProcess｜原因：" +
+                    (decision.reason.empty() ? L"未填写"
+                                             : decision.reason);
                 audit_.Record(clientPid, clientImage, L"RunProcess",
                               commandLine, AuditOutcome::Denied,
-                              L"用户拒绝 RunProcess", privilegeName,
+                              detail, privilegeName,
                               callerImage);
                 Reply denied =
-                    ErrorReply(L"USER_DENIED", L"用户拒绝执行该命令");
+                    ErrorReply(L"USER_DENIED", detail);
                 denied.privilege = privilegeName;
                 return denied;
             }
@@ -1489,9 +1589,16 @@ private:
 
         PROCESS_INFORMATION process{};
         std::wstring launchError;
-        if (!LaunchProcessWithPrivilege(
-                privilege, launchCommand, workingDirectory, &process,
-                &launchError, options.visibleWindow)) {
+        const bool launched =
+            options.consoleMode != ConsoleMode::None
+                ? LaunchProcessInConsole(
+                      privilege, launchCommand, workingDirectory,
+                      options.consoleMode, options.consoleAttachPid,
+                      &process, &launchError)
+                : LaunchProcessWithPrivilege(
+                      privilege, launchCommand, workingDirectory, &process,
+                      &launchError, options.visibleWindow);
+        if (!launched) {
             DiscardCapture(&capture);
             const std::wstring detail =
                 std::wstring(PrivilegeDisplayName(privilege)) +
@@ -1504,7 +1611,7 @@ private:
             failed.captureRequested = options.capture;
             return failed;
         }
-        CloseHandle(process.hThread);
+        if (process.hThread) CloseHandle(process.hThread);
         TaskInfo taskInfo;
         taskInfo.pid = process.dwProcessId;
         taskInfo.privilege = privilegeName;

@@ -3,10 +3,12 @@
 #include "src/BrokerService.h"
 #include "src/Cli.h"
 #include "src/Common.h"
+#include "src/ConsoleHost.h"
 #include "src/Policy.h"
 #include "src/Protocol.h"
 #include "src/Security.h"
 #include "src/TerminalBuffer.h"
+#include "src/TerminalEditModel.h"
 
 #include <windows.h>
 
@@ -196,6 +198,11 @@ void TestCommandLineParser() {
     CHECK(parsed.action == Action::Ensure);
     CHECK(ParseCommandLine({L"help"}, &parsed, &error));
     CHECK(parsed.action == Action::Help);
+    for (const std::wstring alias :
+         {L"/help", L"/?", L"-help", L"/h", L"-h", L"--help", L"-?"}) {
+        CHECK(ParseCommandLine({alias}, &parsed, &error));
+        CHECK(parsed.action == Action::Help);
+    }
     CHECK(ParseCommandLine({L"version"}, &parsed, &error));
     CHECK(parsed.action == Action::Version);
 
@@ -261,8 +268,29 @@ void TestCommandLineParser() {
         {L"run", L"--capture", L"--console", L"--as=standard", L"--",
          L"cmd.exe /c echo hello"},
         &parsed, &error));
-    CHECK(parsed.captureOutput && parsed.visibleWindow);
+    CHECK(parsed.captureOutput);
+    CHECK(!parsed.visibleWindow);
+    CHECK(parsed.consoleMode == ConsoleMode::Create);
     CHECK(parsed.privilege == PrivilegeLevel::Standard);
+    CHECK(ParseCommandLine(
+        {L"run", L"--console=create", L"--", L"cmd.exe"}, &parsed,
+        &error));
+    CHECK(parsed.consoleMode == ConsoleMode::Create);
+    CHECK(ParseCommandLine(
+        {L"run", L"--console=attach:4321", L"--", L"cmd.exe"}, &parsed,
+        &error));
+    CHECK(parsed.consoleMode == ConsoleMode::Attach);
+    CHECK(parsed.consoleAttachPid == 4321);
+    CHECK(ParseCommandLine(
+        {L"run", L"--console=create+attach", L"--", L"cmd.exe"},
+        &parsed, &error));
+    CHECK(parsed.consoleMode == ConsoleMode::CreateAndAttach);
+    CHECK(!ParseCommandLine(
+        {L"run", L"--console=attach:0", L"--", L"cmd.exe"}, &parsed,
+        &error));
+    CHECK(!ParseCommandLine(
+        {L"run", L"--console=unknown", L"--", L"cmd.exe"}, &parsed,
+        &error));
     CHECK(ParseCommandLine(
         {L"run", L"--interactive", L"--window=auto", L"--encoding=gbk",
          L"--as=standard", L"--", L"tool.exe"},
@@ -383,6 +411,155 @@ void TestTerminalBuffer() {
     terminal.Reset();
     terminal.Feed(L"progress\x1b[2Kdone");
     CHECK(terminal.Text() == L"done");
+
+    terminal.Reset();
+    terminal.Feed(L"C:\\work>");
+    terminal.Feed(L"dir\r\nnext");
+    CHECK(terminal.Text() == L"C:\\work>dir\nnext");
+}
+
+void TestTerminalSelectionRemap() {
+    using zb::RemapTerminalSelectionAfterAppend;
+
+    // Empty input: a caret at the bottom follows appended output.
+    auto mapped = RemapTerminalSelectionAfterAppend(10, 15, 0, 10, 10, 10);
+    CHECK(!mapped.hasSelection);
+    CHECK(mapped.cursor == 15);
+    CHECK(mapped.anchor == 15);
+
+    // Existing input follows the transcript; historical caret stays put.
+    mapped = RemapTerminalSelectionAfterAppend(10, 15, 4, 12, 12, 12);
+    CHECK(mapped.cursor == 17);
+    mapped = RemapTerminalSelectionAfterAppend(10, 15, 4, 6, 6, 6);
+    CHECK(mapped.cursor == 6);
+
+    // A history-only selection ending at the old transcript boundary must not
+    // grow to include newly appended output.
+    mapped = RemapTerminalSelectionAfterAppend(10, 15, 4, 10, 3, 10);
+    CHECK(mapped.hasSelection);
+    CHECK(mapped.cursor == 10);
+    CHECK(mapped.anchor == 3);
+
+    // A selection that starts at the input boundary follows the input as the
+    // transcript grows between the historical text and editable draft.
+    mapped = RemapTerminalSelectionAfterAppend(10, 15, 4, 14, 10, 14);
+    CHECK(mapped.hasSelection);
+    CHECK(mapped.cursor == 19);
+    CHECK(mapped.anchor == 15);
+
+    // A selection spanning history into the input keeps its history anchor
+    // and moves its input endpoint by the appended length.
+    mapped = RemapTerminalSelectionAfterAppend(10, 15, 4, 8, 8, 13);
+    CHECK(mapped.cursor == 8);
+    CHECK(mapped.anchor == 18);
+    CHECK(mapped.hasSelection);
+}
+
+void TestConsoleHost() {
+    using namespace zb;
+    ConsoleMode mode = ConsoleMode::None;
+    std::uint32_t attachPid = 0;
+    std::wstring error;
+    CHECK(ParseConsoleMode(L"create", &mode, &attachPid, &error));
+    CHECK(mode == ConsoleMode::Create && attachPid == 0);
+    CHECK(ParseConsoleMode(L"attach:1234", &mode, &attachPid, &error));
+    CHECK(mode == ConsoleMode::Attach && attachPid == 1234);
+    CHECK(ParseConsoleMode(L"create+attach", &mode, &attachPid, &error));
+    CHECK(mode == ConsoleMode::CreateAndAttach);
+    CHECK(!ParseConsoleMode(L"attach:0", &mode, &attachPid, &error));
+    CHECK(ConsoleModeRequestFlag(ConsoleMode::Attach, 77) ==
+          L"console=attach:77");
+
+    wchar_t directory[MAX_PATH]{};
+    const DWORD directoryLength =
+        GetCurrentDirectoryW(MAX_PATH, directory);
+    CHECK(directoryLength > 0 && directoryLength < MAX_PATH);
+    if (directoryLength == 0 || directoryLength >= MAX_PATH) return;
+    wchar_t tempRoot[MAX_PATH]{};
+    const DWORD tempLength = GetTempPathW(MAX_PATH, tempRoot);
+    CHECK(tempLength > 0 && tempLength < MAX_PATH);
+    if (tempLength == 0 || tempLength >= MAX_PATH) return;
+    const std::wstring probePrefix =
+        std::wstring(tempRoot, tempLength) + L"zbroker_console_probe_" +
+        std::to_wstring(GetCurrentProcessId()) + L"_" +
+        std::to_wstring(GetTickCount64()) + L"_";
+
+    auto verifyMode = [&](PrivilegeLevel privilege, ConsoleMode testMode,
+                          std::uint32_t pid, const wchar_t* label) {
+        const std::filesystem::path probePath =
+            probePrefix + label + L".txt";
+        const std::wstring probeCommand =
+            QuoteArgument(GetModulePath()) + L" --console-probe " +
+            QuoteArgument(probePath.wstring());
+        PROCESS_INFORMATION process{};
+        std::wstring launchError;
+        const bool launched = LaunchProcessInConsole(
+            privilege, probeCommand, directory, testMode, pid,
+            &process, &launchError);
+        if (!launched) {
+            const std::string labelBytes = WideToUtf8(label);
+            const std::string errorBytes = WideToUtf8(launchError);
+            std::printf("  console %s launch error: %s\n",
+                        labelBytes.c_str(), errorBytes.c_str());
+        }
+        CHECK(launched);
+        if (!launched) return;
+        const DWORD wait = WaitForSingleObject(process.hProcess, 15000);
+        DWORD exitCode = 0xFFFFFFFFu;
+        if (wait == WAIT_OBJECT_0) {
+            GetExitCodeProcess(process.hProcess, &exitCode);
+        }
+        if (wait != WAIT_OBJECT_0 || exitCode != 0) {
+            std::printf(
+                "  console %s wait=%lu exit=%lu pid=%lu\n",
+                WideToUtf8(label).c_str(),
+                static_cast<unsigned long>(wait),
+                static_cast<unsigned long>(exitCode),
+                static_cast<unsigned long>(process.dwProcessId));
+        }
+        CHECK(wait == WAIT_OBJECT_0);
+        CHECK(exitCode == 0);
+        std::wstring probe;
+        std::ifstream probeFile(probePath, std::ios::binary);
+        if (probeFile) {
+            probeFile.seekg(0, std::ios::end);
+            const std::streamoff size = probeFile.tellg();
+            probeFile.seekg(0, std::ios::beg);
+            if (size > 0 &&
+                static_cast<std::size_t>(size) % sizeof(wchar_t) == 0) {
+                probe.resize(static_cast<std::size_t>(size) /
+                             sizeof(wchar_t));
+                probeFile.read(reinterpret_cast<char*>(probe.data()), size);
+            }
+        }
+        CHECK(probe.find(L"stdinConsole=1") != std::wstring::npos);
+        CHECK(probe.find(L"stdoutConsole=1") != std::wstring::npos);
+        CHECK(probe.find(L"stderrConsole=1") != std::wstring::npos);
+        if (testMode == ConsoleMode::Create ||
+            testMode == ConsoleMode::CreateAndAttach) {
+            CHECK(probe.find(L"window=1") != std::wstring::npos);
+        }
+        if (testMode == ConsoleMode::CreateAndAttach) {
+            CHECK(probe.find(L"title=ZBroker Console") !=
+                  std::wstring::npos);
+        }
+        if (process.hThread) CloseHandle(process.hThread);
+        if (process.hProcess) CloseHandle(process.hProcess);
+        std::error_code ignored;
+        std::filesystem::remove(probePath, ignored);
+    };
+
+    verifyMode(PrivilegeLevel::Admin, ConsoleMode::Create, 0, L"admin-create");
+    verifyMode(PrivilegeLevel::Admin, ConsoleMode::Attach,
+               GetCurrentProcessId(), L"admin-attach");
+    verifyMode(PrivilegeLevel::Admin, ConsoleMode::CreateAndAttach, 0,
+               L"admin-create-attach");
+    if (IsElevated()) {
+        verifyMode(PrivilegeLevel::Standard, ConsoleMode::CreateAndAttach, 0,
+                   L"standard-create-attach");
+        verifyMode(PrivilegeLevel::Guest, ConsoleMode::CreateAndAttach, 0,
+                   L"guest-create-attach");
+    }
 }
 
 void TestAuditLog() {
@@ -478,6 +655,53 @@ bool RawReplyWithToken(const std::wstring& token, zb::Reply* reply,
                  &received, nullptr) != FALSE;
     CloseHandle(pipe);
     return read && DecodeReply(response.data(), received, reply, nullptr, error);
+}
+
+bool RawRunWithToken(const std::wstring& token,
+                     const std::wstring& privilege,
+                     const std::wstring& command,
+                     const std::wstring& workingDirectory, zb::Reply* reply,
+                     std::wstring* error) {
+    using namespace zb;
+    HANDLE pipe = CreateFileW(kPipeName, GENERIC_READ | GENERIC_WRITE, 0,
+                              nullptr, OPEN_EXISTING, 0, nullptr);
+    if (pipe == INVALID_HANDLE_VALUE) {
+        if (error) *error = FormatWin32Error(GetLastError());
+        return false;
+    }
+    DWORD mode = PIPE_READMODE_MESSAGE;
+    if (!SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr)) {
+        if (error) *error = FormatWin32Error(GetLastError());
+        CloseHandle(pipe);
+        return false;
+    }
+    Message request;
+    request.command = Command::RunProcess;
+    request.arguments = {token, privilege, L"", command, workingDirectory};
+    std::vector<std::uint8_t> frame;
+    if (!EncodeMessage(request, &frame, error)) {
+        CloseHandle(pipe);
+        return false;
+    }
+    DWORD written = 0;
+    if (!WriteFile(pipe, frame.data(), static_cast<DWORD>(frame.size()),
+                   &written, nullptr)) {
+        if (error) *error = FormatWin32Error(GetLastError());
+        CloseHandle(pipe);
+        return false;
+    }
+    std::vector<std::uint8_t> response(kMaxFrameBytes);
+    DWORD received = 0;
+    const bool read =
+        ReadFile(pipe, response.data(), static_cast<DWORD>(response.size()),
+                 &received, nullptr) != FALSE;
+    const DWORD readError = read ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(pipe);
+    if (!read) {
+        if (error) *error = FormatWin32Error(readError);
+        return false;
+    }
+    return DecodeReply(response.data(), received, reply, nullptr, error);
 }
 
 void TestServiceIntegration() {
@@ -604,6 +828,85 @@ void TestServiceIntegration() {
                   std::string::npos);
         }
 
+        {
+            const std::wstring token = LoadToken();
+            CHECK(!token.empty());
+            std::atomic<bool> confirmationSeen{false};
+            service.SetConfirmationHandler(
+                [&](const ConfirmationRequest& request) {
+                    if (request.message.find(L"cmd.exe /d /c exit 0") !=
+                        std::wstring::npos) {
+                        confirmationSeen.store(true);
+                    }
+                    ConfirmationDecision decision;
+                    decision.confirmed = false;
+                    decision.reason = L"测试拒绝原因";
+                    return decision;
+                });
+            const std::filesystem::path replyPath =
+                directory / L"denial-reply.bin";
+            const std::wstring childLine =
+                QuoteArgument(GetModulePath()) + L" --raw-run " +
+                QuoteArgument(token) + L" " +
+                QuoteArgument(PrivilegeWireName(
+                    PrivilegeLevel::TrustedInstaller)) +
+                L" " + QuoteArgument(directory.wstring()) + L" " +
+                QuoteArgument(L"cmd.exe /d /c exit 0") + L" " +
+                QuoteArgument(replyPath.wstring());
+            std::vector<wchar_t> mutableChild(childLine.begin(),
+                                               childLine.end());
+            mutableChild.push_back(L'\0');
+            STARTUPINFOW rawStartup{sizeof(rawStartup)};
+            PROCESS_INFORMATION rawChild{};
+            const BOOL rawCreated = CreateProcessW(
+                nullptr, mutableChild.data(), nullptr, nullptr, FALSE,
+                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, nullptr,
+                directory.c_str(), &rawStartup, &rawChild);
+            CHECK(rawCreated != FALSE);
+            if (rawCreated) {
+                const DWORD rawWait =
+                    WaitForSingleObject(rawChild.hProcess, 10000);
+                DWORD rawExit = 0xFFFFFFFFu;
+                if (rawWait == WAIT_OBJECT_0) {
+                    GetExitCodeProcess(rawChild.hProcess, &rawExit);
+                }
+                CHECK(rawWait == WAIT_OBJECT_0);
+                CHECK(rawExit == 0);
+                CloseHandle(rawChild.hThread);
+                CloseHandle(rawChild.hProcess);
+            }
+            CHECK(confirmationSeen.load());
+            std::wstring replyText;
+            std::ifstream replyFile(replyPath, std::ios::binary);
+            if (replyFile) {
+                replyFile.seekg(0, std::ios::end);
+                const std::streamoff size = replyFile.tellg();
+                replyFile.seekg(0, std::ios::beg);
+                if (size > 0 &&
+                    static_cast<std::size_t>(size) % sizeof(wchar_t) == 0) {
+                    replyText.resize(
+                        static_cast<std::size_t>(size) / sizeof(wchar_t));
+                    replyFile.read(reinterpret_cast<char*>(replyText.data()),
+                                   size);
+                }
+            }
+            CHECK(replyText.find(L"USER_DENIED") != std::wstring::npos);
+            CHECK(replyText.find(L"测试拒绝原因") != std::wstring::npos);
+
+            bool sawDeniedAuditWithReason = false;
+            for (const auto& event : service.Audit().Snapshot()) {
+                if (event.command == L"RunProcess" &&
+                    event.outcome == AuditOutcome::Denied &&
+                    event.result.find(L"测试拒绝原因") !=
+                        std::wstring::npos) {
+                    sawDeniedAuditWithReason = true;
+                    break;
+                }
+            }
+            CHECK(sawDeniedAuditWithReason);
+            service.SetConfirmationHandler({});
+        }
+
         reply = {};
         RunOptions consoleOptions;
         consoleOptions.visibleWindow = true;
@@ -612,6 +915,53 @@ void TestServiceIntegration() {
             &reply, &error));
         CHECK(!reply.ok);
         CHECK(reply.code == L"WINDOW_MODE_DENIED");
+
+        reply = {};
+        RunOptions deniedConsole;
+        deniedConsole.consoleMode = ConsoleMode::Create;
+        CHECK(RunProcessViaBroker(
+            L"cmd.exe /d /c exit 0", PrivilegeLevel::Admin, deniedConsole,
+            &reply, &error));
+        CHECK(!reply.ok);
+        CHECK(reply.code == L"CONSOLE_MODE_DENIED");
+
+        reply = {};
+        RunOptions captureConsoleConflict;
+        captureConsoleConflict.capture = true;
+        captureConsoleConflict.consoleMode = ConsoleMode::CreateAndAttach;
+        CHECK(RunProcessViaBroker(
+            L"cmd.exe /d /c exit 0", PrivilegeLevel::Admin,
+            captureConsoleConflict, &reply, &error));
+        CHECK(!reply.ok);
+        CHECK(reply.code == L"CONSOLE_MODE_CONFLICT");
+
+        reply = {};
+        RunOptions windowConsoleConflict;
+        windowConsoleConflict.visibleWindow = true;
+        windowConsoleConflict.consoleMode = ConsoleMode::Attach;
+        windowConsoleConflict.consoleAttachPid = GetCurrentProcessId();
+        CHECK(RunProcessViaBroker(
+            L"cmd.exe /d /c exit 0", PrivilegeLevel::Admin,
+            windowConsoleConflict, &reply, &error));
+        CHECK(!reply.ok);
+        CHECK(reply.code == L"CONSOLE_MODE_CONFLICT");
+
+        {
+            BrokerInteractiveSession conflict;
+            RunOptions conflictOptions;
+            conflictOptions.interactive = true;
+            conflictOptions.visibleWindow = true;
+            CHECK(conflict.Start(
+                L"cmd.exe /d /c exit 0", PrivilegeLevel::Admin,
+                conflictOptions,
+                [](bool, const std::vector<std::uint8_t>&) {}));
+            CHECK(conflict.Wait(5000));
+            std::wstring conflictError;
+            const Reply conflictReply = conflict.Result(&conflictError);
+            CHECK(conflictError.empty());
+            CHECK(!conflictReply.ok);
+            CHECK(conflictReply.code == L"CONSOLE_MODE_CONFLICT");
+        }
 
         STARTUPINFOW startup{sizeof(startup)};
         PROCESS_INFORMATION child{};
@@ -706,9 +1056,108 @@ void TestServiceIntegration() {
     std::filesystem::remove_all(directory, ec);
 }
 
+bool ParseDecimalArgument(const wchar_t* text, std::uint32_t* value) {
+    if (!text || !*text || !value) return false;
+    std::uint64_t parsed = 0;
+    for (const wchar_t* cursor = text; *cursor; ++cursor) {
+        if (*cursor < L'0' || *cursor > L'9') return false;
+        parsed = parsed * 10 + static_cast<unsigned>(*cursor - L'0');
+        if (parsed > 0xFFFFFFFFull) return false;
+    }
+    *value = static_cast<std::uint32_t>(parsed);
+    return true;
+}
+
+int RunRawInvocation(int argc, wchar_t** argv) {
+    using namespace zb;
+    if (argc != 7) return 2;
+    Reply reply;
+    std::wstring error;
+    const bool invoked =
+        RawRunWithToken(argv[2], argv[3], argv[5], argv[4], &reply, &error);
+    std::wstring output;
+    if (invoked) {
+        output = reply.code + L"\n" + reply.message;
+    } else {
+        output = L"CLIENT_ERROR\n" + error;
+    }
+    std::ofstream file(argv[6], std::ios::binary | std::ios::trunc);
+    if (!file) return 3;
+    file.write(reinterpret_cast<const char*>(output.data()),
+               static_cast<std::streamsize>(output.size() *
+                                            sizeof(wchar_t)));
+    return file ? 0 : 3;
+}
+
+int RunHelperInvocation(int argc, wchar_t** argv) {
+    using namespace zb;
+    if (argc != 8) return 2;
+    std::uint32_t attachPid = 0;
+    std::uint32_t servicePid = 0;
+    if (!ParseDecimalArgument(argv[3], &attachPid) ||
+        !ParseDecimalArgument(argv[4], &servicePid)) {
+        return 2;
+    }
+    return RunConsoleHelper(argv[2], attachPid, servicePid, argv[5], argv[6],
+                            argv[7]);
+}
+
+int RunConsoleProbe(int argc, wchar_t** argv) {
+    if (argc != 3) return 2;
+    DWORD inputMode = 0;
+    DWORD outputMode = 0;
+    DWORD errorMode = 0;
+    const bool inputConsole =
+        GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &inputMode) != FALSE;
+    const bool outputConsole =
+        GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &outputMode) != FALSE;
+    const bool errorConsole =
+        GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE), &errorMode) != FALSE;
+    const bool hasWindow = GetConsoleWindow() != nullptr;
+    wchar_t title[256]{};
+    const DWORD titleLength =
+        GetConsoleTitleW(title, static_cast<DWORD>(std::size(title)));
+    const std::wstring consoleTitle(title, titleLength);
+    const std::wstring result =
+        L"pid=" + std::to_wstring(GetCurrentProcessId()) +
+        L"\nwindow=" + (hasWindow ? L"1" : L"0") +
+        L"\ntitle=" + consoleTitle +
+        L"\nstdinConsole=" + (inputConsole ? L"1" : L"0") +
+        L"\nstdoutConsole=" + (outputConsole ? L"1" : L"0") +
+        L"\nstderrConsole=" + (errorConsole ? L"1" : L"0") + L"\n";
+    std::ofstream file(argv[2], std::ios::binary | std::ios::trunc);
+    if (!file) return 3;
+    file.write(reinterpret_cast<const char*>(result.data()),
+               static_cast<std::streamsize>(result.size() *
+                                            sizeof(wchar_t)));
+    return file ? 0 : 3;
+}
+
+int RunRelayInvocation(int argc, wchar_t** argv) {
+    using namespace zb;
+    if (argc != 5) return 2;
+    std::uint32_t consoleHostPid = 0;
+    if (!ParseDecimalArgument(argv[2], &consoleHostPid)) {
+        return 2;
+    }
+    return RunConsoleRelay(consoleHostPid, argv[3], argv[4]);
+}
+
 }  // namespace
 
-int main() {
+int wmain(int argc, wchar_t** argv) {
+    if (argc >= 2 && std::wstring(argv[1]) == L"--raw-run") {
+        return RunRawInvocation(argc, argv);
+    }
+    if (argc >= 2 && std::wstring(argv[1]) == L"--console-helper") {
+        return RunHelperInvocation(argc, argv);
+    }
+    if (argc >= 2 && std::wstring(argv[1]) == L"--console-probe") {
+        return RunConsoleProbe(argc, argv);
+    }
+    if (argc >= 2 && std::wstring(argv[1]) == L"--console-relay") {
+        return RunRelayInvocation(argc, argv);
+    }
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("ZBroker core tests\n");
     TestProtocolRoundTrip();
@@ -717,6 +1166,8 @@ int main() {
     TestCommandLineParser();
     TestTextUtilities();
     TestTerminalBuffer();
+    TestTerminalSelectionRemap();
+    TestConsoleHost();
     TestAuditLog();
     TestServiceIntegration();
     std::printf("\n%d passed, %d failed\n", g_passed, g_failed);

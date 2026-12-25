@@ -1,5 +1,6 @@
 ﻿#include "Cli.h"
 
+#include "ConsoleHost.h"
 #include "Protocol.h"
 
 #include <algorithm>
@@ -150,8 +151,14 @@ bool ParseCommandLine(const std::vector<std::wstring>& arguments,
         }
         return true;
     }
-    if (EqualsIgnoreCase(verb, L"help") || EqualsIgnoreCase(verb, L"--help") ||
-        EqualsIgnoreCase(verb, L"-h") || verb == L"/?") {
+    if (EqualsIgnoreCase(verb, L"help") ||
+        EqualsIgnoreCase(verb, L"--help") ||
+        EqualsIgnoreCase(verb, L"-help") ||
+        EqualsIgnoreCase(verb, L"/help") ||
+        EqualsIgnoreCase(verb, L"/h") ||
+        EqualsIgnoreCase(verb, L"-h") ||
+        EqualsIgnoreCase(verb, L"/?") ||
+        EqualsIgnoreCase(verb, L"-?")) {
         if (tokens.size() != 1) {
             if (error) *error = L"help 不接受参数";
             return false;
@@ -228,7 +235,20 @@ bool ParseCommandLine(const std::vector<std::wstring>& arguments,
                 continue;
             }
             if (EqualsIgnoreCase(token, L"--console")) {
-                parsed->visibleWindow = true;
+                parsed->consoleMode = ConsoleMode::Create;
+                parsed->consoleAttachPid = 0;
+                ++first;
+                continue;
+            }
+            if (StartsWithIgnoreCase(token, L"--console=")) {
+                std::wstring consoleError;
+                if (!ParseConsoleMode(token.substr(10),
+                                      &parsed->consoleMode,
+                                      &parsed->consoleAttachPid,
+                                      &consoleError)) {
+                    if (error) *error = consoleError;
+                    return false;
+                }
                 ++first;
                 continue;
             }
@@ -327,7 +347,8 @@ std::wstring UsageText() {
         L"  ZBroker.exe kill --pid=<PID>      结束指定进程并等待退出\n"
         L"  ZBroker.exe run [--as=<级别>] -- <命令行>\n"
         L"    [--capture] [--window=auto|hidden] 以指定权限层启动子进程\n"
-        L"  ZBroker.exe help | version        显示帮助或版本\n"
+        L"  ZBroker.exe help | /help | /? | -help | /h | -h\n"
+        L"  ZBroker.exe version               显示帮助或版本\n"
         L"  全局选项：--instance=<id>         使用隔离的备用实例（独立管道/令牌/审计）\n"
         L"\n"
         L"run 权限级别（省略时为 admin，保持向后兼容）：\n"
@@ -340,7 +361,12 @@ std::wstring UsageText() {
         L"  --capture          显式经 cmd.exe 捕获有界 stdout/stderr\n"
         L"  --window=hidden    默认：CREATE_NO_WINDOW，控制台程序不显示窗口\n"
         L"  --window=auto      不强制新控制台；cmd 等按自然启动类显示窗口，GUI 自行决定\n"
-        L"  --console          auto 的旧兼容别名；受 AllowWindow 持久策略约束\n"
+        L"  --console=create   为新进程分配真实 Windows 控制台（CREATE_NEW_CONSOLE）\n"
+        L"  --console=attach:<PID>\n"
+        L"                     把 stdin/stdout/stderr 重定向到 PID 所在控制台\n"
+        L"  --console=create-attach\n"
+        L"                     分配新控制台并把 stdin/stdout/stderr 重定向到它\n"
+        L"  --console          create 的简写；真实控制台受 AllowConsole 持久策略约束\n"
         L"  --interactive      长连接会话：stdin/stdout/stderr 原始字节实时中转\n"
         L"  --encoding=<enc>   raw|utf8|gbk|oem|ansi|utf16le|auto（默认 raw）\n"
         L"\n"
@@ -350,7 +376,7 @@ std::wstring UsageText() {
 }
 
 std::wstring VersionText() {
-    return L"ZBroker 2.4.1 (protocol 5, interactive stdio sessions)";
+    return L"ZBroker 2.4.2 (protocol 5, terminal interaction fixes)";
 }
 
 }  // namespace zb

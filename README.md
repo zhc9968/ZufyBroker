@@ -78,14 +78,24 @@ Copy-Item .\tmp_fast\no-kill-时间戳\ZBroker.exe .\standby\ZBroker.exe
 - **窗口内运行页**：第二页可直接选择权限层、命令与工作目录，后台提交到同一
   protocol/认证/审计链，不阻塞 UI 线程。
 - **持久安全策略**：每个实例独立的 HKLM 策略控制四档权限、run/TI/kill 确认、
-  stdout/stderr 捕获、新控制台、NT 挂起/恢复及调用者父进程黑/白名单。
+  stdout/stderr 捕获、自然窗口类、真实控制台、NT 挂起/恢复及调用者父进程黑/白名单。
+  安全设置页的开关、名单模式和名单内容变更后实时写回并立即生效。
 - **任务管理页**：实时列出运行中任务，可选择单进程或子进程树进行终止、挂起、
   恢复。挂起/恢复调用 ntdll 的 `NtSuspendProcess` / `NtResumeProcess`。
 - **长连接 STDIO 会话**：`run --interactive` 保持客户端进程存活，原始字节经
   Base64 帧双向中转 stdin/stdout/stderr；敏感参数只在 stdin 传输，不进入
   命令行与审计。UI 右栏是单一可编辑终端：Enter 发送、↑/↓ 历史、Ctrl+U 清行、
   Ctrl+D 结束输入；左栏是应用执行记录。
+- **真实控制台任务**：API/CLI 独立支持 `--console=create`（新分配控制台）、
+  `--console=attach:<PID>`（把 stdin/stdout/stderr 重定向到已有控制台）与
+  `--console=create-attach`（分配新控制台并重定向）。标准/访客/TI 档通过
+  目标令牌下的短生命周期同 EXE relay 避免 `CreateProcessWithTokenW` 默认另建
+  控制台；运行页默认按钮执行 create-attach，也可切换另外两种模式，不使用右侧终端。
+- **自然窗口模式**：`--window=auto` 只表示不强制 `CREATE_NO_WINDOW` 的自然启动类，
+  由目标程序/系统决定窗口，不再被当作真实控制台绑定接口。
 - **ZufyUI 模态确认**：确认框复用 ZufyUI MessageBox；主窗口和确认框均关闭 UIA。
+- **审计表可读性**：拒绝原因保留在结果列；所有单元格都有完整 tooltip，最后一列
+  随窗口与前四列宽度变化自动填充剩余空间。
 - **新版 ZufyUI**：托盘与请求表格使用 `third_party/ZufyUI` 中固定的正式发布
   快照，不使用旧版单个巨型兼容头。
 
@@ -115,7 +125,7 @@ powershell -ExecutionPolicy Bypass -File tools\run_tests.ps1
 
 ## 版本与升级
 
-当前版本为 2.4.1，默认实例使用 `ZBroker.Service.v5` 管道和 protocol 5。
+当前版本为 2.4.2，默认实例使用 `ZBroker.Service.v5` 管道和 protocol 5。
 `--instance=standby` 使用 `ZBroker.Service.standby.v5`、独立单例、独立令牌
 和独立审计目录。
 它与 2.0.x 及更早版本的管道协议不兼容。升级前先从旧托盘菜单退出旧服务；

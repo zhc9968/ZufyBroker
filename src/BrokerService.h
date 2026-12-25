@@ -14,8 +14,13 @@ struct ConfirmationRequest {
     std::wstring message;
 };
 
+struct ConfirmationDecision {
+    bool confirmed = false;
+    std::wstring reason;
+};
+
 using ConfirmationHandler =
-    std::function<bool(const ConfirmationRequest& request)>;
+    std::function<ConfirmationDecision(const ConfirmationRequest& request)>;
 
 struct TaskInfo {
     std::uint64_t id = 0;

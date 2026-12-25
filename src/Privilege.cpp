@@ -652,15 +652,20 @@ bool LaunchProcessWithPrivilege(PrivilegeLevel level,
                                 const std::wstring& workingDirectory,
                                 PROCESS_INFORMATION* process,
                                 std::wstring* error, bool visibleWindow,
-                                const ProcessStdio* stdio) {
+                                const ProcessStdio* stdio,
+                                DWORD extraCreationFlags) {
     if (!process) return false;
     *process = {};
     // Natural launch class: inherit the OS decision. Console-subsystem apps
     // normally get a visible console (like Win+R); GUI apps decide their own
     // window; background apps stay background. Hidden mode only suppresses a
     // console via CREATE_NO_WINDOW.
+    const bool explicitConsole =
+        (extraCreationFlags &
+         (CREATE_NEW_CONSOLE | DETACHED_PROCESS)) != 0;
     const DWORD creationFlags =
-        visibleWindow ? 0u : CREATE_NO_WINDOW;
+        (visibleWindow || explicitConsole ? 0u : CREATE_NO_WINDOW) |
+        extraCreationFlags;
 
     if (level == PrivilegeLevel::Admin) {
         std::vector<wchar_t> mutableLine(commandLine.begin(),

@@ -130,6 +130,9 @@ TI 档位遵守保守的服务策略：
 .\ZBroker.exe run --as=trustedinstaller -- 'whoami.exe /user'
 .\ZBroker.exe run --as=guest --capture -- 'echo hello& whoami /groups'
 .\ZBroker.exe run --as=standard --window=auto -- 'cmd.exe /d /c echo visible'
+.\ZBroker.exe run --as=standard --console=create -- 'cmd.exe /k'
+.\ZBroker.exe run --console=attach:1234 -- 'cmd.exe /k'
+.\ZBroker.exe run --console=create-attach -- 'cmd.exe /k'
 .\ZBroker.exe run --interactive --as=standard --encoding=utf8 -- 'tool.exe --password-stdin'
 ```
 
@@ -153,12 +156,29 @@ TI 档位遵守保守的服务策略：
 - `--window=hidden` 是默认启动类，只添加 `CREATE_NO_WINDOW`；控制台程序不显示
   控制台，GUI 程序仍自行决定是否显示窗口。
 - `--window=auto` 不添加 `CREATE_NO_WINDOW`，也不强制 `CREATE_NEW_CONSOLE`。
-  控制台程序按自然启动类获得控制台窗口（类似 Win+R），GUI/后台程序自行决定。
+  这只是自然启动类：GUI/后台程序自行决定窗口，不能保证目标控制台输入可用。
   受持久策略 `AllowWindow=1` 约束，否则返回 `WINDOW_MODE_DENIED`。
-- `--console` 是 `auto` 的旧兼容别名，不再强制新开控制台。
+- `--console=create` 显式使用 `CREATE_NEW_CONSOLE` 为新进程分配真实控制台窗口，
+  标准句柄由该控制台初始化；`--console` 是它的简写。
+- `--console=attach:<PID>` 启动短生命周期同 EXE helper。`admin` 档由 helper
+  `AttachConsole(PID)` 并打开 `CONIN$`/`CONOUT$`；`standard`/`guest`/
+  `trustedinstaller` 档由目标令牌下的同 EXE relay 先脱离隐藏控制台，再附加到
+  PID 所在控制台并用普通 `CreateProcessW` 启动目标，避免
+  `CreateProcessWithTokenW` 默认新建控制台。PID 必须是当前会话中已附加控制台的
+  进程，且目标令牌需有权限访问该控制台；跨身份/低完整性访问被系统拒绝时可改用
+  `create-attach`。
+- `--console=create-attach` 分配真实新控制台并把目标 stdin/stdout/stderr 显式
+  绑定到该控制台的 `CONIN$`/`CONOUT$`。`admin` 档由 helper `AllocConsole`，
+  非管理员档由目标令牌 relay `AllocConsole` 后以普通 `CreateProcessW` 继承，
+  控制台标题为 `ZBroker Console`。它和 `create`、`attach` 是三个独立能力。
+- 三种真实控制台模式受持久策略 `AllowConsole=1` 约束，否则返回
+  `CONSOLE_MODE_DENIED`；`--capture`、`--window=auto`、`--interactive` 与它们互斥，
+  冲突时返回 `CONSOLE_MODE_CONFLICT`。长驻 GUI 服务自身从不调用 `AttachConsole`，
+  因此多个控制台任务互不影响。
 - 工作目录取客户端提交请求时的当前目录；环境变量继承管理员服务启动时的环境。
 - 不捕获 stdout/stderr，需要输出时在命令内重定向。
-- 子进程 `CREATE_NO_WINDOW` 启动，不继承客户端标准句柄。
+- 默认隐藏启动使用 `CREATE_NO_WINDOW`，不继承客户端标准句柄；显式控制台模式下
+  标准句柄直接属于目标控制台，不经过管道或右侧终端。
 - 最多等待 120 秒，但服务停止事件会提前打断等待。
 - 正常退出 0：`ok:true`、`code:"OK"`，带子进程 `pid` 与 `exitCode:0`。
 - 非零退出：`ok:false`、`code:"PROCESS_EXIT_NONZERO"`，退出码 1，带
@@ -185,11 +205,19 @@ $env:APP_SECRET | .\ZBroker.exe run --interactive --as=standard `
   `raw`，由两端程序自行约定；真实控制台可按所选代码页设置 Console CP。
 - 会话自动出现在任务管理页，可按单进程或进程树终止、挂起、恢复。
 - `--interactive` 与 UI 输出中转受 `AllowCapture` 持久策略控制。
+- `--interactive` 不能与 `--window=auto`、`--console=create`、`attach`、
+  `create-attach` 组合；匿名管道与真实控制台同时存在会产生“假控制台”，
+  因此返回 `CONSOLE_MODE_CONFLICT`。
 
 ### `help` / `version`
 
 ```powershell
 .\ZBroker.exe help
+.\ZBroker.exe /help
+.\ZBroker.exe /?
+.\ZBroker.exe -help
+.\ZBroker.exe /h
+.\ZBroker.exe -h
 .\ZBroker.exe version
 ```
 
@@ -210,32 +238,46 @@ $env:APP_SECRET | .\ZBroker.exe run --interactive --as=standard `
 - **运行命令**：选择四档权限之一、输入原始命令行与工作目录，在后台提交给
   同一个客户端管道。默认选中“标准用户”，避免窗口里无意以管理员执行。
   页面整体可滚动，运行区使用可拖动 SplitView，左右最小宽度 330/380 DIP。
+  编辑区有“真实控制台”下拉框：默认“新控制台并重定向”（create-attach），
+  也可选“仅分配新控制台”（create）或“重定向到现有控制台”（attach + PID）。
+  对应按钮走同一服务端 API，与右侧管道 STDIO“交互 STDIO 运行”互斥。
 - **任务管理**：列出正在运行的任务，可选择“包含子进程树”，执行终止、挂起、
   恢复；每 400ms 刷新。挂起/恢复使用 ntdll 的 `NtSuspendProcess` /
   `NtResumeProcess`，受 `AllowSuspend` 策略约束。
 - **安全设置**：修改持久策略、调用者名单并保存/重新加载。策略保存在当前实例
-  独立的 HKLM 键；窗口自身不受调用者名单限制。
+  独立的 HKLM 键；开关、名单模式和名单内容修改后实时写回并立即对后续请求生效，
+  “立即写回”按钮可强制再次写入，“重新加载”读取当前实例的已存策略。窗口自身
+  不受调用者名单限制。
 
 运行页使用长连接交互会话。左栏“应用执行记录”只显示权限、PID、任务、退出码、
 结果和审计摘要；右栏是单一可编辑 STDIO 终端。stdout/stderr 按到达顺序实时回填，
 用户直接在终端末尾输入：Enter 发送一行，↑/↓ 浏览历史，Ctrl+U 清空当前草稿，
 Ctrl+D 结束子进程输入。没有独立 Send/EOF 按钮。右侧编码下拉框决定输入编码与
-输出解码；敏感草稿不会进入左侧记录或审计。
+输出解码；敏感草稿不会进入左侧记录或审计。终端和左侧记录使用 Consolas 等宽字体，
+历史文本可自由拖选/Ctrl+C 复制，输出追加时按偏移保持选区；提交后不额外插入空行，
+避免命令跳到提示符下一行。
 
 ## 持久策略与单次参数
 
 单次参数只影响当前 `run`：`--as`、`--capture`、`--interactive`、
-`--window=hidden|auto`、`--encoding`、命令行与工作目录。
+`--window=hidden|auto`、`--console=create|attach:<PID>|create-attach`、
+`--encoding`、命令行与工作目录。
 持久策略由安全设置页写入 HKLM，普通 CLI 参数不能覆盖：
 
 - `AllowAdmin/AllowStandard/AllowGuest/AllowTrustedInstaller`
 - `ConfirmRun/ConfirmTrustedInstaller/ConfirmKill`
-- `AllowCapture/AllowWindow/AllowSuspend`
+- `AllowCapture/AllowWindow/AllowConsole/AllowSuspend`
 - `CallerMode=off|whitelist|blacklist` 与 `CallerList`
 
-外部高权限请求需要确认时会弹出 ZufyUI 模态框；窗口运行页的 Run 点击本身
-视为人工确认。调用者名单按父进程 EXE 名（不含分隔符）或完整路径匹配。
-它只是来源策略，不会替代共享令牌与同路径客户端认证。
+外部高权限请求需要确认时会弹出 ZufyUI 模态框；拒绝时可在弹窗填写原因，
+原因会进入回复与审计。窗口运行页的 Run 点击本身视为人工确认。调用者名单按
+父进程 EXE 名（不含分隔符）或完整路径匹配。它只是来源策略，不会替代共享令牌
+与同路径客户端认证。
+
+服务概览的审计表仍为“时间 / 客户端进程 / 命令 / 目标 / 结果”五列。拒绝原因
+直接包含在结果列中，不拆成额外列；每个审计单元格都设置完整内容 tooltip，避免
+长目标或拒绝原因被省略号截断后无法查看。最后一列在表格宽度、前四列宽度或纵向
+滚动条状态变化时自动填充剩余宽度，同时保留用户手动调整的列宽。
 
 主窗口与 ZufyUI 确认框显式关闭 UI Automation。管理员窗口无法被普通权限的
 UIA/CUA 操作是预期行为；自动化应使用 CLI、管道和审计日志。
@@ -295,7 +337,7 @@ PID 与审计日志确认状态。
 ### 管理员服务未运行
 
 先运行 `ZBroker.exe ensure`。若已有旧版托盘服务，请先从旧托盘退出；
-2.4.1 使用独立管道与 protocol 5，并会轮换当前实例自己的 HKCU 令牌。
+2.4.2 使用独立管道与 protocol 5，并会轮换当前实例自己的 HKCU 令牌。
 
 ### 认证失败 / 客户端未获授权
 

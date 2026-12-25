@@ -3,6 +3,7 @@
 #include "BrokerWindow.h"
 #include "Cli.h"
 #include "Common.h"
+#include "ConsoleHost.h"
 #include "Protocol.h"
 
 #include <shellapi.h>
@@ -13,6 +14,18 @@
 #include <vector>
 
 namespace {
+
+bool ParseUnsignedPid(const std::wstring& text, std::uint32_t* value) {
+    if (!value || text.empty()) return false;
+    std::uint64_t parsed = 0;
+    for (const wchar_t ch : text) {
+        if (ch < L'0' || ch > L'9') return false;
+        parsed = parsed * 10 + static_cast<unsigned>(ch - L'0');
+        if (parsed > 0xFFFFFFFFull) return false;
+    }
+    *value = static_cast<std::uint32_t>(parsed);
+    return true;
+}
 
 void WriteConsoleText(const std::wstring& text) {
     if (text.empty()) return;
@@ -171,6 +184,33 @@ int wmain(int argc, wchar_t** argv) {
     for (int index = 1; index < argc; ++index) {
         arguments.emplace_back(argv[index]);
     }
+    if (!arguments.empty() && arguments[0] == L"--console-helper") {
+        if (arguments.size() != 7) {
+            WriteFailure(L"控制台 helper 参数数量无效",
+                         L"INVALID_HELPER_ARGUMENTS");
+            return 1;
+        }
+        std::uint32_t attachPid = 0;
+        std::uint32_t servicePid = 0;
+        if (!ParseUnsignedPid(arguments[2], &attachPid) ||
+            !ParsePid(arguments[3], &servicePid)) {
+            WriteFailure(L"控制台 helper 的 PID 无效",
+                         L"INVALID_HELPER_ARGUMENTS");
+            return 1;
+        }
+        return RunConsoleHelper(arguments[1], attachPid, servicePid,
+                                arguments[4], arguments[5], arguments[6]);
+    }
+    if (!arguments.empty() && arguments[0] == L"--console-relay") {
+        std::uint32_t consoleHostPid = 0;
+        if (arguments.size() != 4 ||
+            !ParseUnsignedPid(arguments[1], &consoleHostPid)) {
+            WriteFailure(L"控制台 relay 参数无效",
+                         L"INVALID_RELAY_ARGUMENTS");
+            return 1;
+        }
+        return RunConsoleRelay(consoleHostPid, arguments[2], arguments[3]);
+    }
 
     ParsedCommand parsed;
     std::wstring parseError;
@@ -215,6 +255,8 @@ int wmain(int argc, wchar_t** argv) {
             options.capture = parsed.captureOutput;
             options.visibleWindow = parsed.visibleWindow;
             options.interactive = parsed.interactive;
+            options.consoleMode = parsed.consoleMode;
+            options.consoleAttachPid = parsed.consoleAttachPid;
             options.encoding = parsed.encoding;
             if (options.interactive) {
                 return RunInteractiveCommand(parsed.processCommandLine,

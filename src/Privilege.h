@@ -33,6 +33,7 @@ bool LaunchProcessWithPrivilege(PrivilegeLevel level,
                                 PROCESS_INFORMATION* process,
                                 std::wstring* error = nullptr,
                                 bool visibleWindow = false,
-                                const ProcessStdio* stdio = nullptr);
+                                const ProcessStdio* stdio = nullptr,
+                                DWORD extraCreationFlags = 0);
 
 }  // namespace zb

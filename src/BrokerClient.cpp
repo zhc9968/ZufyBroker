@@ -1,6 +1,7 @@
 ﻿#include "BrokerClient.h"
 
 #include "Common.h"
+#include "ConsoleHost.h"
 #include "Security.h"
 
 #include <shellapi.h>
@@ -237,6 +238,11 @@ bool RunProcessViaBroker(const std::wstring& commandLine,
         if (!flags.empty()) flags.push_back(L',');
         flags += L"window";
     }
+    if (options.consoleMode != ConsoleMode::None) {
+        if (!flags.empty()) flags.push_back(L',');
+        flags += ConsoleModeRequestFlag(options.consoleMode,
+                                        options.consoleAttachPid);
+    }
     if (options.encoding != TextEncoding::Auto) {
         if (!flags.empty()) flags.push_back(L',');
         flags += L"encoding=" +
@@ -318,6 +324,11 @@ public:
         std::wstring flags = L"interactive,encoding=" +
                              std::wstring(TextEncodingWireName(options.encoding));
         if (options.visibleWindow) flags += L",window";
+        if (options.consoleMode != ConsoleMode::None) {
+            flags += L"," + ConsoleModeRequestFlag(
+                                options.consoleMode,
+                                options.consoleAttachPid);
+        }
         Message request;
         request.command = Command::RunInteractive;
         request.arguments = {token, PrivilegeWireName(privilege), flags,
@@ -650,6 +661,12 @@ int RunInteractiveCommand(const std::wstring& commandLine,
         WriteFile(error, text.data(), static_cast<DWORD>(text.size()),
                   &written, nullptr);
         return 1;
+    }
+    if (!reply.ok && !reply.message.empty()) {
+        const std::string text = WideToUtf8(reply.message + L"\r\n");
+        DWORD written = 0;
+        WriteFile(error, text.data(), static_cast<DWORD>(text.size()),
+                  &written, nullptr);
     }
     return reply.ok ? 0 : 1;
 }

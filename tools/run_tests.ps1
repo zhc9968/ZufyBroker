@@ -13,6 +13,7 @@ $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
 $sourceList = @(
     'tests\broker_tests.cpp',
     'src\Common.cpp',
+    'src\ConsoleHost.cpp',
     'src\Privilege.cpp',
     'src\Policy.cpp',
     'src\Protocol.cpp',
