@@ -1,62 +1,84 @@
 # ZBroker
 
-ZBroker 是一个独立的 Windows 管理员处理服务。低权限客户端通过本机命名管道提交
-固定白名单命令，不需要每次请求 UAC。服务以管理员身份常驻托盘，并提供可审查的
-请求表格和持久日志。
+ZBroker 是一个独立的 Windows 本机管理员处理服务。它把管理员权限的服务端、
+托盘管理界面和普通权限命令行客户端合并到了同一个 `ZBroker.exe`：
+双击启动服务，带子命令调用则充当客户端。
 
-完整命令、示例、故障排查和安全说明见 [USAGE.md](USAGE.md)。
+完整命令、JSON 返回格式、审计与故障排查见 [USAGE.md](USAGE.md)。
 
-## 构建
+## 快速开始
+
+构建需要 Visual Studio 的 x64 C++ 工具链：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-输出：
+构建输出是可直接分发的 `dist\ZBroker.exe`。开发时若不想触碰正在运行的
+`dist` 服务，可加 `-NoKill`，输出会写到
+`tmp_fast\no-kill-时间戳\ZBroker.exe`。
 
-```text
-x64\Release\ZBroker.exe
-x64\Release\ZBrokerClient.exe
-```
-
-## 启动服务
-
-直接运行 `ZBroker.exe`，或调用：
+首次启动：
 
 ```powershell
-.\ZBrokerClient.exe ensure
+.\ZBroker.exe ensure
+.\ZBroker.exe ping
 ```
 
-首次启动会请求一次 UAC。服务保持托盘运行，后续客户端调用不再弹 UAC。
-
-## 客户端
+`ensure` 会请求一次 UAC；授权后，同一个 EXE 以管理员身份常驻托盘。
+后续普通权限调用不需要再次提权：
 
 ```powershell
-.\ZBrokerClient.exe ping
-.\ZBrokerClient.exe kill --pid=1234
-.\ZBrokerClient.exe run -- "cmd.exe /c whoami > C:\temp\admin-result.txt"
+.\ZBroker.exe kill --pid=1234
+.\ZBroker.exe run -- 'cmd.exe /d /c whoami /all > "%TEMP%\zbroker-whoami.txt"'
 ```
 
-输出为单行 JSON：
+客户端向标准输出写单行 UTF-8 JSON，并返回适合脚本判断的进程退出码。
 
-```json
-{"ok":true,"message":"管理员服务运行中 ..."}
-```
+## 设计
 
-其他 AI/自动化程序只需调用同目录的 `ZBrokerClient.exe`，不需要接入 C++ 代码。
+- **单文件双角色**：无参数或 `serve` 启动管理员托盘服务；`ensure`、`ping`、
+  `kill`、`run` 作为客户端。旧的 `--client <命令>` 形式继续接受。
+- **协议白名单**：消息只有 `Ping`、`KillProcess`、`RunProcess` 三类，使用带
+  魔数、版本、精确长度和 64 KiB 上限的 protocol 2 帧。
+- **并发管道**：8 个命名管道实例并行服务。握手与响应各有 5 秒超时；一个
+  `run` 等待子进程时不会冻结 UI，也不会堵住其他客户端。
+- **严格进程认证**：管道 DACL 只授予当前用户、Administrators 和 SYSTEM，
+  并设置 Low 完整性标签。客户端还必须来自与管理员服务完全相同的 EXE 路径，
+  并提交管理员服务生成的 256 位随机令牌。
+- **非阻塞关闭**：停止事件会打断等待中的子进程、连接和 I/O；UI 只负责发起
+  停止并轮询状态，不在 UI 线程 `join` 工作线程。
+- **结构化审计**：每个事件包含序号、时间、客户端 PID、客户端完整镜像路径、
+  命令、目标、结果与分类；内存保留最近 250 条，磁盘使用 JSON Lines。
+- **新版 ZufyUI**：托盘与请求表格使用 `third_party/ZufyUI` 中固定的正式发布
+  快照，不使用旧版单个巨型兼容头。
 
 ## 安全边界
 
-- IPC 消息类型固定；`run` 使用 Broker 的管理员令牌调用 `CreateProcessW`，
-  客户端传入的是一条子进程命令行。
-- 命名管道使用本地 Everyone + 管理员 + System DACL，并设置 Low 完整性标签，
-  让 Medium 低权限客户端可以连接；真正的访问控制由令牌和客户端镜像路径完成。
-- 客户端必须提供 HKCU 中由管理员服务生成的随机令牌。
-- 客户端镜像只能是同一安装目录的 `ZBroker.exe` 或 `ZBrokerClient.exe`。
-- 每次请求记录 PID、客户端路径、命令、目标和结果。
-- 审计日志：`%LOCALAPPDATA%\ZBroker\broker-audit.log`
+`run` 按设计可以执行任意命令行，子进程继承 Broker 的管理员令牌。随机令牌、
+同路径镜像认证和管道 DACL 用于限制其他 Windows 用户及未认证进程，不能把
+同一用户下的代码变成低权限沙箱：同一用户本来就可以运行这个可信 EXE 或读取
+HKCU 令牌。
 
-请仅把 ZBroker 用于可信本机自动化。DACL 的 Everyone 只解决 Medium 客户端连接
-问题，不能替代进程认证；令牌保存在 HKCU，同一用户下取得令牌并执行受信客户端的
-代码仍属于信任范围。`run` 会让子进程继承 Broker 的管理员令牌，调用方必须在提交
-前获得用户明确确认。
+调用方在提交 `run`、`kill` 前必须获得用户明确确认。Broker 不提供交互式逐次
+授权，也不会捕获子进程标准输出；需要输出时请在命令内重定向到文件。
+
+审计日志位于 `%LOCALAPPDATA%\ZBroker\broker-audit.log`。同一用户可以改写或
+删除它，因此它是可审查记录，不是防篡改账本。
+
+## 测试
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\run_tests.ps1
+```
+
+测试以 `/W4 /WX` 编译并运行，覆盖协议往返与畸形帧、回复解析、严格 PID 与
+命令行解析、Windows 参数引用、JSON 转义、并发审计、250 条保留上限和管道
+安全描述符。回环测试还会在隔离命名空间真实启动 8 实例服务，验证认证拒绝、
+`run` 成功/非零退出/重定向、`kill`、审计字段、停滞连接隔离和快速停止。
+
+## 版本与升级
+
+当前版本为 2.0.0，使用独立的 `ZBroker.Service.v2` 管道和 protocol 2。
+它与 0.1.x 的管道协议不兼容。升级前先从旧托盘菜单退出旧服务；不要同时保留
+两个版本的托盘服务。

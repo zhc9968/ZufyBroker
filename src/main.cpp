@@ -1,107 +1,207 @@
-﻿#include "pch.h"
-#include "BrokerApp.h"
-#include "BrokerClient.h"
+﻿#include "BrokerClient.h"
+#include "BrokerService.h"
+#include "BrokerWindow.h"
+#include "Cli.h"
+#include "Common.h"
+#include "Protocol.h"
 
+#include <shellapi.h>
+#include <windows.h>
+
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace {
 
-std::vector<std::wstring> Arguments() {
-    int count = 0;
-    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &count);
-    if (!argv) return {};
-    std::vector<std::wstring> result;
-    for (int i = 1; i < count; ++i) result.emplace_back(argv[i]);
-    LocalFree(argv);
+void WriteConsoleText(const std::wstring& text) {
+    if (text.empty()) return;
+    HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!output || output == INVALID_HANDLE_VALUE) return;
+
+    DWORD mode = 0;
+    if (GetConsoleMode(output, &mode)) {
+        DWORD written = 0;
+        WriteConsoleW(output, text.data(), static_cast<DWORD>(text.size()),
+                      &written, nullptr);
+        return;
+    }
+
+    const std::string bytes = zb::WideToUtf8(text);
+    DWORD written = 0;
+    WriteFile(output, bytes.data(), static_cast<DWORD>(bytes.size()), &written,
+              nullptr);
+}
+
+std::wstring JsonMessage(bool ok, const std::wstring& message,
+                         const std::wstring& code,
+                         const zb::Reply* reply = nullptr) {
+    std::wstring json = L"{\"ok\":";
+    json += ok ? L"true" : L"false";
+    json += L",\"code\":\"";
+    json += zb::JsonEscape(code.empty() ? (ok ? L"OK" : L"ERROR") : code);
+    json += L"\",\"message\":\"";
+    json += zb::JsonEscape(message);
+    json += L"\"";
+    if (reply && reply->pid) {
+        json += L",\"pid\":" + std::to_wstring(*reply->pid);
+    }
+    if (reply && reply->exitCode) {
+        json += L",\"exitCode\":" + std::to_wstring(*reply->exitCode);
+    }
+    json += L"}\r\n";
+    return json;
+}
+
+int WriteReply(const zb::Reply& reply) {
+    WriteConsoleText(JsonMessage(reply.ok, reply.message, reply.code, &reply));
+    return reply.ok ? 0 : 1;
+}
+
+int WriteFailure(const std::wstring& message,
+                 const std::wstring& code = L"CLIENT_ERROR") {
+    WriteConsoleText(JsonMessage(false, message, code));
+    return 1;
+}
+
+bool LaunchElevatedService(bool hideOwnedConsole) {
+    if (hideOwnedConsole) {
+        DWORD processes[4]{};
+        if (GetConsoleProcessList(processes, 4) == 1) {
+            if (HWND console = GetConsoleWindow()) {
+                ShowWindowAsync(console, SW_HIDE);
+            }
+        }
+    }
+
+    const std::wstring self = zb::GetModulePath();
+    if (self.empty()) {
+        MessageBoxW(nullptr, L"无法确定 ZBroker.exe 的路径。",
+                    L"ZBroker 启动失败", MB_OK | MB_ICONERROR);
+        return false;
+    }
+
+    SHELLEXECUTEINFOW execute{sizeof(execute)};
+    execute.fMask = SEE_MASK_NOCLOSEPROCESS;
+    execute.lpVerb = L"runas";
+    execute.lpFile = self.c_str();
+    execute.lpParameters = L"--service --hidden-console";
+    execute.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&execute)) {
+        const DWORD error = GetLastError();
+        const std::wstring message =
+            error == ERROR_CANCELLED
+                ? L"用户取消了管理员服务授权。"
+                : L"无法以管理员身份启动服务：" +
+                      zb::FormatWin32Error(error);
+        MessageBoxW(nullptr, message.c_str(), L"ZBroker 启动失败",
+                    MB_OK | MB_ICONERROR);
+        return false;
+    }
+    if (execute.hProcess) CloseHandle(execute.hProcess);
+    return true;
+}
+
+int RunService(bool hideOwnedConsole) {
+    if (!zb::IsElevated()) {
+        return LaunchElevatedService(hideOwnedConsole) ? 0 : 1;
+    }
+
+    FreeConsole();
+
+    HANDLE singleton = CreateMutexW(
+        nullptr, TRUE, L"Local\\ZBroker.Service.Singleton.v2");
+    const DWORD singletonError = GetLastError();
+    if (!singleton) {
+        const std::wstring message =
+            L"无法创建服务单例对象：" + zb::FormatWin32Error(singletonError);
+        MessageBoxW(nullptr, message.c_str(), L"ZBroker 启动失败",
+                    MB_OK | MB_ICONERROR);
+        return 1;
+    }
+    if (singletonError == ERROR_ALREADY_EXISTS) {
+        CloseHandle(singleton);
+        return 0;
+    }
+
+    zb::BrokerService service;
+    std::wstring error;
+    if (!service.Start(&error)) {
+        MessageBoxW(nullptr, error.c_str(), L"ZBroker 启动失败",
+                    MB_OK | MB_ICONERROR);
+        if (singleton) CloseHandle(singleton);
+        return 1;
+    }
+
+    int result = 0;
+    {
+        zb::BrokerWindow window(service);
+        if (window.Start()) {
+            window.Run();
+        } else {
+            result = 1;
+            service.RequestStop();
+            service.WaitForStop(5000);
+        }
+    }
+
+    service.RequestStop();
+    service.WaitForStop(5000);
+    if (singleton) CloseHandle(singleton);
     return result;
 }
 
-bool Has(const std::vector<std::wstring>& args, const wchar_t* value) {
-    for (const auto& arg : args)
-        if (_wcsicmp(arg.c_str(), value) == 0) return true;
-    return false;
-}
+}  // namespace
 
-std::wstring ValueOf(const std::vector<std::wstring>& args,
-                     const wchar_t* prefix) {
-    const std::wstring p = prefix;
-    for (const auto& arg : args) {
-        if (arg.rfind(p, 0) == 0) return arg.substr(p.size());
+int wmain(int argc, wchar_t** argv) {
+    using namespace zb;
+    std::vector<std::wstring> arguments;
+    arguments.reserve(argc > 1 ? static_cast<std::size_t>(argc - 1) : 0);
+    for (int index = 1; index < argc; ++index) {
+        arguments.emplace_back(argv[index]);
     }
-    return {};
-}
 
-std::string Utf8(const std::wstring& text) {
-    if (text.empty()) return {};
-    const int bytes = WideCharToMultiByte(CP_UTF8, 0, text.data(),
-                                          static_cast<int>(text.size()),
-                                          nullptr, 0, nullptr, nullptr);
-    if (bytes <= 0) return {};
-    std::string out(static_cast<size_t>(bytes), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
-                        out.data(), bytes, nullptr, nullptr);
-    return out;
-}
+    ParsedCommand parsed;
+    std::wstring parseError;
+    if (!ParseCommandLine(arguments, &parsed, &parseError)) {
+        return WriteFailure(parseError, L"INVALID_ARGUMENTS");
+    }
 
-std::wstring JsonEscape(std::wstring text) {
-    std::wstring out;
-    for (wchar_t c : text) {
-        if (c == L'\\' || c == L'"') out.push_back(L'\\');
-        if (c == L'\r' || c == L'\n') {
-            out += L"\\n";
-        } else {
-            out.push_back(c);
+    switch (parsed.action) {
+        case Action::Help:
+            WriteConsoleText(UsageText());
+            return 0;
+        case Action::Version:
+            WriteConsoleText(VersionText() + L"\r\n");
+            return 0;
+        case Action::Serve:
+            return RunService(parsed.hideServiceConsole ||
+                              arguments.empty());
+        case Action::Ping:
+        case Action::Ensure: {
+            Reply reply;
+            std::wstring error;
+            const bool invoked =
+                parsed.action == Action::Ping
+                    ? PingBroker(&reply, &error)
+                    : EnsureBroker(&reply, &error);
+            return invoked ? WriteReply(reply) : WriteFailure(error);
+        }
+        case Action::Kill: {
+            Reply reply;
+            std::wstring error;
+            return KillProcessViaBroker(parsed.pid, &reply, &error)
+                       ? WriteReply(reply)
+                       : WriteFailure(error);
+        }
+        case Action::Run: {
+            Reply reply;
+            std::wstring error;
+            return RunProcessViaBroker(parsed.processCommandLine, &reply,
+                                       &error)
+                       ? WriteReply(reply)
+                       : WriteFailure(error);
         }
     }
-    return out;
-}
-
-int ClientMain(const std::vector<std::wstring>& args) {
-    AttachConsole(ATTACH_PARENT_PROCESS);
-    const std::wstring command = ValueOf(args, L"--client=").empty()
-        ? (args.size() >= 2 && args[0] == L"--client" ? args[1] : std::wstring())
-        : ValueOf(args, L"--client=");
-
-    bool ok = false;
-    std::wstring message;
-    std::wstring error;
-    if (command == L"ensure") {
-        ok = ze::broker::EnsureBroker(&error);
-        if (ok) ok = ze::broker::PingBroker(&message, &error);
-    } else if (command == L"ping") {
-        ok = ze::broker::PingBroker(&message, &error);
-    } else if (command == L"kill") {
-        const std::wstring pidText = ValueOf(args, L"--pid=");
-        const DWORD pid = pidText.empty() ? 0 : static_cast<DWORD>(_wtoi(pidText.c_str()));
-        if (pid == 0) {
-            error = L"缺少 --pid=<进程ID>";
-        } else {
-            ok = ze::broker::KillProcessViaBroker(pid, &error);
-            if (ok) message = L"已结束 PID " + std::to_wstring(pid);
-        }
-    } else {
-        error = L"用法：ZBroker.exe --client ping | ensure | kill --pid=<pid>";
-    }
-
-    const std::wstring result =
-        std::wstring(L"{\"ok\":") + (ok ? L"true" : L"false") +
-        L",\"message\":\"" + JsonEscape(ok ? message : error) + L"\"}\r\n";
-    const std::string bytes = Utf8(result);
-    HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
-    if (output && output != INVALID_HANDLE_VALUE) {
-        DWORD written = 0;
-        WriteFile(output, bytes.data(), static_cast<DWORD>(bytes.size()),
-                  &written, nullptr);
-    }
-    return ok ? 0 : 1;
-}
-
-} // namespace
-
-int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
-    const auto args = Arguments();
-    if (Has(args, L"--client") || !ValueOf(args, L"--client=").empty())
-        return ClientMain(args);
-    return ze::broker::RunBrokerMode();
+    return WriteFailure(L"未知命令");
 }

@@ -1,0 +1,66 @@
+﻿#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace zb {
+
+#ifdef ZBROKER_TEST_NAMESPACE
+inline constexpr wchar_t kPipeName[] =
+    L"\\\\.\\pipe\\ZBroker.UnitTest.v2";
+inline constexpr wchar_t kRegistryKey[] = L"Software\\ZBroker.UnitTest";
+inline constexpr bool kEnforcePipeIntegrityLabel = false;
+#else
+inline constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\ZBroker.Service.v2";
+inline constexpr wchar_t kRegistryKey[] = L"Software\\ZBroker";
+inline constexpr bool kEnforcePipeIntegrityLabel = true;
+#endif
+inline constexpr wchar_t kTokenValue[] = L"Token";
+inline constexpr std::size_t kTokenBytes = 32;
+inline constexpr std::size_t kMaxPayloadBytes = 64u * 1024u;
+inline constexpr std::size_t kMaxArguments = 64;
+inline constexpr std::uint32_t kProtocolMagic = 0x314B425Au;  // ZBK1
+inline constexpr std::uint16_t kProtocolVersion = 2;
+inline constexpr std::size_t kFrameHeaderBytes = 16;
+inline constexpr std::size_t kMaxFrameBytes = kFrameHeaderBytes + kMaxPayloadBytes;
+inline constexpr std::uint32_t kRunTimeoutMs = 120000;
+
+enum class Command : std::uint32_t {
+    Ping = 1,
+    KillProcess = 2,
+    RunProcess = 3,
+};
+
+const wchar_t* CommandName(Command command);
+
+struct Message {
+    Command command = Command::Ping;
+    std::vector<std::wstring> arguments;
+};
+
+struct Reply {
+    bool ok = false;
+    std::wstring code;
+    std::wstring message;
+    std::optional<std::uint32_t> pid;
+    std::optional<std::uint32_t> exitCode;
+};
+
+bool EncodeMessage(const Message& message, std::vector<std::uint8_t>* output,
+                   std::wstring* error = nullptr);
+bool DecodeMessage(const std::uint8_t* data, std::size_t bytes,
+                   Message* message, std::wstring* error = nullptr);
+
+bool EncodeReply(Command echoCommand, const Reply& reply,
+                 std::vector<std::uint8_t>* output,
+                 std::wstring* error = nullptr);
+bool DecodeReply(const std::uint8_t* data, std::size_t bytes, Reply* reply,
+                 std::optional<Command>* echoCommand = nullptr,
+                 std::wstring* error = nullptr);
+
+bool ConstantTimeEquals(const std::wstring& left, const std::wstring& right);
+
+}  // namespace zb

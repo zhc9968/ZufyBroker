@@ -1,13 +1,15 @@
-﻿# ZufyUI
+# ZufyUI
 
 **轻量到几 MB，快到原生合成。** 纯头文件、零第三方依赖的 C++20 Windows 自绘 UI 框架，直接构建在 Direct2D 1.1 + DirectComposition 之上。
 
 - **没有 Qt 的打包包袱，没有 Electron 的内存税。** 几个头文件，`#include` 即用；应用工程不链接任何第三方库。
 - **WinUI 3 / Fluent Design 风格。** 亚克力 / 云母、圆角、层次阴影、强调色与动效，接近 Windows 11 原生观感。
+- **不只限于 Fluent。** 资源 / 模板 / 状态三层 `StyleProvider` 可在应用、窗口、控件和 part 级替换颜色、渐变、圆角、边框、字体与模板，同时保留原有动画、命中、布局、滚动和裁剪逻辑。
 - **能嵌原生内容。** `HwndView` 把 WebView2、摄像头、第三方控件甚至进程外 HWND 嵌进布局（跨进程、区域裁剪、随窗口移动）。
+- **系统窗口能力。** 应用级 / 单窗口截屏保护，以及可恢复的无边框显示器全屏。
 
 
-**👉 [下载 Release Demo](https://github.com/zhc9968/ZufyUI/releases)** · [Gitee Releases](https://gitee.com/zhc9968/ZufyUI/releases) · [在线 API](https://zhc9968.github.io/ZufyUI/docs/API.html) · [English](README.en.md) · MIT
+**👉 [下载 Release Demo](https://github.com/zhc9968/ZufyUI/releases)** · [Gitee Releases](https://gitee.com/zhc9968/ZufyUI/releases) · [在线 API](https://zhc9968.github.io/ZufyUI/docs/api/) · [English](README.en.md) · MIT
 
 ![ZufyUI Demo](docs/images/demo-main.png)
 
@@ -17,10 +19,10 @@
 > 目标：**10 分钟内跑出第一个窗口**，并清楚接下来该看哪一章。按下面的步骤走即可。
 
 **第 0 步：准备（纯头文件，零构建配置）**
-- 把 `ZufyUI.h`、`ZufyUIWidgets.h`、`ZDataViewer.h`、`ZufyUICharts.h`、`ZufyUIWindowTool.h`、`ZufyUIDragDrop.h` 所在目录加入**包含路径**即可；**不需要编译任何 .cpp**，也不依赖第三方库。
+- 把 `src/include` 加入**包含路径**即可（`ZufyUI.h`、`ZufyUIWidgets.h`、`ZDataViewer.h`、`ZufyUICharts.h`、`ZufyUIWindowTool.h`、`ZufyUIDragDrop.h` 等公共头都在这里）；**不需要编译任何 .cpp**，也不依赖第三方库。
 - 依赖的系统库全部由库内 `#pragma comment(lib, ...)` 自动链接（完整清单见「环境要求」）。
 - GUI 程序入口用 **`wWinMain` + `/SUBSYSTEM:WINDOWS`**。
-- 环境对 BOM / 中文源码不友好时，先运行 [纯 ASCII 导出](#纯-ascii-导出)，用 `dist/ascii` 里的头文件。
+- 环境对 BOM / 中文源码不友好时，先运行 [纯 ASCII 导出](#纯-ascii-导出)，用 `temp/ascii` 里的头文件。
 - **⚠ 入口易错**：若坚持写 `int main()`，必须把子系统设成 `/SUBSYSTEM:CONSOLE`，或加 `#pragma comment(linker, "/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup")`，否则链接器找不到入口。
 
 **第 1 步：最小窗口 + 一个按钮 + 一个开关**
@@ -96,7 +98,7 @@ win.SetBackdrop(Backdrop::Mica, 0x00000000);   // 顺带换成云母
 ![自定义标题栏](docs/images/custom-titlebar.png)
 
 **第 4 步：接下来看什么**
-- 布局与控件总览：[API 参考 · 布局系统 / 基础控件](https://zhc9968.github.io/ZufyUI/docs/API.html)
+- 布局与控件总览：[API 参考 · 布局系统 / 基础控件](https://zhc9968.github.io/ZufyUI/docs/api/)
 - 数据界面（列表 / 表格 / 树）：API 参考「数据视图」章
 - 画图表：API 参考「图表」章（`BarChart` / `LineChart` / `PieChart`）
 - 窗口周边（标题栏 / 托盘 / 系统对话框）：API 参考「窗口周边」章
@@ -110,7 +112,7 @@ win.SetBackdrop(Backdrop::Mica, 0x00000000);   // 顺带换成云母
 
 ## 功能总览
 
-> 下面按模块列出**当前已实现**的主要能力。API 细节、默认值与易错点见 [在线 API](https://zhc9968.github.io/ZufyUI/docs/API.html)（[源文件](docs/src/API.md)）；逐项变更见 [CHANGELOG.md](CHANGELOG.md)。
+> 下面按模块列出**当前已实现**的主要能力。API 细节、默认值与易错点见 [在线 API](https://zhc9968.github.io/ZufyUI/docs/api/)（[源文件](docs/src/API.md)）；逐项变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 <details>
 <summary>展开查看完整模块清单（布局 / 控件 / 数据视图 / 图表 / 主题 / 原生嵌入 …）</summary>
@@ -120,14 +122,15 @@ win.SetBackdrop(Backdrop::Mica, 0x00000000);   // 顺带换成云母
 - **纯头文件 / 零第三方依赖**：包含 `.h` 即可使用，不需要编译库 `.cpp`，不依赖 Qt / MFC / 任何第三方库；所有系统库由库内 `#pragma comment(lib, ...)` 自动链接（完整清单见「环境要求」）。
 - **Direct2D 1.1 + DirectWrite + DirectComposition**：DXGI flip model 合成，主窗口使用 `WS_EX_NOREDIRECTIONBITMAP`；几何、文本、图片统一在 GPU 上绘制。
 - **渲染驱动可选**：`Auto`（硬件优先，失败回退 WARP）/ `Hardware` / `WARP`；必须在创建设备前选择。WARP 降低应用侧驱动内存，但 DWM/Compositor 仍可能使用 GPU。
-- **背景层**：无 / **亚克力 Acrylic**（多种预设，可调模糊/饱和度/亮度/噪声）/ **云母 Mica**，可叠加 `tint`；窗口圆角跟随系统（Win11 DWM 圆角、Win10 直角），不再提供公开圆角 API。
-- **元素级离屏缓存**：默认开启、可逐个关闭；带出血（bleed）避免裁掉阴影/边框；`ReleaseDeviceResourcesRecursive()` 整树释放；设备丢失后自动重建。
+- **背景层**：无 / **亚克力 Acrylic**（多种预设，可调模糊/饱和度/亮度/噪声）/ **云母 Mica**，可叠加 `tint`；同一进程的多个 Mica 窗口共享一份烘焙壁纸合成表面；窗口圆角跟随系统（Win11 DWM 圆角、Win10 直角）。
+- **元素级离屏缓存**：受累计裁剪/变换约束，从不进入视口的元素不会创建 GPU 位图；离屏脏标记延迟到重新可见时同帧重建。带出血（bleed）保留阴影/边框，设备丢失后自动重建。
 - **高 DPI**：Per-Monitor V2、`WM_DPICHANGED`、全 DIP 坐标、`Snap()` 吸附物理像素；光标/悬停/IME 候选框同口径。
 - **帧率上限**：窗口级 `SetFrameRateLimit` + 全局默认值。
+- **裁剪感知动画**：视口外永动元素不推进也不驱动整窗续帧；`SetAnimationsPaused()` 可暂停/恢复窗口动画；ProgressRing 复用几何缓存。
 
 - **非阻塞 Present / 高刷新帧节拍**：`SetNonBlockingPresent` + `SetDisplayFramePacing`；默认关，菜单默认开。
 - **私有字体**：`FontManager::SetAppFontCollection` 安装 DirectWrite 字体集合（须在任何 format/layout 之前）。
-- **内建诊断**：帧统计、repaint / layout / cache / draw TopN、统一日志 `detail::Log`、`UIZSignals::Error`。
+- **内建诊断**：FrameStats 分项记录 advance/cache/compose/present/整帧耗时；Debugger 分开采样 App GPU、DWM GPU、System GPU、Working Set、Private 与 GPU Dedicated/Shared。
 
 ### 布局
 
@@ -167,9 +170,8 @@ win.SetBackdrop(Backdrop::Mica, 0x00000000);   // 顺带换成云母
 
 ### 数据视图
 
-- **ListView**：按视口虚拟化 + Label 池；`SelectionMode`（Single / Extended / Multi / None）与多选信号；勾选；富项 `AddItemWidget`；隐藏/筛选/排序（源索引 vs 可见序两套坐标）；`ScrollToItem`；空状态文本；行/项 ToolTip；双击信号。
-- **TableView**：多列、表头（显隐/高度/配色）、单元格颜色与富格、勾选、行高/列宽、滚动；单元格双击信号。
-- **TreeView**：树形层级、多列、展开/收起、勾选（递归/浅层/三态 `Unchecked / PartiallyChecked / Checked`）、筛选/搜索、排序、`ScrollToNode`、节点背景色/ToolTip、`BeginUpdate/EndUpdate` 批量、默认展开深度、双击信号。
+- **ListView**：按视口虚拟化 + Label 池；`SelectionMode`（Single / Extended / Multi / None）与多选信号；勾选；**任意 `UIElement` 行内容（含按钮模式、懒加载内容 provider、交互控件命中与行悬停联动）**；隐藏/筛选/排序（源索引 vs 可见序两套坐标）；`ScrollToItem`；空状态文本；行/项 ToolTip；双击信号。
+- **TableView / DataGrid / TreeView**：多列/表头/行高列宽/滚动等数据能力；用户编辑统一走独立 **Flyout**（双击 / F2 / Enter 可配），内置 Text/Number/Choice/Boolean 面板，也支持完全自定义 Flyout 内容和 Flyout 外观；校验失败保留编辑并显示错误，提交回调负责写回数据模型，不引入绑定或 ViewModel。
 
 ### 图表
 
@@ -203,6 +205,8 @@ win.SetBackdrop(Backdrop::Mica, 0x00000000);   // 顺带换成云母
 ### 主题
 
 - **Theme / ThemeRole / ThemeManager**：语义色板；Light / Dark / HighContrast；应用级与窗口级切换。
+- **StyleProvider v2**：应用 / 窗口样式表、class 与状态匹配、线性渐变、元素与 part 覆盖、ComboBox 项模板；默认 `FluentStyleProvider` 原样返回旧值。
+- **大表面透明度**：Card、List/Table/Tree、Tab 内容、Expander、Drawer 默认使用主题 `surfaceOpacity = 0.40`，让窗口亚克力透出；可用 `ThemeManager::SetSurfaceOpacity()` 全局调整，或用元素 `SetSurfaceOpacity()` / Provider `Surface.Opacity` 单独覆盖。
 - **跟随系统**：深浅色 + 强调色，监听 `WM_SETTINGCHANGE` / `WM_THEMECHANGED` / `WM_DWMCOLORIZATIONCOLORCHANGED` / `WM_SYSCOLORCHANGE`。
 - **显式设色优先**：`MarkUserColor` 标记后主题不再覆盖；`ThemeManager::Map` 做色差重映射。
 - **RAII 钩子**：`RegisterHook` / `RegisterSubtreeApplier` 返回 `HookHandle`（析构自动断开）；切页/切标签自动重套可见子树。
@@ -231,15 +235,15 @@ win.SetBackdrop(Backdrop::Mica, 0x00000000);   // 顺带换成云母
 - `Ref<T>`：`with / on / add / apply`；`Make / Wrap / Col / Row / Grid`；`Cell(row,col,...)` 坐标。
 - 各控件短工厂 + `make_*` 无歧义别名；SFINAE 门控的尺寸/权重/配色/间距/对齐/数据视图/菜单糖。
 - `dsl::App()` / `WindowApp`：链式配置、`hidden`、窗口信号、自动 `Show()`、`run()`。
-- `tests/zufyui_tests.cpp`：175 项编译期+运行期断言；不建可见窗口（`UIThread` 取消测试用隐藏 dispatcher）。
+- `src/tests/modules/`：按核心布局、异步、控件、样式安全、信号、Flyout、输入控件、数据编辑、专业绘图拆成 9 个独立测试 EXE；共享 `test_pch.h` 预编译头，脚本首次编译后各模块只编译自身 `.cpp`，并并行执行、分别保留日志。当前检查数为 16586 项（含 Flyout 数据编辑、ListView 任意内容、跨线程异常边界与消息循环错误注入）；不显示可见窗口（`UIThread` 与窗口平台测试使用隐藏窗口）。
 
 ### 工程、工具与示例
 
 - Visual Studio 解决方案/工程；任意工具集，C++20；支持 x64 / x86。
-- `tools/build.ps1`（补 BOM → 构建 demo + Debugger → 跑自检）、`ensure_bom.ps1`、`run_tests.ps1`、`check_api_parity.py`、`colorscan.py`。
-- `ZufyUIDebugger`：进程外调试器（UIA + 调试通道）。
-- `ZufyUI.cpp`：26 页综合 demo（布局/控件/数据视图/图表/主题/多窗口/原生 HWND/进程外生产者/DSL/全控件总览…），兼作冒烟测试。
-- 双语文档 23 章 + 易错点总表 + 完整 CHANGELOG。
+- `tools/build.ps1`（补 BOM → 构建 demo + Debugger → 跑自检）、`run_tests.ps1`、`check_repo.ps1`、`clean_build.ps1`、`check_api_parity.py`、`colorscan.py`。
+- `src/ZufyUIDebugger`：进程外调试器（UIA + 调试通道）。
+- `src/demo/ZufyUI.cpp`：28 页综合 demo（布局/控件/数据视图/图表/主题/多窗口/原生 HWND/进程外生产者/DSL/全控件总览…），兼作冒烟测试。
+- 双语文档由 126 个 API 短章节（每控件/主题独立成章，推荐/警告/错误三色速查）、独立“附加信息”和“第三方贡献”大章节以及完整 CHANGELOG 组成。
 
 </details>
 
@@ -264,18 +268,18 @@ win.SetBackdrop(Backdrop::Mica, 0x00000000);   // 顺带换成云母
 
 ## 构建
 
-1. 用 Visual Studio 打开解决方案 `ZufyUI.slnx`；
+1. 用 Visual Studio 打开解决方案 `src/ZufyUI.slnx`；
 2. 选择配置 **Release | x64**；
 3. 生成解决方案（Build Solution）；
-4. 产物位于 `x64\Release\ZufyUI.exe`，直接运行即可。
+4. 产物位于 `build\demo\x64\Release\ZufyUI.exe`，直接运行即可。
 
 命令行构建（需要 MSBuild 在 PATH 中）：
 
 ```bash
-msbuild ZufyUI.slnx /p:Configuration=Release /p:Platform=x64
+msbuild src/ZufyUI.slnx /p:Configuration=Release /p:Platform=x64
 ```
 
-> `ZufyUI.cpp` 是一个综合演示程序（左侧导航 + 多个测试页），同时也充当框架的“冒烟测试”。真正要做自己的应用时，只需要包含头文件并写自己的 `WinMain`。
+> `src/demo/ZufyUI.cpp` 是一个综合演示程序（左侧导航 + 多个测试页），同时也充当框架的“冒烟测试”。真正要做自己的应用时，只需要包含头文件并写自己的 `WinMain`。
 
 ### 纯 ASCII 导出
 
@@ -285,59 +289,35 @@ msbuild ZufyUI.slnx /p:Configuration=Release /p:Platform=x64
 python tools/export_ascii.py --force
 ```
 
-- 输出到 `dist/ascii/`（已在 `.gitignore` 中排除，不会提交）。
+- 输出到 `temp/ascii/`（整个 `temp/` 已在 `.gitignore` 中排除，不会提交）。
 - 所有源文件为纯 ASCII、无 BOM；中文注释替换为空格。
 - 字符串/字体里的非 ASCII 用 `\uXXXX`（宽字符）或 UTF-8 八进制转义（窄字符）保留，运行时文本不变。
 - 需要英文/自定义文本：编辑 `tools/ascii_map.json`；`--strings ascii` 把未映射文本替换为 `?`。
 - 详见生成目录的 `README.md` 与 `EXPORT_REPORT.txt`。
 
-## 项目结构
+## 工程与项目结构
 
-```text
-ZufyUI/
-├── ZufyUI.h              # 核心：类型 / 信号槽 / 字体 / 元素 / 布局 / 菜单 / 窗口 / 主题
-├── ZufyUIWidgets.h       # 基础控件：Label / Button / TextBox / TextEdit / ComboBox / ToggleSwitch / ScrollViewer / ProgressBar / Slider / MenuBar / StatusBar …
-├── ZDataViewer.h         # 数据视图：ListView / TableView / TreeView
-├── ZufyUICharts.h        # 图表：ChartBase / BarChart / LineChart / PieChart
-├── ZufyUIAcrylic.h       # DComp 合成效果 + 亚克力 / 云母配方（由 ZufyUI.h 包含）
-├── ZufyUIImages.h        # Image / ImageManager（图片加载与设备缓存）
-├── ZufyUIIcons.h         # FontIcon 字形控件
-├── ZufyUIWindowTool.h    # 托盘 / 自定义标题栏 / 无障碍(UIA) / 系统对话框 / 调试通道
-├── ZufyUIHwndView.h      # 原生 HWND 宿主（HwndView）：WebView2 / 摄像头 / 第三方窗口
-├── ZufyUIDragDrop.h      # 拖放：DragData / DragDataBuilder / Window::BeginDrag / 元素拖放钩子
-├── ZufyUIDsl.h           # 可选：链式构造 DSL（Ref / Col / Row / Grid / 短工厂 / dsl::App）
-├── ZufyUI.cpp            # 综合演示程序入口（wWinMain）
-├── ZufyUIDebugger/       # 进程外调试器（UIA + 调试通道）
-├── ZufyUI.slnx           # 解决方案
-├── ZufyUI.vcxproj        # 工程文件
-├── AGENTS.md             # 开发原则（含“任何 bug 先找根源再修”的规则）
-├── HANDOFF.md            # 交接文档（硬规则 / 架构 / 坑与经验 / 发版流程）
-├── docs/
-│   ├── README.md         # 文档入口（在线地址 + 源文件位置）
-│   ├── src/
-│   │   ├── API.md        # 完整 API 文档（中文）
-│   │   └── API.en.md     # 完整 API 文档（English）
-│   └── pitfalls.md       # 易错点总表
-├── tests/
-│   └── zufyui_tests.cpp     # ZufyUI 自检（编译期 + 运行期断言，不建窗口）
-└── tools/
-    ├── build.ps1         # 一键构建：补 BOM → 构建 demo + Debugger → 跑自检
-    ├── ensure_bom.ps1    # BOM 守卫（构建前自动补 UTF-8 BOM）
-    ├── run_tests.ps1 # 编译并运行 ZufyUI 自检
-    ├── check_api_parity.py # 双语文档代码块一致性校验
-    ├── build_docs.py     # 生成 API HTML（读版本 + 图标；内部调用通用 md2html）
-    ├── make_icon.py      # 生成 docs/icon.{png,ico,svg}（草稿图标）
-    ├── export_ascii.py   # 生成纯 ASCII 分发副本（dist/ascii）
-    ├── ascii_map.json    # ASCII 导出的字符串/字体翻译表
-    ├── vs_tools.ps1      # 自动探测 VS / MSBuild（不写死路径）
-    └── colorscan.py      # 硬编码色审计
-```
+完整的目录职责、每个 `tools/` 脚本的用途、构建/测试产物与缓存布局以及常用工程命令，见独立文档：[工程、脚本与项目结构](https://github.com/zhc9968/ZufyUI/blob/master/docs/ENGINEERING.md)。文档站对应“项目文档 → 工程”。
+
+v2.2.0 把实现按 `core / style / platform / drawing / controls / data / charts / services / professional / dsl` 单向分层拆入 `src/include/ZufyUI/`，旧聚合头保持兼容；默认仍为纯 header-only。需要缩短增量编译时可直接包含所需模块头，或使用 CMake 的 `ZufyUI::Core / Controls / Data / …` 目标；MSVC 下的可选 C++20 named modules（`ZufyUI.Core / Widgets / Data / Professional`）由 `tools/build_modules.ps1` 独立启用，不改变默认构建路线。
 
 ## 版本历史
 
-> 当前版本：**1.29.1**（以 `ZufyUI.h` 的 `ZUFYUI_VERSION_STRING` 为准）。
+> 当前版本：**2.3.2**（以 `src/include/ZufyUI/core/Foundation.h` 的 `ZufyUI_VERSION_STRING` 为准）。
 > 只列“大概更新/修复了什么”（名词级）；完整逐项说明见 [CHANGELOG.md](CHANGELOG.md)。
 
+- **2.3.2**：性能与稳定性补丁。离屏缓存按视口剔除并保留延迟重绘；裁剪感知动画避免永动元素驱动整页；ProgressRing 几何复用、Skeleton 直绘；PageHost 隐藏页定时回收；UIA 改为跨进程 STA/MTA Pattern 验证并修正 RangeValue 只读状态；Mica 改为进程级共享表面；Demo 页面首次访问才构造；FrameStats 与 Debugger 分开报告应用/DWM/系统 GPU 和内存口径。
+- **2.3.1**：修正 StyleProvider 缓存键与有界 LRU、统一阻塞/非阻塞及运行时切帧率上限，修复菜单栏和弹出菜单宽度计算，未限宽菜单完整显示文字。
+- **2.3.0**：数据控件用户可编辑化与 ListView 任意内容。ListView/TableView/DataGrid/TreeView 统一 Flyout 编辑（可自定义内容和 Flyout 参数）；ListView 支持任意 `UIElement` 行内容、按钮模式、懒加载 provider 和交互命中；同时修复同步关闭 Flyout 的嵌套悬停 UAF，并入渲染线程收口、消息循环错误处理、跨线程异常边界与 named-module 链接修复。
+- **2.2.0**：纯重构的模块化版本。把 11k/15k/7k 行的三个聚合实现拆成 43 个职责模块头 + 1 个 Window 续篇，按六层单向依赖收口；新增 CMake 模块目标与 smoke、5-TU 跨模块链接验收、可选 MSVC C++20 named modules（带增量缓存）、依赖图门禁、编译基准与工程文档；公共聚合头、API 签名、默认 Fluent 外观和运行行为均不变。
+- **2.1.2**：将工程目录、全部脚本职责、构建/测试产物与缓存说明抽为独立“工程”文档，并在文档站“项目文档”下与 README、更新日志同级展示；无运行库行为改动。
+- **2.1.1**：工程化整理与稳定性版本。公共头归位 `src/include/`，仓库收口为 `src/`、`build/`、`docs/`、`tools/` 与忽略的 `temp/` 缓存目录；Demo/Debugger/中间文件/测试 EXE/PDB/日志/结果分目录；39 个 suite 拆成 8 个模块测试 EXE，共享 PCH、增量缓存、并行运行与独立日志；补齐 `SetData` 所有权边界修复（参考 **whrct22（gitee）** 社区分支 commit `dbd351c`）、本地可执行文件旁 dump、质量门禁与 CI。
+- **2.1.0**：最近一次社区能力同步参考自 **whrct22（gitee）** 维护的 ZufyUI 社区分支（<https://gitee.com/whrct22/ZufyUI>），按社区版八层计划完成纯指令式适配：三阶段 `PaintOverride`、径向/位图/自定义 Brush、Flyout/RichToolTip、HitShape/InputLayers、DataGrid/ViewDataSource、完整表单与通用控件、专业数据/文档控件、DrawSurface/VectorGeometry、SystemTray 与独立文件表单；感谢 whrct22（gitee）的贡献。官方主线未引入声明式 UI、绑定、响应式布局或旧系统渲染回退。
+- **2.0.1**：新增应用级 / 单窗口截屏保护（`DisplayAffinity`）与可恢复的无边框全屏；演示加入隐私三态选择、全屏按钮、F11 / Esc。
+- **2.0.0**：新增资源 / 模板 / 状态三层 `StyleProvider` 与 Fluent/Gallery/厂商渐变示例；Card 支持整卡交互、默认不缓存和 `Filled/Outer/OuterInner` 三种阴影；大表面默认 40% 透明度；Row/ComboBox/ScrollViewer 的宽度约束、滚动条特判、滚轮后 Hover 刷新与旧式指数平滑统一修复。
+- **1.31.0**：TableView 精确单元格命中、无滚动恢复选择和滚动偏移读写；Label 动态文本缓存失效修复；ComboBox 下拉几何/命中/宽度统一；菜单 Home/End 与行内方向键跳过不可用项。
+- **1.30.0**：右键菜单支持 Row 横向行（2–6 列、Inline/IconTop、Equal/ContentFit、独立图标/禁用/danger/快捷键/子菜单），新增“右键菜单行”压力测试页。
+- **1.29.2**：自定义标题栏默认显示标题文字和图标（`SetIcon` 同步自定义栏，`SetAppIcon` 补窗口类图标）；Card 默认不再播放悬停动画（需显式启用）；ComboBox 展开层按覆盖层优先命中；正常释放捕获不再误触发指针取消；数据视图列宽变化会失效缓存。
 - **1.29.1**：修复 PageHost EaseOut 反向跳动、动画中命中错位、动画中删页旧索引；接线 `OnPointerCancel`（OLE 拖出豁免）；菜单等非标准窗口恢复 `Opening/Opened`。
 - **1.29.0**：窗口过渡与指针/焦点反馈（光标状态、TextBox/ComboBox/Slider、数据视图滚动条）、菜单回调排队与 PageHost 反向导航、字体继承与布局修正；API 文档清理第 8 章标题和乱码。
 - **1.28.0**：非阻塞 Present / 高刷新帧节拍（opt-in）、私有 DirectWrite 字体集合、UIA provider 生命周期收口（根 provider 断开、WM_DESTROY 清理事件映射）、菜单默认同步非阻塞与帧节拍。
@@ -378,14 +358,17 @@ ZufyUI/
 ## 文档
 
 - 在线文档站点：<https://zhc9968.github.io/ZufyUI/>
-- API 参考（中文，23 章）：<https://zhc9968.github.io/ZufyUI/docs/API.html>
-- API Reference (English)：<https://zhc9968.github.io/ZufyUI/docs/API.en.html>
-- 源文件：[docs/src/API.md](docs/src/API.md) / [docs/src/API.en.md](docs/src/API.en.md)（入口：[docs/README.md](docs/README.md)）
+- API 参考（中文，126 个短章节）：<https://zhc9968.github.io/ZufyUI/docs/api/>
+- API Reference (English)：<https://zhc9968.github.io/ZufyUI/docs/en/api/>
+- 源文件：[docs/src/API.md](docs/src/API.md) / [docs/src/API.en.md](docs/src/API.en.md)（站点入口：<https://zhc9968.github.io/ZufyUI/docs/>）
 
 ## 第三方代码与致谢
 
-- 窗口弹窗行为（`Placement`/`MoveBounds`/`CloseReason`、owner 跟随与移动边界、关闭拦截、`DefaultTitleBar` 按钮联动、弹窗首帧）参考并适配自 **whrct22** 的 ZufyUI 分支（MIT，commit `33c9d7e`，<https://gitee.com/whrct22/ZufyUI>）。
-- 完整来源、作者与许可证声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- **v2.2.0 模块化工程方向**：按职责拆分实现、保留公共聚合入口并评估可选 C++20 modules 的思路参考自 **whrct22（gitee）** 维护的 ZufyUI 社区分支（<https://gitee.com/whrct22/ZufyUI>，MIT）的模块化整理。官方版未复制其源码或声明式架构，而是从官方聚合头手工拆分、重新划分单向依赖并补齐独立验证；**感谢 whrct22（gitee）的工程分享与贡献！**
+- **v2.1.1 拖放所有权边界修复**：`IDataObject::SetData` 在 `fRelease=TRUE` 的失败路径释放 `STGMEDIUM` 的边界处理参考自 **whrct22（gitee）** 维护的 ZufyUI 社区分支 commit `dbd351c35d84a58dc1c258f6e98131c95d9818cd`（<https://gitee.com/whrct22/ZufyUI>，MIT）。官方版手工适配为函数作用域 RAII，并补充空 `FORMATETC`、`tymed` 不匹配、缓冲区不足、`fRelease=TRUE/FALSE` 的独立回归断言；**感谢 whrct22（gitee）的贡献！**
+- **v2.1.0 最近一次社区能力同步**：Flyout/RichToolTip、HitShape/InputLayers、DataGrid/ViewDataSource、表单/通用/专业控件、DrawSurface/VectorGeometry、SystemTray、PathPicker/FileDropZone 等八层指令式能力的规划、API 形状与交互参考并手工适配自 **whrct22（gitee）** 维护的 ZufyUI 社区分支：<https://gitee.com/whrct22/ZufyUI>（MIT）。这些代码没有整包照搬，仍按官方主线的纯指令式结构和主题 Provider 体系重新审核实现。**感谢 whrct22（gitee）的贡献！**
+- 窗口弹窗行为（`Placement`/`MoveBounds`/`CloseReason`、owner 跟随与移动边界、关闭拦截、`DefaultTitleBar` 按钮联动、弹窗首帧）参考并适配自 **whrct22（gitee）** 的 ZufyUI 分支（MIT，早期 commit `33c9d7e`，<https://gitee.com/whrct22/ZufyUI>）。
+- 完整来源、作者与许可证声明见 [THIRD_PARTY_NOTICES.md](https://github.com/zhc9968/ZufyUI/blob/master/THIRD_PARTY_NOTICES.md)。
 
 ## 关于
 
@@ -395,4 +378,4 @@ ZufyUI 原名 `ZUI`（避免与其他同名项目冲突）。
 
 ## 许可证
 
-本项目采用 **MIT** 许可证，详见 [LICENSE](LICENSE)。
+本项目采用 **MIT** 许可证，详见 [LICENSE](https://github.com/zhc9968/ZufyUI/blob/master/LICENSE)。

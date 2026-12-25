@@ -1,0 +1,232 @@
+﻿#include "Protocol.h"
+
+#include <algorithm>
+#include <limits>
+
+namespace zb {
+namespace {
+
+void PutU16(std::uint8_t* destination, std::uint16_t value) {
+    destination[0] = static_cast<std::uint8_t>(value);
+    destination[1] = static_cast<std::uint8_t>(value >> 8);
+}
+
+void PutU32(std::uint8_t* destination, std::uint32_t value) {
+    destination[0] = static_cast<std::uint8_t>(value);
+    destination[1] = static_cast<std::uint8_t>(value >> 8);
+    destination[2] = static_cast<std::uint8_t>(value >> 16);
+    destination[3] = static_cast<std::uint8_t>(value >> 24);
+}
+
+std::uint16_t GetU16(const std::uint8_t* source) {
+    return static_cast<std::uint16_t>(source[0]) |
+           static_cast<std::uint16_t>(source[1] << 8);
+}
+
+std::uint32_t GetU32(const std::uint8_t* source) {
+    return static_cast<std::uint32_t>(source[0]) |
+           (static_cast<std::uint32_t>(source[1]) << 8) |
+           (static_cast<std::uint32_t>(source[2]) << 16) |
+           (static_cast<std::uint32_t>(source[3]) << 24);
+}
+
+bool IsKnownCommand(std::uint32_t value) {
+    return value >= static_cast<std::uint32_t>(Command::Ping) &&
+           value <= static_cast<std::uint32_t>(Command::RunProcess);
+}
+
+bool EncodeFields(std::uint32_t command,
+                  const std::vector<std::wstring>& arguments,
+                  std::vector<std::uint8_t>* output, std::wstring* error) {
+    if (!output) return false;
+    output->clear();
+    if (arguments.size() > kMaxArguments) {
+        if (error) *error = L"参数数量超过协议上限";
+        return false;
+    }
+
+    std::size_t characters = 0;
+    for (const auto& argument : arguments) {
+        if (argument.find(L'\0') != std::wstring::npos) {
+            if (error) *error = L"参数包含嵌入的 NUL 字符";
+            return false;
+        }
+        if (argument.size() >
+            std::numeric_limits<std::size_t>::max() - characters - 1) {
+            if (error) *error = L"请求过大";
+            return false;
+        }
+        characters += argument.size() + 1;
+    }
+    if (characters > kMaxPayloadBytes / sizeof(wchar_t)) {
+        if (error) *error = L"请求超过 64 KiB 限制";
+        return false;
+    }
+
+    const std::size_t payloadBytes = characters * sizeof(wchar_t);
+    output->resize(kFrameHeaderBytes + payloadBytes);
+    PutU32(output->data(), kProtocolMagic);
+    PutU16(output->data() + 4, kProtocolVersion);
+    PutU16(output->data() + 6, 0);
+    PutU32(output->data() + 8, command);
+    PutU32(output->data() + 12, static_cast<std::uint32_t>(payloadBytes));
+
+    std::uint8_t* destination = output->data() + kFrameHeaderBytes;
+    for (const auto& argument : arguments) {
+        for (const wchar_t character : argument) {
+            const auto value = static_cast<std::uint16_t>(character);
+            PutU16(destination, value);
+            destination += 2;
+        }
+        PutU16(destination, 0);
+        destination += 2;
+    }
+    return true;
+}
+
+}  // namespace
+
+const wchar_t* CommandName(Command command) {
+    switch (command) {
+        case Command::Ping: return L"Ping";
+        case Command::KillProcess: return L"KillProcess";
+        case Command::RunProcess: return L"RunProcess";
+        default: return L"Unknown";
+    }
+}
+
+bool EncodeMessage(const Message& message, std::vector<std::uint8_t>* output,
+                   std::wstring* error) {
+    if (!IsKnownCommand(static_cast<std::uint32_t>(message.command))) {
+        if (error) *error = L"未知命令";
+        return false;
+    }
+    return EncodeFields(static_cast<std::uint32_t>(message.command),
+                        message.arguments, output, error);
+}
+
+bool DecodeMessage(const std::uint8_t* data, std::size_t bytes, Message* message,
+                   std::wstring* error) {
+    if (!data || !message || bytes < kFrameHeaderBytes) {
+        if (error) *error = L"请求帧不完整";
+        return false;
+    }
+    if (GetU32(data) != kProtocolMagic) {
+        if (error) *error = L"协议标识不匹配";
+        return false;
+    }
+    if (GetU16(data + 4) != kProtocolVersion) {
+        if (error) *error = L"协议版本不兼容";
+        return false;
+    }
+    if (GetU16(data + 6) != 0) {
+        if (error) *error = L"请求帧包含未知标志";
+        return false;
+    }
+
+    const std::uint32_t rawCommand = GetU32(data + 8);
+    if (!IsKnownCommand(rawCommand)) {
+        if (error) *error = L"命令不在固定白名单中";
+        return false;
+    }
+    const std::uint32_t payloadBytes = GetU32(data + 12);
+    if (payloadBytes > kMaxPayloadBytes || (payloadBytes % 2) != 0 ||
+        bytes != kFrameHeaderBytes + static_cast<std::size_t>(payloadBytes)) {
+        if (error) *error = L"请求长度无效";
+        return false;
+    }
+    if (payloadBytes != 0 &&
+        (data[bytes - 2] != 0 || data[bytes - 1] != 0)) {
+        if (error) *error = L"字符串参数未正确终止";
+        return false;
+    }
+
+    message->command = static_cast<Command>(rawCommand);
+    message->arguments.clear();
+    std::wstring current;
+    const std::uint8_t* cursor = data + kFrameHeaderBytes;
+    const std::size_t characterCount = payloadBytes / 2;
+    for (std::size_t index = 0; index < characterCount; ++index) {
+        const wchar_t value = static_cast<wchar_t>(GetU16(cursor));
+        cursor += 2;
+        if (value == L'\0') {
+            message->arguments.push_back(std::move(current));
+            current.clear();
+            if (message->arguments.size() > kMaxArguments) {
+                if (error) *error = L"参数数量超过协议上限";
+                message->arguments.clear();
+                return false;
+            }
+        } else {
+            current.push_back(value);
+        }
+    }
+    if (!current.empty()) {
+        if (error) *error = L"字符串参数未正确终止";
+        message->arguments.clear();
+        return false;
+    }
+    return true;
+}
+
+bool EncodeReply(Command echoCommand, const Reply& reply,
+                 std::vector<std::uint8_t>* output, std::wstring* error) {
+    std::vector<std::wstring> fields;
+    fields.reserve(5);
+    fields.push_back(reply.ok ? L"1" : L"0");
+    fields.push_back(reply.code);
+    fields.push_back(reply.message);
+    fields.push_back(reply.pid ? std::to_wstring(*reply.pid) : L"");
+    fields.push_back(reply.exitCode ? std::to_wstring(*reply.exitCode) : L"");
+    return EncodeFields(static_cast<std::uint32_t>(echoCommand), fields, output,
+                        error);
+}
+
+bool DecodeReply(const std::uint8_t* data, std::size_t bytes, Reply* reply,
+                 std::optional<Command>* echoCommand, std::wstring* error) {
+    Message decoded;
+    if (!DecodeMessage(data, bytes, &decoded, error) || !reply) return false;
+    if (decoded.arguments.size() != 5 || decoded.arguments[0].size() != 1 ||
+        (decoded.arguments[0][0] != L'0' && decoded.arguments[0][0] != L'1')) {
+        if (error) *error = L"服务端响应字段无效";
+        return false;
+    }
+
+    auto parseOptional = [](const std::wstring& text,
+                            std::optional<std::uint32_t>* value) {
+        value->reset();
+        if (text.empty()) return true;
+        std::uint64_t number = 0;
+        for (const wchar_t ch : text) {
+            if (ch < L'0' || ch > L'9') return false;
+            number = number * 10 + static_cast<unsigned>(ch - L'0');
+            if (number > std::numeric_limits<std::uint32_t>::max()) return false;
+        }
+        *value = static_cast<std::uint32_t>(number);
+        return true;
+    };
+
+    Reply parsed;
+    parsed.ok = decoded.arguments[0][0] == L'1';
+    parsed.code = decoded.arguments[1];
+    parsed.message = decoded.arguments[2];
+    if (!parseOptional(decoded.arguments[3], &parsed.pid) ||
+        !parseOptional(decoded.arguments[4], &parsed.exitCode)) {
+        if (error) *error = L"服务端响应数字字段无效";
+        return false;
+    }
+    *reply = std::move(parsed);
+    if (echoCommand) *echoCommand = decoded.command;
+    return true;
+}
+
+bool ConstantTimeEquals(const std::wstring& left, const std::wstring& right) {
+    if (left.size() != right.size()) return false;
+    unsigned difference = 0;
+    for (std::size_t index = 0; index < left.size(); ++index) {
+        difference |= static_cast<unsigned>(left[index] ^ right[index]);
+    }
+    return difference == 0;
+}
+
+}  // namespace zb

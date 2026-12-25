@@ -1,0 +1,35 @@
+﻿#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace zb {
+
+enum class Action {
+    Serve,
+    Help,
+    Version,
+    Ping,
+    Ensure,
+    Kill,
+    Run,
+};
+
+struct ParsedCommand {
+    Action action = Action::Serve;
+    std::uint32_t pid = 0;
+    std::wstring processCommandLine;
+    bool hideServiceConsole = false;
+};
+
+bool ParseCommandLine(const std::vector<std::wstring>& arguments,
+                      ParsedCommand* parsed, std::wstring* error = nullptr);
+bool ParsePid(const std::wstring& text, std::uint32_t* pid);
+std::wstring QuoteArgument(const std::wstring& argument);
+std::wstring BuildRunCommandLine(const std::vector<std::wstring>& arguments,
+                                 std::size_t first);
+std::wstring UsageText();
+std::wstring VersionText();
+
+}  // namespace zb

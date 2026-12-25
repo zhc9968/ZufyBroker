@@ -1,39 +1,136 @@
-﻿#include <windows.h>
+﻿#include "src/Audit.h"
+#include "src/BrokerClient.h"
+#include "src/BrokerService.h"
+#include "src/Cli.h"
+#include "src/Common.h"
+#include "src/Protocol.h"
+#include "src/Security.h"
 
+#include <windows.h>
+
+#include <atomic>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
-#include "src/BrokerProtocol.h"
+namespace {
 
-static int g_pass = 0;
-static int g_fail = 0;
+int g_passed = 0;
+int g_failed = 0;
 
-#define CHECK(expr)                                                              \
-    do {                                                                         \
-        if (expr) { ++g_pass; }                                                  \
-        else std::printf("  [FAIL] %s:%d  %s\n", __FILE__, __LINE__, #expr);      \
-    } while (0)
+#define CHECK(expression)                                                     \
+    do {                                                                      \
+        if (expression) {                                                     \
+            ++g_passed;                                                       \
+        } else {                                                              \
+            ++g_failed;                                                       \
+            std::printf("  [FAIL] %s:%d  %s\n", __FILE__, __LINE__,           \
+                        #expression);                                         \
+        }                                                                     \
+    } while (false)
 
-int main() {
-    using namespace ze::broker;
+void TestProtocolRoundTrip() {
+    using namespace zb;
+    Message input;
+    input.command = Command::RunProcess;
+    input.arguments = {L"令牌", L"cmd.exe /c echo 路径", L"C:\\工作 目录"};
+    std::vector<std::uint8_t> frame;
+    std::wstring error;
+    CHECK(EncodeMessage(input, &frame, &error));
 
-    const std::vector<std::wstring> input = {
-        L"token-123", L"payload", L"路径 with spaces"
-    };
-    const auto frame = Encode(Command::Ping, input);
-    Command decodedCommand{};
-    std::vector<std::wstring> decoded;
-    CHECK(Decode(frame.data(), frame.size(), &decodedCommand, &decoded));
-    CHECK(decodedCommand == Command::Ping);
-    CHECK(decoded == input);
+    Message decoded;
+    CHECK(DecodeMessage(frame.data(), frame.size(), &decoded, &error));
+    CHECK(decoded.command == Command::RunProcess);
+    CHECK(decoded.arguments == input.arguments);
 
-    CHECK(!Decode(nullptr, 0, &decodedCommand, &decoded));
-    CHECK(!Decode(frame.data(), 7, &decodedCommand, &decoded));
+    Reply expected;
+    expected.ok = true;
+    expected.code = L"STILL_RUNNING";
+    expected.message = L"子进程仍在运行\n等待超时";
+    expected.pid = 43210;
+    expected.exitCode = 0;
+    std::vector<std::uint8_t> replyFrame;
+    CHECK(EncodeReply(Command::RunProcess, expected, &replyFrame, &error));
+    Reply actual;
+    std::optional<Command> echoed;
+    CHECK(DecodeReply(replyFrame.data(), replyFrame.size(), &actual, &echoed,
+                      &error));
+    CHECK(echoed && *echoed == Command::RunProcess);
+    CHECK(actual.ok == expected.ok);
+    CHECK(actual.code == expected.code);
+    CHECK(actual.message == expected.message);
+    CHECK(actual.pid == expected.pid);
+    CHECK(actual.exitCode == expected.exitCode);
+}
 
-    std::vector<char> malformed = frame;
-    malformed[4] = static_cast<char>(0xFF);
-    CHECK(!Decode(malformed.data(), malformed.size(), &decodedCommand, &decoded));
+void TestProtocolRejectsMalformedFrames() {
+    using namespace zb;
+    Message message;
+    message.command = Command::Ping;
+    message.arguments = {L"token", L"payload"};
+    std::vector<std::uint8_t> frame;
+    CHECK(EncodeMessage(message, &frame));
+
+    Message output;
+    CHECK(!DecodeMessage(nullptr, 0, &output));
+    CHECK(!DecodeMessage(frame.data(), kFrameHeaderBytes - 1, &output));
+    CHECK(!DecodeMessage(frame.data(), frame.size() - 1, &output));
+
+    auto badMagic = frame;
+    badMagic[0] ^= 1;
+    CHECK(!DecodeMessage(badMagic.data(), badMagic.size(), &output));
+    auto badVersion = frame;
+    badVersion[4] = 3;
+    CHECK(!DecodeMessage(badVersion.data(), badVersion.size(), &output));
+    auto badFlags = frame;
+    badFlags[6] = 1;
+    CHECK(!DecodeMessage(badFlags.data(), badFlags.size(), &output));
+    auto unknownCommand = frame;
+    unknownCommand[8] = 99;
+    CHECK(!DecodeMessage(unknownCommand.data(), unknownCommand.size(),
+                         &output));
+    auto oddLength = frame;
+    oddLength[12] = 1;
+    CHECK(!DecodeMessage(oddLength.data(), oddLength.size(), &output));
+
+    std::vector<std::uint8_t> noTerminator(kFrameHeaderBytes + 4);
+    noTerminator[0] = 0x5a;
+    noTerminator[1] = 0x42;
+    noTerminator[2] = 0x4b;
+    noTerminator[3] = 0x31;
+    noTerminator[4] = 2;
+    noTerminator[8] = 1;
+    noTerminator[12] = 4;
+    noTerminator[kFrameHeaderBytes] = 'a';
+    noTerminator[kFrameHeaderBytes + 2] = 1;
+    CHECK(!DecodeMessage(noTerminator.data(), noTerminator.size(), &output));
+
+    std::vector<std::uint8_t> trailing = frame;
+    trailing.push_back(0xaa);
+    CHECK(!DecodeMessage(trailing.data(), trailing.size(), &output));
+
+    std::vector<std::uint8_t> emptyReply;
+    Reply parsed;
+    CHECK(!DecodeReply(emptyReply.data(), emptyReply.size(), &parsed));
+
+    Message invalid;
+    invalid.command = static_cast<Command>(42);
+    CHECK(!EncodeMessage(invalid, &frame));
+
+    Message embedded;
+    embedded.arguments = {std::wstring(L"a\0b", 3)};
+    CHECK(!EncodeMessage(embedded, &frame));
+
+    Message tooMany;
+    tooMany.arguments.resize(kMaxArguments + 1);
+    CHECK(!EncodeMessage(tooMany, &frame));
+
+    Message huge;
+    huge.arguments = {std::wstring(kMaxPayloadBytes, L'x')};
+    CHECK(!EncodeMessage(huge, &frame));
 
     CHECK(ConstantTimeEquals(L"abc", L"abc"));
     CHECK(!ConstantTimeEquals(L"abc", L"abd"));
@@ -41,7 +138,323 @@ int main() {
     CHECK(std::wstring(CommandName(Command::Ping)) == L"Ping");
     CHECK(std::wstring(CommandName(Command::KillProcess)) == L"KillProcess");
     CHECK(std::wstring(CommandName(Command::RunProcess)) == L"RunProcess");
+}
 
-    std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
-    return g_fail == 0 ? 0 : 1;
+void TestReplyRejectsMalformedFields() {
+    using namespace zb;
+    auto frameFor = [](std::vector<std::wstring> fields) {
+        Message message;
+        message.command = Command::Ping;
+        message.arguments = std::move(fields);
+        std::vector<std::uint8_t> frame;
+        EncodeMessage(message, &frame);
+        return frame;
+    };
+
+    Reply reply;
+    auto tooFew = frameFor({L"1", L"OK"});
+    CHECK(!DecodeReply(tooFew.data(), tooFew.size(), &reply));
+    auto badStatus = frameFor({L"yes", L"OK", L"ok", L"", L""});
+    CHECK(!DecodeReply(badStatus.data(), badStatus.size(), &reply));
+    auto badNumber = frameFor({L"1", L"OK", L"ok", L"12x", L""});
+    CHECK(!DecodeReply(badNumber.data(), badNumber.size(), &reply));
+    auto overflow =
+        frameFor({L"1", L"OK", L"ok", L"4294967296", L""});
+    CHECK(!DecodeReply(overflow.data(), overflow.size(), &reply));
+}
+
+void TestCommandLineParser() {
+    using namespace zb;
+    ParsedCommand parsed;
+    std::wstring error;
+
+    CHECK(ParseCommandLine({}, &parsed, &error));
+    CHECK(parsed.action == Action::Serve);
+    CHECK(!parsed.hideServiceConsole);
+    CHECK(ParseCommandLine({L"--service", L"--hidden-console"}, &parsed,
+                           &error));
+    CHECK(parsed.action == Action::Serve && parsed.hideServiceConsole);
+    CHECK(ParseCommandLine({L"--client", L"ping"}, &parsed, &error));
+    CHECK(parsed.action == Action::Ping);
+    CHECK(ParseCommandLine({L"--client=status"}, &parsed, &error));
+    CHECK(parsed.action == Action::Ping);
+    CHECK(ParseCommandLine({L"ensure"}, &parsed, &error));
+    CHECK(parsed.action == Action::Ensure);
+    CHECK(ParseCommandLine({L"help"}, &parsed, &error));
+    CHECK(parsed.action == Action::Help);
+    CHECK(ParseCommandLine({L"version"}, &parsed, &error));
+    CHECK(parsed.action == Action::Version);
+
+    CHECK(ParseCommandLine({L"kill", L"--pid=4294967295"}, &parsed, &error));
+    CHECK(parsed.action == Action::Kill && parsed.pid == 4294967295u);
+    CHECK(ParseCommandLine({L"kill", L"1234"}, &parsed, &error));
+    CHECK(parsed.pid == 1234);
+    CHECK(ParseCommandLine({L"kill", L"--pid", L"77"}, &parsed, &error));
+    CHECK(parsed.pid == 77);
+    CHECK(!ParseCommandLine({L"kill", L"--pid=0"}, &parsed, &error));
+    CHECK(!ParseCommandLine({L"kill", L"--pid=-1"}, &parsed, &error));
+    CHECK(!ParseCommandLine({L"kill", L"--pid=12x"}, &parsed, &error));
+    CHECK(!ParseCommandLine({L"kill", L"--pid=4294967296"}, &parsed, &error));
+    CHECK(!ParseCommandLine({L"kill"}, &parsed, &error));
+
+    CHECK(ParseCommandLine(
+        {L"run", L"--", L"cmd.exe /d /c echo hello world"}, &parsed, &error));
+    CHECK(parsed.action == Action::Run);
+    CHECK(parsed.processCommandLine == L"cmd.exe /d /c echo hello world");
+    CHECK(ParseCommandLine({L"run", L"cmd.exe", L"/c", L"echo", L"hello"},
+                           &parsed, &error));
+    CHECK(parsed.processCommandLine == L"cmd.exe /c echo hello");
+    CHECK(!ParseCommandLine({L"run", L"--"}, &parsed, &error));
+    CHECK(!ParseCommandLine({L"unknown"}, &parsed, &error));
+    CHECK(!ParseCommandLine({L"ping", L"extra"}, &parsed, &error));
+
+    CHECK(QuoteArgument(L"plain") == L"plain");
+    CHECK(QuoteArgument(L"a b") == L"\"a b\"");
+    CHECK(QuoteArgument(L"") == L"\"\"");
+    CHECK(QuoteArgument(L"a\"b") == L"\"a\\\"b\"");
+    CHECK(QuoteArgument(L"a\\") == L"a\\");
+    CHECK(QuoteArgument(L"a b\\") == L"\"a b\\\\\"");
+}
+
+void TestTextUtilities() {
+    CHECK(zb::JsonEscape(L"a\"b\\c\n\t\x01") ==
+          L"a\\\"b\\\\c\\n\\t\\u0001");
+    CHECK(zb::SanitizeOneLine(L"a\tb\r\nc") == L"a b  c");
+    CHECK(zb::FileNameOf(L"C:\\alpha\\beta.exe") == L"beta.exe");
+    CHECK(zb::FileNameOf(L"plain.exe") == L"plain.exe");
+    CHECK(zb::WideToUtf8(L"中文") == std::string("\xE4\xB8\xAD\xE6\x96\x87"));
+
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    std::wstring error;
+    CHECK(zb::BuildPipeSecurityDescriptor(&descriptor, &error));
+    CHECK(descriptor != nullptr);
+    if (descriptor) {
+        CHECK(IsValidSecurityDescriptor(descriptor) != FALSE);
+        LocalFree(descriptor);
+    }
+}
+
+void TestAuditLog() {
+    using namespace zb;
+    wchar_t tempRoot[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tempRoot);
+    const std::filesystem::path directory =
+        std::filesystem::path(tempRoot) /
+        (L"zbroker_unit_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
+         std::to_wstring(GetTickCount64()));
+    const std::filesystem::path logPath = directory / L"audit.log";
+    {
+        AuditLog audit(logPath.wstring());
+        std::wstring error;
+        CHECK(audit.Initialize(&error));
+        CHECK(audit.TotalCount() == 0);
+
+        std::atomic<int> workersDone{0};
+        std::vector<std::thread> workers;
+        for (int thread = 0; thread < 8; ++thread) {
+            workers.emplace_back([&, thread]() {
+                for (int index = 0; index < 40; ++index) {
+                    audit.Record(
+                        static_cast<DWORD>(1000 + thread),
+                        L"C:\\Program Files\\ZBroker\\ZBroker.exe",
+                        L"RunProcess",
+                        L"cmd.exe /c echo \"line\"\nnext",
+                        index % 3 == 0 ? AuditOutcome::Failure
+                                       : AuditOutcome::Success,
+                        L"结果\t含控制字符");
+                }
+                ++workersDone;
+            });
+        }
+        for (auto& worker : workers) worker.join();
+        CHECK(workersDone == 8);
+        CHECK(audit.TotalCount() == 320);
+        CHECK(audit.Snapshot().size() == 250);
+        const auto snapshot = audit.Snapshot();
+        CHECK(snapshot.front().sequence > snapshot.back().sequence);
+        CHECK(snapshot.front().clientImage ==
+              L"C:\\Program Files\\ZBroker\\ZBroker.exe");
+        CHECK(audit.LastFileError().empty());
+
+        std::ifstream stream(logPath, std::ios::binary);
+        std::string line;
+        std::size_t lines = 0;
+        bool sawEscaped = false;
+        while (std::getline(stream, line)) {
+            ++lines;
+            if (line.find("\"command\":\"RunProcess\"") != std::string::npos &&
+                line.find("\\nnext") != std::string::npos &&
+                line.find("\\t") != std::string::npos) {
+                sawEscaped = true;
+            }
+        }
+        CHECK(lines == 320);
+        CHECK(sawEscaped);
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(directory, ignored);
+}
+
+bool RawReplyWithToken(const std::wstring& token, zb::Reply* reply,
+                       std::wstring* error) {
+    using namespace zb;
+    HANDLE pipe = CreateFileW(kPipeName, GENERIC_READ | GENERIC_WRITE, 0,
+                              nullptr, OPEN_EXISTING, 0, nullptr);
+    if (pipe == INVALID_HANDLE_VALUE) return false;
+    DWORD mode = PIPE_READMODE_MESSAGE;
+    if (!SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr)) {
+        CloseHandle(pipe);
+        return false;
+    }
+    Message request;
+    request.command = Command::Ping;
+    request.arguments = {token};
+    std::vector<std::uint8_t> frame;
+    if (!EncodeMessage(request, &frame, error)) {
+        CloseHandle(pipe);
+        return false;
+    }
+    DWORD written = 0;
+    if (!WriteFile(pipe, frame.data(), static_cast<DWORD>(frame.size()),
+                   &written, nullptr)) {
+        CloseHandle(pipe);
+        return false;
+    }
+    std::vector<std::uint8_t> response(kMaxFrameBytes);
+    DWORD received = 0;
+    const bool read =
+        ReadFile(pipe, response.data(), static_cast<DWORD>(response.size()),
+                 &received, nullptr) != FALSE;
+    CloseHandle(pipe);
+    return read && DecodeReply(response.data(), received, reply, nullptr, error);
+}
+
+void TestServiceIntegration() {
+    using namespace zb;
+    wchar_t tempRoot[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tempRoot);
+    const std::filesystem::path directory =
+        std::filesystem::path(tempRoot) /
+        (L"zbroker_service_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
+         std::to_wstring(GetTickCount64()));
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    CHECK(!ec);
+    const std::filesystem::path auditPath = directory / L"audit.log";
+    RegDeleteTreeW(HKEY_CURRENT_USER, kRegistryKey);
+
+    {
+        BrokerService service(auditPath.wstring());
+        std::wstring error;
+        CHECK(service.Start(&error));
+        if (!error.empty()) {
+            std::printf("  service start error: %ls\n", error.c_str());
+        }
+
+        Reply reply;
+        CHECK(PingBroker(&reply, &error));
+        CHECK(reply.ok);
+        CHECK(reply.code == L"OK");
+        CHECK(reply.pid && *reply.pid == GetCurrentProcessId());
+
+        Reply rejected;
+        CHECK(RawReplyWithToken(
+            L"0000000000000000000000000000000000000000000000000000000000000000",
+            &rejected, &error));
+        CHECK(!rejected.ok);
+        CHECK(rejected.code == L"AUTH_FAILED");
+
+        reply = {};
+        CHECK(RunProcessViaBroker(L"cmd.exe /d /c exit 0", &reply, &error));
+        CHECK(reply.ok);
+        CHECK(reply.code == L"OK");
+        CHECK(reply.pid && *reply.pid != 0);
+        CHECK(reply.exitCode && *reply.exitCode == 0);
+
+        reply = {};
+        CHECK(RunProcessViaBroker(L"cmd.exe /d /c exit 7", &reply, &error));
+        CHECK(!reply.ok);
+        CHECK(reply.code == L"PROCESS_EXIT_NONZERO");
+        CHECK(reply.exitCode && *reply.exitCode == 7);
+
+        const std::filesystem::path outputPath = directory / L"run-output.txt";
+        const std::wstring outputCommand =
+            L"cmd.exe /d /c echo broker-ok>\"" + outputPath.wstring() + L"\"";
+        reply = {};
+        CHECK(RunProcessViaBroker(outputCommand, &reply, &error));
+        CHECK(reply.ok);
+        std::ifstream output(outputPath, std::ios::binary);
+        std::string outputText;
+        std::getline(output, outputText);
+        CHECK(outputText.find("broker-ok") != std::string::npos);
+
+        STARTUPINFOW startup{sizeof(startup)};
+        PROCESS_INFORMATION child{};
+        std::vector<wchar_t> victimLine;
+        const std::wstring victimCommand =
+            L"cmd.exe /d /c ping -n 30 127.0.0.1 >nul";
+        victimLine.assign(victimCommand.begin(), victimCommand.end());
+        victimLine.push_back(L'\0');
+        CHECK(CreateProcessW(nullptr, victimLine.data(), nullptr, nullptr,
+                             FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
+                             &startup, &child));
+        if (child.hProcess) {
+            reply = {};
+            CHECK(KillProcessViaBroker(child.dwProcessId, &reply, &error));
+            CHECK(reply.ok);
+            CHECK(reply.pid && *reply.pid == child.dwProcessId);
+            CHECK(WaitForSingleObject(child.hProcess, 5000) == WAIT_OBJECT_0);
+            CloseHandle(child.hThread);
+            CloseHandle(child.hProcess);
+        }
+
+        const auto snapshot = service.Audit().Snapshot();
+        bool sawRunAudit = false;
+        const std::wstring expectedImage = CanonicalPath(GetModulePath());
+        for (const auto& event : snapshot) {
+            if (event.command == L"RunProcess" &&
+                event.target == L"cmd.exe /d /c exit 0" &&
+                event.outcome == AuditOutcome::Success &&
+                SameExecutablePath(event.clientImage, expectedImage)) {
+                sawRunAudit = true;
+                break;
+            }
+        }
+        CHECK(sawRunAudit);
+        CHECK(service.Audit().LastFileError().empty());
+
+        HANDLE stalled = CreateFileW(kPipeName, GENERIC_READ | GENERIC_WRITE, 0,
+                                     nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(stalled != INVALID_HANDLE_VALUE);
+        reply = {};
+        const ULONGLONG before = GetTickCount64();
+        CHECK(PingBroker(&reply, &error));
+        CHECK(reply.ok);
+        CHECK(GetTickCount64() - before < 2000);
+
+        service.RequestStop();
+        const ULONGLONG stopStarted = GetTickCount64();
+        CHECK(service.WaitForStop(3000));
+        CHECK(GetTickCount64() - stopStarted < 3000);
+        if (stalled != INVALID_HANDLE_VALUE) CloseHandle(stalled);
+    }
+
+    RegDeleteTreeW(HKEY_CURRENT_USER, kRegistryKey);
+    std::filesystem::remove_all(directory, ec);
+}
+
+}  // namespace
+
+int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::printf("ZBroker core tests\n");
+    TestProtocolRoundTrip();
+    TestProtocolRejectsMalformedFrames();
+    TestReplyRejectsMalformedFields();
+    TestCommandLineParser();
+    TestTextUtilities();
+    TestAuditLog();
+    TestServiceIntegration();
+    std::printf("\n%d passed, %d failed\n", g_passed, g_failed);
+    return g_failed == 0 ? 0 : 1;
 }

@@ -1,20 +1,37 @@
 # ZBroker 开发规则
 
-1. ZBroker 是独立项目，不引用 ZExplorer 源码或构建产物。
-2. IPC 只允许固定消息类型。`RunProcess` 使用 `CreateProcessW` 执行客户端命令行，
-   必须始终按高风险能力审计；不得再增加隐式 shell 拼接层。
-3. 所有请求必须校验共享令牌，并记录客户端 PID、镜像路径、命令、目标和结果。
-4. 管道必须设置 Low 完整性标签，以允许 Medium 客户端连接；认证必须由随机令牌
-   与可信客户端镜像路径共同完成。
-5. `run` / `kill` 等高风险命令必须由调用方获得用户明确确认。
-6. `.h/.cpp` 使用 UTF-8 BOM；`.ps1` 与 `.md` 使用纯 ASCII/UTF-8 无 BOM。
-7. 不允许在 Broker UI 线程同步执行长耗时命令。
+1. ZBroker 是独立项目，不引用 ZExplorer 源码或构建产物。发布形态只有一个
+   `ZBroker.exe`，禁止重新拆出必选的第二个客户端 EXE。
+2. IPC 只允许固定消息类型：`Ping`、`KillProcess`、`RunProcess`。帧必须保留
+   魔数、版本、精确长度、参数数量与 64 KiB 上限校验。`RunProcess` 最终直接
+   调用 `CreateProcessW`，不得添加隐式 shell 拼接层。
+3. 完整请求必须校验共享令牌和客户端镜像路径，并在结束前记录客户端 PID、
+   完整镜像路径、命令、目标、结果和结果分类。日志不得用制表符/换行拼接。
+4. 管道安全描述符只允许当前用户、Administrators、SYSTEM；Low 完整性标签
+   用于允许同用户的 Medium 客户端连接。每个管道实例必须有握手与响应超时，
+   不得恢复为单个阻塞实例。
+5. `run` / `kill` 是高风险能力。调用方必须在提交前取得用户明确确认；文档
+   不得暗示 Broker 是跨用户或同用户代码的沙箱。
+6. 长命令只能在服务线程执行。停止事件必须能打断连接、读写和子进程等待；
+   UI 线程不得同步执行长命令或无限期 `join`。
+7. `.h/.cpp` 使用 UTF-8 BOM；`.ps1` 与 `.md` 使用纯 ASCII/UTF-8 无 BOM。
+   PowerShell 脚本保持 Windows PowerShell 5.1 可解析。
+8. UI 使用 `third_party/ZufyUI` 的正式提交快照。更新时必须记录上游版本和
+   commit，先确认上游工作区已提交且干净，再整份复制公共头；不得复制未提交
+   文件、构建缓存、Demo 产物或 `temp/`。
 
-## TableView 列模型规则（必须遵守）
+## TableView 列模型
 
-- 创建审计表时先 `SetColumnCount(5)`，再设置表头和初始列宽；此时 `colCount_`
-  才非零，列宽设置才真正生效。
-- `RefreshTable()` 只允许更新 `SetCellLabelProvider(rows, 5, ...)` 和状态文本，
+- 创建审计表时先 `SetColumnCount(5)`，再设置表头和初始列宽。
+- `Refresh()` 只允许更新 `SetCellLabelProvider(rows, 5, ...)`、状态和统计，
   不得重复设置表头或列宽。
-- `SetCellLabelProvider` 在列数不变时不会重置列模型；重复设置列宽会覆盖用户拖动
-  的结果，导致 400ms 定时刷新时列宽弹回默认值。
+- 列宽是用户状态；400ms 定时刷新不得让它弹回默认值。
+
+## 验证门禁
+
+- `build.ps1 -NoKill` 不得结束任何正在运行的服务。
+- 默认构建的唯一发布产物是 `dist/ZBroker.exe`。
+- `tools/run_tests.ps1` 必须以 `/W4 /WX` 编译并通过测试；新增协议、解析、
+  审计或安全边界必须先补对应断言。回环测试只可编译到
+  `ZBROKER_TEST_NAMESPACE` 的隔离管道/注册表；正式构建不得定义该宏。
+- 提交前检查 `git diff --check`、脚本 ASCII/BOM 和是否有构建产物误入版本库。

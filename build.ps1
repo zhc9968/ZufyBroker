@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [ValidateSet('Release', 'Debug')][string]$Configuration = 'Release',
-    [switch]$NoKill
+    [switch]$NoKill,
+    [switch]$SkipTests
 )
 
 $ErrorActionPreference = 'Stop'
@@ -9,28 +10,45 @@ $root = $PSScriptRoot
 $project = Join-Path $root 'ZBroker.vcxproj'
 
 function Fix-Bom {
-    $encoding = New-Object System.Text.UTF8Encoding($true)
-    Get-ChildItem -Path $root -Recurse -File |
-        Where-Object { $_.Extension -in '.h', '.cpp' -and $_.FullName -notmatch '\\third_party\\' } |
+    $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+    Get-ChildItem -Path (Join-Path $root 'src'), (Join-Path $root 'tests') -Recurse -File |
+        Where-Object { $_.Extension -in '.h', '.cpp' } |
         ForEach-Object {
             $bytes = [IO.File]::ReadAllBytes($_.FullName)
-            if ($bytes.Length -eq 0) { return }
-            $hasBom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
-            $nonAscii = $false
-            foreach ($b in $bytes) { if ($b -gt 0x7F) { $nonAscii = $true; break } }
-            if ($nonAscii -and -not $hasBom) {
-                $text = [Text.Encoding]::UTF8.GetString($bytes)
-                [IO.File]::WriteAllText($_.FullName, $text, $encoding)
-            }
+            $hasBom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and
+                $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
+            if ($hasBom) { return }
+            $text = [Text.Encoding]::UTF8.GetString($bytes)
+            [IO.File]::WriteAllText($_.FullName, $text, $utf8Bom)
         }
 }
 
-Write-Host '=== 1/4 BOM ==='
+Write-Host '=== 1/4 source encoding ==='
 Fix-Bom
 
-Write-Host '=== 2/4 processes ==='
-if (-not $NoKill) {
-    Get-Process -Name 'ZBroker' -ErrorAction SilentlyContinue | Stop-Process -Force
+$outDir = if ($Configuration -eq 'Release') {
+    Join-Path $root 'dist'
+} else {
+    Join-Path $root 'x64\Debug'
+}
+$intDir = Join-Path $root "x64\obj\$Configuration"
+if ($NoKill) {
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $outDir = Join-Path $root "tmp_fast\no-kill-$stamp"
+    $intDir = Join-Path $outDir 'obj'
+    New-Item -ItemType Directory -Force -Path $outDir, $intDir | Out-Null
+} else {
+    Write-Host '=== 2/4 release output ==='
+    $targetExe = [IO.Path]::GetFullPath((Join-Path $outDir 'ZBroker.exe'))
+    $running = Get-Process -Name 'ZBroker' -ErrorAction SilentlyContinue
+    foreach ($process in $running) {
+        $processPath = $null
+        try { $processPath = $process.Path } catch { }
+        if (-not $processPath) { continue }
+        if ([IO.Path]::GetFullPath($processPath) -ieq $targetExe) {
+            Stop-Process -Id $process.Id -Force
+        }
+    }
 }
 
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -38,28 +56,45 @@ $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Compon
 if (-not $vsPath) { throw 'Visual Studio C++ tools not found' }
 $msbuild = Join-Path $vsPath 'MSBuild\Current\Bin\MSBuild.exe'
 
-$outDir = Join-Path $root "x64\$Configuration"
-$intDir = Join-Path $root "x64\obj\$Configuration"
-if ($NoKill) {
-    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $outDir = Join-Path $root "tmp_fast\no-kill-$stamp"
-    $intDir = Join-Path $outDir 'obj'
-    New-Item -ItemType Directory -Force -Path $outDir, $intDir | Out-Null
+Write-Host '=== 3/4 build ==='
+$msbuildArgs = @(
+    $project,
+    "/p:Configuration=$Configuration",
+    '/p:Platform=x64',
+    "/p:OutDir=$outDir\",
+    "/p:IntDir=$intDir\",
+    '/m',
+    '/nologo',
+    '/v:minimal'
+)
+if ($Configuration -eq 'Release') {
+    $msbuildArgs += '/p:DebugSymbols=false'
+    $msbuildArgs += '/p:DebugType=None'
+}
+& $msbuild @msbuildArgs
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+if (-not $NoKill) {
+    $legacyOutputs = @(
+        'ZBrokerClient.exe', 'ZBrokerClient.pdb', 'ZBrokerClient.ilk',
+        'ZBroker.pdb', 'ZBroker.ilk', 'ZBroker.exp', 'ZBroker.lib'
+    )
+    foreach ($name in $legacyOutputs) {
+        $legacyPath = [IO.Path]::GetFullPath((Join-Path $outDir $name))
+        $allowedRoot = [IO.Path]::GetFullPath($outDir) + [IO.Path]::DirectorySeparatorChar
+        if ($legacyPath.StartsWith($allowedRoot, [StringComparison]::OrdinalIgnoreCase) -and
+            (Test-Path -LiteralPath $legacyPath -PathType Leaf)) {
+            Remove-Item -LiteralPath $legacyPath -Force
+        }
+    }
 }
 
-Write-Host '=== 3/4 build ==='
-& $msbuild $project "/p:Configuration=$Configuration" '/p:Platform=x64' `
-    "/p:OutDir=$outDir\" "/p:IntDir=$intDir\" '/m' '/nologo' '/v:minimal'
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-$clientProject = Join-Path $root 'ZBrokerClient.vcxproj'
-& $msbuild $clientProject "/p:Configuration=$Configuration" '/p:Platform=x64' `
-    "/p:OutDir=$outDir\" "/p:IntDir=$(Join-Path $root 'x64\obj\ZBrokerClient\')\" `
-    '/m' '/nologo' '/v:minimal'
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-Write-Host '=== 4/4 tests ==='
-& powershell -ExecutionPolicy Bypass -File (Join-Path $root 'tools\run_tests.ps1')
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+if (-not $SkipTests) {
+    Write-Host '=== 4/4 tests ==='
+    & powershell -ExecutionPolicy Bypass -File (Join-Path $root 'tools\run_tests.ps1')
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} else {
+    Write-Host '=== 4/4 tests skipped ==='
+}
 
 Write-Host "OK -> $(Join-Path $outDir 'ZBroker.exe')"

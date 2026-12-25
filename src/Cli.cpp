@@ -1,0 +1,221 @@
+﻿#include "Cli.h"
+
+#include <algorithm>
+#include <cwctype>
+#include <limits>
+
+namespace zb {
+namespace {
+
+bool EqualsIgnoreCase(const std::wstring& left, const wchar_t* right) {
+    return _wcsicmp(left.c_str(), right) == 0;
+}
+
+bool StartsWithIgnoreCase(const std::wstring& value, const wchar_t* prefix) {
+    const std::size_t length = wcslen(prefix);
+    return value.size() >= length &&
+           _wcsnicmp(value.c_str(), prefix, length) == 0;
+}
+
+}  // namespace
+
+bool ParsePid(const std::wstring& text, std::uint32_t* pid) {
+    if (!pid || text.empty()) return false;
+    std::uint64_t value = 0;
+    for (const wchar_t ch : text) {
+        if (ch < L'0' || ch > L'9') return false;
+        value = value * 10 + static_cast<unsigned>(ch - L'0');
+        if (value > std::numeric_limits<std::uint32_t>::max()) return false;
+    }
+    if (value == 0) return false;
+    *pid = static_cast<std::uint32_t>(value);
+    return true;
+}
+
+std::wstring QuoteArgument(const std::wstring& argument) {
+    if (!argument.empty() &&
+        argument.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
+        return argument;
+    }
+
+    std::wstring result = L"\"";
+    std::size_t backslashes = 0;
+    for (const wchar_t ch : argument) {
+        if (ch == L'\\') {
+            ++backslashes;
+            continue;
+        }
+        if (ch == L'"') {
+            result.append(backslashes * 2 + 1, L'\\');
+            result.push_back(L'"');
+            backslashes = 0;
+            continue;
+        }
+        result.append(backslashes, L'\\');
+        backslashes = 0;
+        result.push_back(ch);
+    }
+    result.append(backslashes * 2, L'\\');
+    result.push_back(L'"');
+    return result;
+}
+
+std::wstring BuildRunCommandLine(const std::vector<std::wstring>& arguments,
+                                 std::size_t first) {
+    std::wstring result;
+    for (std::size_t index = first; index < arguments.size(); ++index) {
+        if (!result.empty()) result.push_back(L' ');
+        result += QuoteArgument(arguments[index]);
+    }
+    return result;
+}
+
+bool ParseCommandLine(const std::vector<std::wstring>& arguments,
+                      ParsedCommand* parsed, std::wstring* error) {
+    if (!parsed) return false;
+    *parsed = {};
+    if (arguments.empty()) return true;
+
+    std::vector<std::wstring> tokens;
+    tokens.reserve(arguments.size());
+    std::size_t index = 0;
+    if (EqualsIgnoreCase(arguments[0], L"--client")) {
+        if (arguments.size() < 2) {
+            if (error) *error = L"--client 后缺少命令";
+            return false;
+        }
+        index = 1;
+    } else if (StartsWithIgnoreCase(arguments[0], L"--client=")) {
+        tokens.push_back(arguments[0].substr(9));
+        if (tokens[0].empty()) {
+            if (error) *error = L"--client= 后缺少命令";
+            return false;
+        }
+        index = 1;
+    }
+    tokens.insert(tokens.end(), arguments.begin() + static_cast<long long>(index),
+                  arguments.end());
+    if (tokens.empty()) return true;
+
+    const std::wstring& verb = tokens[0];
+    if (EqualsIgnoreCase(verb, L"serve") ||
+        EqualsIgnoreCase(verb, L"--service")) {
+        parsed->action = Action::Serve;
+        for (std::size_t i = 1; i < tokens.size(); ++i) {
+            if (EqualsIgnoreCase(tokens[i], L"--hidden-console")) {
+                parsed->hideServiceConsole = true;
+            } else {
+                if (error) *error = L"serve 不接受参数：" + tokens[i];
+                return false;
+            }
+        }
+        return true;
+    }
+    if (EqualsIgnoreCase(verb, L"help") || EqualsIgnoreCase(verb, L"--help") ||
+        EqualsIgnoreCase(verb, L"-h") || verb == L"/?") {
+        if (tokens.size() != 1) {
+            if (error) *error = L"help 不接受参数";
+            return false;
+        }
+        parsed->action = Action::Help;
+        return true;
+    }
+    if (EqualsIgnoreCase(verb, L"version") ||
+        EqualsIgnoreCase(verb, L"--version")) {
+        if (tokens.size() != 1) {
+            if (error) *error = L"version 不接受参数";
+            return false;
+        }
+        parsed->action = Action::Version;
+        return true;
+    }
+    if (EqualsIgnoreCase(verb, L"ping") ||
+        EqualsIgnoreCase(verb, L"status")) {
+        if (tokens.size() != 1) {
+            if (error) *error = L"ping 不接受参数";
+            return false;
+        }
+        parsed->action = Action::Ping;
+        return true;
+    }
+    if (EqualsIgnoreCase(verb, L"ensure")) {
+        if (tokens.size() != 1) {
+            if (error) *error = L"ensure 不接受参数";
+            return false;
+        }
+        parsed->action = Action::Ensure;
+        return true;
+    }
+    if (EqualsIgnoreCase(verb, L"kill")) {
+        parsed->action = Action::Kill;
+        if (tokens.size() == 2) {
+            std::wstring pidText = tokens[1];
+            if (StartsWithIgnoreCase(pidText, L"--pid=")) {
+                pidText.erase(0, 6);
+            } else if (EqualsIgnoreCase(pidText, L"--pid")) {
+                if (error) *error = L"--pid 后缺少进程 ID";
+                return false;
+            }
+            if (!ParsePid(pidText, &parsed->pid)) {
+                if (error) *error = L"无效的进程 ID：" + tokens[1];
+                return false;
+            }
+            return true;
+        }
+        if (tokens.size() == 3 &&
+            EqualsIgnoreCase(tokens[1], L"--pid")) {
+            if (!ParsePid(tokens[2], &parsed->pid)) {
+                if (error) *error = L"无效的进程 ID：" + tokens[2];
+                return false;
+            }
+            return true;
+        }
+        if (error) *error = L"用法：ZBroker.exe kill --pid=<进程ID>";
+        return false;
+    }
+    if (EqualsIgnoreCase(verb, L"run")) {
+        parsed->action = Action::Run;
+        std::size_t first = 1;
+        if (first < tokens.size() && tokens[first] == L"--") ++first;
+        if (first >= tokens.size()) {
+            if (error) *error = L"用法：ZBroker.exe run -- <完整命令行>";
+            return false;
+        }
+        if (tokens.size() == first + 1) {
+            parsed->processCommandLine = tokens[first];
+        } else {
+            parsed->processCommandLine =
+                BuildRunCommandLine(tokens, first);
+        }
+        if (parsed->processCommandLine.empty()) {
+            if (error) *error = L"命令行不能为空";
+            return false;
+        }
+        return true;
+    }
+
+    if (error) *error = L"未知命令：" + verb;
+    return false;
+}
+
+std::wstring UsageText() {
+    return
+        L"ZBroker 2.0 - 单一可执行文件的本机管理员代理\n"
+        L"\n"
+        L"用法：\n"
+        L"  ZBroker.exe                       启动管理员服务与托盘界面\n"
+        L"  ZBroker.exe ensure                确保服务运行（必要时请求一次 UAC）\n"
+        L"  ZBroker.exe ping                  检查服务、协议与认证\n"
+        L"  ZBroker.exe kill --pid=<PID>      结束指定进程并等待退出\n"
+        L"  ZBroker.exe run -- <命令行>       用管理员令牌启动子进程\n"
+        L"  ZBroker.exe help | version        显示帮助或版本\n"
+        L"\n"
+        L"兼容旧调用：ZBroker.exe --client <命令>\n"
+        L"run 最多等待 120 秒；超时会返回仍存活子进程的 PID。\n";
+}
+
+std::wstring VersionText() {
+    return L"ZBroker 2.0.0 (protocol 2, single-file edition)";
+}
+
+}  // namespace zb

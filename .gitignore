@@ -1,4 +1,5 @@
 x64/
+dist/
 tmp_fast/
 *.user
 *.ipdb
@@ -6,3 +7,4 @@ tmp_fast/
 *.pdb
 *.dmp
 *.obj
+work/

@@ -1,212 +1,195 @@
 # ZBroker 使用说明
 
-ZBroker 是一个独立运行在 Windows 管理员权限下的本机命令处理服务。
-普通权限程序通过 `ZBrokerClient.exe` 提交固定的白名单请求，不需要每次操作都弹
-UAC。服务首次启动后常驻托盘，并提供可视请求表格和持久审计日志。
+## 文件
 
-## 文件位置
-
-构建后的程序位于：
+发布包只需要一个文件：
 
 ```text
-x64\Release\ZBroker.exe
-x64\Release\ZBrokerClient.exe
+ZBroker.exe
 ```
 
-两个程序必须放在同一目录。`ZBrokerClient.exe` 会从同目录启动
-`ZBroker.exe`，服务端也只接受来自该目录可信客户端的请求。
+无参数运行进入管理员托盘服务；带子命令运行则作为命令行客户端。不要复制并
+改名客户端：服务端只接受与自身镜像路径完全一致的进程。
 
-## 快速开始
-
-在当前 PowerShell 中进入 Release 目录：
+## 首次启动
 
 ```powershell
-cd C:\project\ZBroker\x64\Release
+.\ZBroker.exe ensure
 ```
 
-首次启动管理员服务：
+- 服务已运行：直接执行认证 `Ping` 并返回状态。
+- 服务未运行：以 `runas` 重新启动同一个 EXE，请求一次 UAC。
+- 用户取消 UAC 或 30 秒内未就绪：返回 `ok:false` 和退出码 1。
 
-```powershell
-.\ZBrokerClient.exe ensure
-```
-
-Windows 会弹出一次 UAC。授权后服务进入托盘，后续命令不再重复提权。
-
-检查服务状态：
-
-```powershell
-.\ZBrokerClient.exe ping
-```
-
-成功时输出单行 JSON：
+成功示例：
 
 ```json
-{"ok":true,"message":"管理员服务运行中 · PID 1234 · 已运行 35 秒"}
+{"ok":true,"code":"OK","message":"管理员服务运行中 · PID 1234 · 已运行 35 秒","pid":1234}
 ```
+
+也可以直接双击 `ZBroker.exe`。服务启动后会脱离控制台并显示托盘窗口；短时间
+保留控制台应用入口是为了让同一 EXE 的脚本调用、管道和退出码可靠。
 
 ## 命令
 
-### `ensure`
-
-确保管理员服务正在运行。
+### `ping` / `status`
 
 ```powershell
-.\ZBrokerClient.exe ensure
+.\ZBroker.exe ping
+.\ZBroker.exe status
 ```
 
-- 服务未运行：请求一次 UAC 并启动服务。
-- 服务已运行：直接返回状态，不再弹 UAC。
-- 用户取消 UAC：返回 `ok:false`，不会启动服务。
-
-### `ping`
-
-只检查服务连接、共享令牌和客户端认证是否正常。
-
-```powershell
-.\ZBrokerClient.exe ping
-```
+验证管道、protocol 2、客户端同路径认证和共享令牌。`pid` 字段是管理员服务
+进程 ID，不是调用方 PID。
 
 ### `kill`
 
-按 PID 结束进程，不提供按进程名批量结束。
-
 ```powershell
-.\ZBrokerClient.exe kill --pid=1234
+.\ZBroker.exe kill --pid=1234
+.\ZBroker.exe kill --pid 1234
+.\ZBroker.exe kill 1234
 ```
 
-限制：
+PID 必须是无符号十进制整数且非零。Broker 拒绝 PID 0、PID 4 和自身；只持有
+`PROCESS_TERMINATE` 与 `SYNCHRONIZE` 权限打开目标，调用
+`TerminateProcess` 后最多等待 5 秒确认退出。
 
-- PID 必须明确且非零。
-- 拒绝结束 PID 0、PID 4 和 Broker 自身。
-- 调用方应先用任务管理器、`Get-Process` 或项目工具确认目标 PID。
-
-示例：
-
-```powershell
-$pidToStop = (Get-Process -Name ZExplorer | Select-Object -First 1).Id
-.\ZBrokerClient.exe kill "--pid=$pidToStop"
+```json
+{"ok":true,"code":"OK","message":"已结束 PID 1234","pid":1234}
 ```
+
+若 5 秒内仍在退出，返回成功，但消息为“已请求结束…（仍在退出）”。
 
 ### `run`
 
-使用 Broker 的管理员令牌执行一条子进程命令行。
-
-推荐始终使用 `--` 后跟一个完整命令行字符串：
+推荐把完整命令放在 `--` 后的单个参数中，ZBroker 会原样交给
+`CreateProcessW`：
 
 ```powershell
-.\ZBrokerClient.exe run -- 'cmd.exe /d /c whoami /all > "%TEMP%\zbroker-whoami.txt"'
+.\ZBroker.exe run -- 'cmd.exe /d /c whoami /all > "%TEMP%\zbroker-whoami.txt"'
+.\ZBroker.exe run -- '"C:\Program Files\App\app.exe" /admin-task'
 ```
 
-随后读取结果：
+也可以传多个参数，客户端会按 Windows 命令行规则加引号并用空格连接：
 
 ```powershell
-Get-Content "$env:TEMP\zbroker-whoami.txt"
+.\ZBroker.exe run cmd.exe /d /c echo hello
 ```
 
-带空格或引号的命令示例：
+行为：
 
-```powershell
-.\ZBrokerClient.exe run -- '"C:\Program Files\App\app.exe" /admin-task'
+- 子进程使用 Broker 的管理员令牌，不隐式增加 shell 层。
+- 工作目录取客户端提交请求时的当前目录；环境变量继承管理员服务启动时的环境。
+- 不捕获 stdout/stderr，需要输出时在命令内重定向。
+- 子进程 `CREATE_NO_WINDOW` 启动，不继承客户端标准句柄。
+- 最多等待 120 秒，但服务停止事件会提前打断等待。
+- 正常退出 0：`ok:true`、`code:"OK"`，带子进程 `pid` 与 `exitCode:0`。
+- 非零退出：`ok:false`、`code:"PROCESS_EXIT_NONZERO"`，退出码 1，带
+  `pid` 与真实 `exitCode`。
+- 120 秒内未退出：`ok:true`、`code:"STILL_RUNNING"`，带 `pid`，子进程继续
+  运行。
+
+超时示例：
+
+```json
+{"ok":true,"code":"STILL_RUNNING","message":"子进程已启动，120 秒内未退出","pid":4321}
 ```
 
-`run` 的行为：
-
-- 子进程直接使用 `CreateProcessW` 启动，不隐式增加 shell 拼接层。
-- Broker 最多等待 120 秒。
-- 子进程在 120 秒内退出：返回其退出码结果。
-- 120 秒后仍未退出：返回 `ok:true` 和子进程 PID，子进程继续运行。
-- `run` 不自动捕获子进程标准输出；需要输出时请自行重定向到文件。
-- 请求处理期间管道被当前请求占用，其他客户端可能得到“管道正在被使用”。
-
-保持控制台窗口可见的示例：
+### `help` / `version`
 
 ```powershell
-.\ZBrokerClient.exe run -- 'cmd.exe /d /c start "" cmd.exe /k "whoami /all"'
+.\ZBroker.exe help
+.\ZBroker.exe version
+```
+
+### 旧调用形式
+
+下列形式仍可解析，等价于直接写子命令：
+
+```powershell
+.\ZBroker.exe --client ping
+.\ZBroker.exe --client=ensure
 ```
 
 ## 管理界面与托盘
 
-直接启动 `ZBroker.exe` 也会请求 UAC 并启动管理界面。正常使用推荐由
-`ZBrokerClient.exe ensure` 启动。
-
-管理界面显示最近请求：
+界面显示服务 PID、审计事件统计以及最近请求：
 
 - 时间
-- 客户端 PID
+- 客户端 PID 与镜像名（悬停显示完整路径）
 - 命令
-- 目标
+- 目标（完整命令或被结束进程路径）
 - 结果
 
-关闭窗口默认只是隐藏到托盘，不会停止服务。双击托盘图标可重新打开窗口；
-托盘菜单和窗口内按钮均可真正退出服务。
+关闭窗口只会隐藏到托盘；单击或双击托盘图标重新显示。托盘菜单可显示窗口、
+打开审计日志或退出管理员服务。
+
+退出时 UI 先发停止事件，再在定时器中等待工作线程结束。正在等待的子进程不会
+被结束，它会继续运行；客户端因服务停止而无法收到最终结果时，应结合子进程
+PID 与审计日志确认状态。
 
 ## 审计日志
 
-每次请求都会记录到：
+位置：
 
 ```text
 %LOCALAPPDATA%\ZBroker\broker-audit.log
 ```
 
-查看最近记录：
+每行一个 UTF-8 JSON 对象：
 
-```powershell
-Get-Content "$env:LOCALAPPDATA\ZBroker\broker-audit.log" -Tail 50
+```json
+{"seq":7,"time":"2026-12-25 21:00:00.123","pid":5678,"image":"C:\\Apps\\ZBroker\\ZBroker.exe","command":"RunProcess","target":"cmd.exe /d /c whoami","outcome":"ok","result":"退出码 0"}
 ```
 
-审计内容包括客户端 PID、客户端路径、命令、目标、结果和时间。高风险命令执行前，
-调用方必须获得用户明确确认。
+`outcome` 为 `info`、`ok`、`denied` 或 `failure`。所有完整请求都同时记录
+客户端 PID 和客户端镜像路径；畸形帧、超时、路径不符、令牌错误和未知命令也
+会留下记录。日志只追加不轮转，需要时由运维归档。
 
-## 常见问题
+## 错误码
 
-### `管理员服务未运行或连接失败`
+客户端自身错误通常返回：
 
-先执行：
+- `INVALID_ARGUMENTS`：命令行或参数不合法。
+- `CLIENT_ERROR`：服务未运行、连接/读写失败、超时或响应无效。
 
-```powershell
-.\ZBrokerClient.exe ensure
-```
+服务端已处理的请求可能返回：
 
-### `管理员服务尚未完成初始化`
+- `OK`、`STILL_RUNNING`、`PROCESS_EXIT_NONZERO`
+- `AUTH_FAILED`、`FORBIDDEN_CLIENT`
+- `INVALID_REQUEST`、`INVALID_ARGUMENTS`、`UNKNOWN_COMMAND`
+- `PROTECTED_PID`、`OPEN_PROCESS_FAILED`、`TERMINATE_FAILED`
+- `INVALID_COMMAND`、`INVALID_WORKING_DIRECTORY`
+- `CREATE_PROCESS_FAILED`、`WAIT_FAILED`、`SERVICE_STOPPING`
 
-服务刚启动时共享令牌可能还没写入。等待约一秒后重试 `ping`；仍失败时退出托盘中的
-旧服务，再执行 `ensure`。
+## 故障排查
 
-### `所有的管道范例都在使用中`
+### 管理员服务未运行
 
-说明上一条 `run` 请求仍在等待子进程，最长可占用 120 秒。等待该请求返回，或结束对应
-子进程后再提交新请求。
+先运行 `ZBroker.exe ensure`。若已有旧版 0.1.x 托盘服务，请先从旧托盘退出；
+2.0.0 使用独立管道与 protocol 2，并会轮换 HKCU 中的共享令牌。
 
-### 找不到管理员输出
+### 认证失败 / 客户端未获授权
 
-`run` 不返回子进程标准输出。请在命令内部重定向到明确文件，例如：
+确认客户端就是当前服务正在使用的那个绝对路径下的 `ZBroker.exe`。复制到
+其他目录、改名或使用旧客户端都会被拒绝。
 
-```powershell
-.\ZBrokerClient.exe run -- 'cmd.exe /d /c whoami > "C:\Temp\result.txt"'
-```
+### 连接失败或管道忙
 
-### 服务拒绝客户端
+服务有 8 个并发实例；正常不会因一个长命令全部占满。所有实例均忙或服务刚
+启动时，`ensure` 会等待就绪。仍未恢复时退出托盘服务后重新 `ensure`。
 
-确认：
+### run 输出在哪里
 
-1. `ZBroker.exe` 和 `ZBrokerClient.exe` 位于同一目录。
-2. 使用的是本项目的正式构建产物，没有复制或改名客户端。
-3. `HKCU\Software\ZBroker` 中的共享令牌存在且服务已完成初始化。
+`run` 不代理 stdout/stderr。使用 `cmd /c ... > file`，或直接启动一个会自行
+写日志的程序。
 
 ## 构建与测试
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File build.ps1
+powershell -ExecutionPolicy Bypass -File tools\run_tests.ps1
 ```
 
-构建脚本会结束占用输出文件的旧实例、构建两个程序并运行测试。
-
-## 安全边界
-
-- 管道使用本地 Everyone、管理员和 SYSTEM DACL，并设置 Low 完整性标签，
-  仅用于允许 Medium 客户端连接。
-- 请求认证同时依赖 HKCU 随机令牌和可信客户端镜像路径。
-- 消息类型固定为 Ping、KillProcess 和 RunProcess。
-- `run` 子进程继承 Broker 的管理员令牌，可能修改系统或用户数据。
-- 只应在可信本机环境中使用，并且只执行经过用户确认的命令。
-- 同一用户下能读取 HKCU 令牌并运行可信客户端的程序仍处于信任范围内。
+`build.ps1` 默认生成单文件发布包 `dist\ZBroker.exe`；`-NoKill` 输出到
+`tmp_fast\no-kill-时间戳`，不会碰正在运行的服务。`-SkipTests` 可只构建。

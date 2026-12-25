@@ -1,19 +1,19 @@
-#pragma once
+﻿#pragma once
 
-#include <cstdint>
+#include "Protocol.h"
+
 #include <string>
+#include <vector>
 
-namespace ze::broker {
+namespace zb {
 
-bool BrokerAlive();
-bool EnsureBroker(std::wstring* error = nullptr);
-bool PingBroker(std::wstring* detail, std::wstring* error = nullptr);
-
-// Destructive action. Callers must explicitly confirm the process with the user.
-bool KillProcessViaBroker(std::uint32_t pid, std::wstring* error = nullptr);
-
-// Runs with the broker's elevated token. The broker waits up to 120 seconds.
-bool RunProcessViaBroker(const std::wstring& commandLine, std::wstring* message,
+bool InvokeBroker(Command command, const std::vector<std::wstring>& arguments,
+                  Reply* reply, std::wstring* error = nullptr);
+bool PingBroker(Reply* reply, std::wstring* error = nullptr);
+bool EnsureBroker(Reply* reply, std::wstring* error = nullptr);
+bool KillProcessViaBroker(std::uint32_t pid, Reply* reply,
+                          std::wstring* error = nullptr);
+bool RunProcessViaBroker(const std::wstring& commandLine, Reply* reply,
                          std::wstring* error = nullptr);
 
-} // namespace ze::broker
+}  // namespace zb
