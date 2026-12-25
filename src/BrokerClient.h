@@ -1,5 +1,6 @@
 ﻿#pragma once
 
+#include "Privilege.h"
 #include "Protocol.h"
 
 #include <string>
@@ -15,5 +16,9 @@ bool KillProcessViaBroker(std::uint32_t pid, Reply* reply,
                           std::wstring* error = nullptr);
 bool RunProcessViaBroker(const std::wstring& commandLine, Reply* reply,
                          std::wstring* error = nullptr);
+bool RunProcessViaBroker(const std::wstring& commandLine,
+                         PrivilegeLevel privilege, Reply* reply,
+                         std::wstring* error = nullptr,
+                         const std::wstring& workingDirectory = {});
 
 }  // namespace zb

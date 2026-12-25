@@ -1,5 +1,7 @@
 ﻿#pragma once
 
+#include "Privilege.h"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -20,6 +22,7 @@ struct ParsedCommand {
     Action action = Action::Serve;
     std::uint32_t pid = 0;
     std::wstring processCommandLine;
+    PrivilegeLevel privilege = PrivilegeLevel::Admin;
     bool hideServiceConsole = false;
 };
 

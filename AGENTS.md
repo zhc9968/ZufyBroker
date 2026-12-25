@@ -2,7 +2,9 @@
 
 1. ZBroker 是独立项目，不引用 ZExplorer 源码或构建产物。发布形态只有一个
    `ZBroker.exe`，禁止重新拆出必选的第二个客户端 EXE。
-2. IPC 只允许固定消息类型：`Ping`、`KillProcess`、`RunProcess`。帧必须保留
+2. IPC 只允许固定消息类型：`Ping`、`KillProcess`、`RunProcess`。协议 3 的
+   `RunProcess` 必须显式携带 `admin`、`trustedinstaller`、`standard` 或
+   `guest`，回复与审计必须回显该权限层。帧必须保留
    魔数、版本、精确长度、参数数量与 64 KiB 上限校验。`RunProcess` 最终直接
    调用 `CreateProcessW`，不得添加隐式 shell 拼接层。
 3. 完整请求必须校验共享令牌和客户端镜像路径，并在结束前记录客户端 PID、
@@ -14,9 +16,16 @@
    不得暗示 Broker 是跨用户或同用户代码的沙箱。
 6. 长命令只能在服务线程执行。停止事件必须能打断连接、读写和子进程等待；
    UI 线程不得同步执行长命令或无限期 `join`。
-7. `.h/.cpp` 使用 UTF-8 BOM；`.ps1` 与 `.md` 使用纯 ASCII/UTF-8 无 BOM。
+7. 四种执行档位必须使用真实主令牌。`standard` 是 Explorer 的非提升令牌；
+   `guest` 从标准主令牌创建受限主令牌，保留 `SeChangeNotifyPrivilege` 等
+   初始化必需能力并设置 Low 完整性，禁止恢复 SAFER 的 `0xC0000142` 空壳。
+8. TrustedInstaller 只能来自 SCM 确认的服务进程，必须校验服务镜像和令牌
+   身份。只允许查询状态和按需启动；禁止申请停止权限、调用
+   `ControlService(...STOP)`、停止或重配 Windows Modules Installer，也不得
+   新增通用 SYSTEM 提权档位。
+9. `.h/.cpp` 使用 UTF-8 BOM；`.ps1` 与 `.md` 使用纯 ASCII/UTF-8 无 BOM。
    PowerShell 脚本保持 Windows PowerShell 5.1 可解析。
-8. UI 使用 `third_party/ZufyUI` 的正式提交快照。更新时必须记录上游版本和
+10. UI 使用 `third_party/ZufyUI` 的正式提交快照。更新时必须记录上游版本和
    commit，先确认上游工作区已提交且干净，再整份复制公共头；不得复制未提交
    文件、构建缓存、Demo 产物或 `temp/`。
 

@@ -2,6 +2,7 @@
 
 #include "Cli.h"
 #include "Common.h"
+#include "Privilege.h"
 #include "Protocol.h"
 #include "Security.h"
 
@@ -462,17 +463,26 @@ private:
 
     Reply HandleRun(DWORD clientPid, const std::wstring& clientImage,
                     const std::vector<std::wstring>& arguments) {
-        if (arguments.size() != 3) {
+        if (arguments.size() != 4) {
             audit_.Record(clientPid, clientImage, L"RunProcess", L"",
                           AuditOutcome::Denied, L"RunProcess 参数数量无效");
             return ErrorReply(L"INVALID_ARGUMENTS",
-                              L"RunProcess 需要命令与工作目录");
+                              L"RunProcess 需要权限级别、命令与工作目录");
         }
-        const std::wstring& commandLine = arguments[1];
-        const std::wstring& workingDirectory = arguments[2];
+        PrivilegeLevel privilege{};
+        if (!ParsePrivilege(arguments[1], &privilege)) {
+            audit_.Record(clientPid, clientImage, L"RunProcess", L"",
+                          AuditOutcome::Denied, L"未知权限级别：" + arguments[1]);
+            return ErrorReply(L"INVALID_PRIVILEGE",
+                              L"未知权限级别：" + arguments[1]);
+        }
+        const std::wstring privilegeName = PrivilegeWireName(privilege);
+        const std::wstring& commandLine = arguments[2];
+        const std::wstring& workingDirectory = arguments[3];
         if (commandLine.empty() || commandLine.size() >= 32767) {
             audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
-                          AuditOutcome::Denied, L"命令行为空或超过 Windows 上限");
+                          AuditOutcome::Denied, L"命令行为空或超过 Windows 上限",
+                          privilegeName);
             return ErrorReply(L"INVALID_COMMAND",
                               L"命令行为空或超过 Windows 32767 字符上限");
         }
@@ -481,29 +491,25 @@ private:
             attributes == INVALID_FILE_ATTRIBUTES ||
             (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
             audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
-                          AuditOutcome::Denied, L"工作目录不存在或不可用");
+                          AuditOutcome::Denied, L"工作目录不存在或不可用",
+                          privilegeName);
             return ErrorReply(L"INVALID_WORKING_DIRECTORY",
                               L"当前工作目录在管理员服务中不可用");
         }
 
-        std::vector<wchar_t> mutableLine(commandLine.begin(), commandLine.end());
-        mutableLine.push_back(L'\0');
-        std::vector<wchar_t> mutableDirectory(workingDirectory.begin(),
-                                               workingDirectory.end());
-        mutableDirectory.push_back(L'\0');
-
-        STARTUPINFOW startup{sizeof(startup)};
         PROCESS_INFORMATION process{};
-        if (!CreateProcessW(
-                nullptr, mutableLine.data(), nullptr, nullptr, FALSE,
-                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, nullptr,
-                mutableDirectory.data(), &startup, &process)) {
-            const DWORD code = GetLastError();
+        std::wstring launchError;
+        if (!LaunchProcessWithPrivilege(privilege, commandLine,
+                                        workingDirectory, &process,
+                                        &launchError)) {
             const std::wstring detail =
-                L"创建进程失败：" + FormatWin32Error(code);
+                std::wstring(PrivilegeDisplayName(privilege)) +
+                L" 权限启动失败：" + launchError;
             audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
-                          AuditOutcome::Failure, detail);
-            return ErrorReply(L"CREATE_PROCESS_FAILED", detail);
+                          AuditOutcome::Failure, detail, privilegeName);
+            Reply reply = ErrorReply(L"CREATE_PROCESS_FAILED", detail);
+            reply.privilege = privilegeName;
+            return reply;
         }
         CloseHandle(process.hThread);
 
@@ -516,9 +522,10 @@ private:
                 L"服务正在停止；子进程 PID " +
                 std::to_wstring(process.dwProcessId) + L" 继续运行";
             audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
-                          AuditOutcome::Failure, detail);
+                          AuditOutcome::Failure, detail, privilegeName);
             Reply reply = ErrorReply(L"SERVICE_STOPPING", detail);
             reply.pid = process.dwProcessId;
+            reply.privilege = privilegeName;
             return reply;
         }
         if (wait == WAIT_TIMEOUT) {
@@ -527,12 +534,13 @@ private:
                 L"已启动，120 秒内未退出；子进程 PID " +
                 std::to_wstring(process.dwProcessId) + L" 仍在运行";
             audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
-                          AuditOutcome::Info, detail);
+                          AuditOutcome::Info, detail, privilegeName);
             Reply reply;
             reply.ok = true;
             reply.code = L"STILL_RUNNING";
             reply.message = L"子进程已启动，120 秒内未退出";
             reply.pid = process.dwProcessId;
+            reply.privilege = privilegeName;
             return reply;
         }
 
@@ -546,26 +554,29 @@ private:
             const std::wstring detail =
                 L"等待进程失败：" + FormatWin32Error(exitCodeError);
             audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
-                          AuditOutcome::Failure, detail);
-            return ErrorReply(L"WAIT_FAILED", detail);
+                          AuditOutcome::Failure, detail, privilegeName);
+            Reply reply = ErrorReply(L"WAIT_FAILED", detail);
+            reply.privilege = privilegeName;
+            return reply;
         }
 
         Reply reply;
         reply.pid = process.dwProcessId;
         reply.exitCode = exitCode;
+        reply.privilege = privilegeName;
         if (exitCode == 0) {
             reply.ok = true;
             reply.code = L"OK";
             reply.message = L"执行成功";
             audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
-                          AuditOutcome::Success, L"退出码 0");
+                          AuditOutcome::Success, L"退出码 0", privilegeName);
         } else {
             reply.ok = false;
             reply.code = L"PROCESS_EXIT_NONZERO";
             reply.message = L"进程退出码 " + std::to_wstring(exitCode);
             audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
                           AuditOutcome::Failure,
-                          L"退出码 " + std::to_wstring(exitCode));
+                          L"退出码 " + std::to_wstring(exitCode), privilegeName);
         }
         return reply;
     }

@@ -1,5 +1,32 @@
 # Changelog
 
+## 2.1.0
+
+### 权限分层
+
+- `run` 新增 `--as=admin|trustedinstaller|standard|guest`，省略时继续使用
+  `admin`；回复与审计新增 `privilege` 字段。
+- `standard` 从当前交互用户 Explorer 的非提升主令牌启动子进程。
+- `guest` 从标准主令牌创建受限主令牌，保留 `SeChangeNotifyPrivilege` 等
+  启动必需能力并降至 Low 完整性，不再使用会导致 `0xC0000142` 的 SAFER
+  空壳令牌。
+- `trustedinstaller` 从 SCM 确认的 TrustedInstaller 服务进程复制
+  `TokenPrimary`，校验服务镜像与令牌身份，不增加通用 SYSTEM 执行层。
+- TI 服务路径只申请 `SERVICE_QUERY_STATUS | SERVICE_START`；服务已运行直接
+  复用，停止时仅按需启动，任何情况下不停止、不重配 Windows Modules Installer。
+
+### UI
+
+- 主窗口改为“服务概览 / 运行命令”两页 TabView。
+- 运行页提供四档权限下拉框、命令行、工作目录、执行状态与累计执行记录。
+- 运行请求由后台客户端线程提交，UI 轮询结果，不在界面线程等待长命令。
+- 审计表的命令列显示 `命令 · 权限层`，运行页默认显式选择标准用户。
+
+### 协议
+
+- protocol 升为 3，命名管道与单例名称升为 v3；运行请求帧包含权限层，
+  响应包含实际权限层，协议旧版本不混用。
+
 ## 2.0.0
 
 ### 单文件

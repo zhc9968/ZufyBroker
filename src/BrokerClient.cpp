@@ -144,7 +144,7 @@ bool EnsureBroker(Reply* reply, std::wstring* error) {
     if (PingBroker(reply, &lastError) && reply->ok) return true;
 
     HANDLE existing =
-        OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\ZBroker.Service.Singleton.v2");
+        OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\ZBroker.Service.Singleton.v3");
     if (existing) {
         CloseHandle(existing);
         for (int attempt = 0; attempt < 100; ++attempt) {
@@ -200,10 +200,23 @@ bool KillProcessViaBroker(std::uint32_t pid, Reply* reply,
 
 bool RunProcessViaBroker(const std::wstring& commandLine, Reply* reply,
                          std::wstring* error) {
+    return RunProcessViaBroker(commandLine, PrivilegeLevel::Admin, reply,
+                               error);
+}
+
+bool RunProcessViaBroker(const std::wstring& commandLine,
+                         PrivilegeLevel privilege, Reply* reply,
+                         std::wstring* error,
+                         const std::wstring& workingDirectory) {
     std::wstring directory;
-    if (!QueryCurrentDirectory(&directory, error)) return false;
-    return InvokeBroker(Command::RunProcess, {commandLine, directory}, reply,
-                        error);
+    if (workingDirectory.empty()) {
+        if (!QueryCurrentDirectory(&directory, error)) return false;
+    } else {
+        directory = workingDirectory;
+    }
+    return InvokeBroker(
+        Command::RunProcess,
+        {PrivilegeWireName(privilege), commandLine, directory}, reply, error);
 }
 
 }  // namespace zb

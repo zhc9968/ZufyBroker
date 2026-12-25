@@ -25,7 +25,7 @@ bool ParsePid(const std::wstring& text, std::uint32_t* pid) {
     for (const wchar_t ch : text) {
         if (ch < L'0' || ch > L'9') return false;
         value = value * 10 + static_cast<unsigned>(ch - L'0');
-        if (value > std::numeric_limits<std::uint32_t>::max()) return false;
+        if (value > (std::numeric_limits<std::uint32_t>::max)()) return false;
     }
     if (value == 0) return false;
     *pid = static_cast<std::uint32_t>(value);
@@ -176,7 +176,41 @@ bool ParseCommandLine(const std::vector<std::wstring>& arguments,
     if (EqualsIgnoreCase(verb, L"run")) {
         parsed->action = Action::Run;
         std::size_t first = 1;
-        if (first < tokens.size() && tokens[first] == L"--") ++first;
+        while (first < tokens.size()) {
+            const std::wstring& token = tokens[first];
+            std::wstring privilegeText;
+            if (token == L"--") {
+                ++first;
+                break;
+            }
+            if (StartsWithIgnoreCase(token, L"--as=")) {
+                privilegeText = token.substr(5);
+                ++first;
+            } else if (StartsWithIgnoreCase(token, L"--privilege=")) {
+                privilegeText = token.substr(12);
+                ++first;
+            } else if (EqualsIgnoreCase(token, L"--as") ||
+                       EqualsIgnoreCase(token, L"--privilege")) {
+                if (first + 1 >= tokens.size()) {
+                    if (error) *error = L"--as 后缺少权限级别";
+                    return false;
+                }
+                privilegeText = tokens[first + 1];
+                first += 2;
+            } else if (token.rfind(L"--", 0) == 0) {
+                if (error) *error = L"未知的 run 选项：" + token;
+                return false;
+            } else {
+                break;
+            }
+            if (!ParsePrivilege(privilegeText, &parsed->privilege)) {
+                if (error) {
+                    *error = L"未知权限级别：" + privilegeText +
+                             L"（可用 admin、trustedinstaller、standard、guest）";
+                }
+                return false;
+            }
+        }
         if (first >= tokens.size()) {
             if (error) *error = L"用法：ZBroker.exe run -- <完整命令行>";
             return false;
@@ -200,22 +234,29 @@ bool ParseCommandLine(const std::vector<std::wstring>& arguments,
 
 std::wstring UsageText() {
     return
-        L"ZBroker 2.0 - 单一可执行文件的本机管理员代理\n"
+        L"ZBroker 2.1 - 单一可执行文件的多权限本机代理\n"
         L"\n"
         L"用法：\n"
         L"  ZBroker.exe                       启动管理员服务与托盘界面\n"
         L"  ZBroker.exe ensure                确保服务运行（必要时请求一次 UAC）\n"
         L"  ZBroker.exe ping                  检查服务、协议与认证\n"
         L"  ZBroker.exe kill --pid=<PID>      结束指定进程并等待退出\n"
-        L"  ZBroker.exe run -- <命令行>       用管理员令牌启动子进程\n"
+        L"  ZBroker.exe run [--as=<级别>] -- <命令行>\n"
+        L"                                     以指定权限层启动子进程\n"
         L"  ZBroker.exe help | version        显示帮助或版本\n"
+        L"\n"
+        L"run 权限级别（省略时为 admin，保持向后兼容）：\n"
+        L"  admin              提升后的管理员令牌\n"
+        L"  trustedinstaller   TrustedInstaller 组件令牌（第二层）\n"
+        L"  standard           当前用户的标准/非提升令牌\n"
+        L"  guest              受限且低完整性的访客令牌\n"
         L"\n"
         L"兼容旧调用：ZBroker.exe --client <命令>\n"
         L"run 最多等待 120 秒；超时会返回仍存活子进程的 PID。\n";
 }
 
 std::wstring VersionText() {
-    return L"ZBroker 2.0.0 (protocol 2, single-file edition)";
+    return L"ZBroker 2.1.0 (protocol 3, four privilege layers)";
 }
 
 }  // namespace zb

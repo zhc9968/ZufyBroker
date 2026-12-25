@@ -49,6 +49,9 @@ std::wstring JsonMessage(bool ok, const std::wstring& message,
     if (reply && reply->exitCode) {
         json += L",\"exitCode\":" + std::to_wstring(*reply->exitCode);
     }
+    if (reply && !reply->privilege.empty()) {
+        json += L",\"privilege\":\"" + zb::JsonEscape(reply->privilege) + L"\"";
+    }
     json += L"}\r\n";
     return json;
 }
@@ -110,7 +113,7 @@ int RunService(bool hideOwnedConsole) {
     FreeConsole();
 
     HANDLE singleton = CreateMutexW(
-        nullptr, TRUE, L"Local\\ZBroker.Service.Singleton.v2");
+        nullptr, TRUE, L"Local\\ZBroker.Service.Singleton.v3");
     const DWORD singletonError = GetLastError();
     if (!singleton) {
         const std::wstring message =
@@ -197,8 +200,8 @@ int wmain(int argc, wchar_t** argv) {
         case Action::Run: {
             Reply reply;
             std::wstring error;
-            return RunProcessViaBroker(parsed.processCommandLine, &reply,
-                                       &error)
+            return RunProcessViaBroker(parsed.processCommandLine,
+                                       parsed.privilege, &reply, &error)
                        ? WriteReply(reply)
                        : WriteFailure(error);
         }

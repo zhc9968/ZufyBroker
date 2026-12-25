@@ -39,7 +39,7 @@ ZBroker.exe
 .\ZBroker.exe status
 ```
 
-验证管道、protocol 2、客户端同路径认证和共享令牌。`pid` 字段是管理员服务
+验证管道、protocol 3、客户端同路径认证和共享令牌。`pid` 字段是管理员服务
 进程 ID，不是调用方 PID。
 
 ### `kill`
@@ -62,23 +62,55 @@ PID 必须是无符号十进制整数且非零。Broker 拒绝 PID 0、PID 4 和
 
 ### `run`
 
+四档权限必须按命令意图显式选择；省略 `--as` 时仍使用 `admin`，保证旧脚本
+兼容。响应会带 `"privilege"`，避免调用方猜测实际执行层。
+
+| 档位 | 令牌与适用场景 |
+| --- | --- |
+| `admin` | Broker 当前提升后的管理员主令牌；兼容默认行为 |
+| `trustedinstaller` | 从 SCM 确认的 `TrustedInstaller.exe` 服务进程复制的 TI 主令牌；用于组件所有权操作 |
+| `standard` | 当前交互用户 Explorer 的非提升标准主令牌；不继承可提升管理员能力 |
+| `guest` | 从标准主令牌创建的受限主令牌，移除危险特权并设置 Low 完整性；保留目录遍历等必需能力，用于未知或不可信命令 |
+
+`guest` 不是登录 Windows 内置 Guest 账户，也不会创建新用户；它仍代表当前
+用户，只是降低完整性、禁用最大特权集合并限制写入。因此它不是网络或内核级
+恶意代码容器。
+
+TI 档位遵守保守的服务策略：
+
+- 服务已经运行：直接复制该服务进程的令牌，不停止或重启它。
+- 服务已停止：只按需请求启动并等待运行，不修改启动类型、账户或配置。
+- 不申请 `SERVICE_STOP`，任何情况下都不调用 `ControlService(...STOP)`；
+  不干扰可能正在进行的 Windows Update/组件维护。
+- 服务被系统禁用：返回错误，不自动改为启用。
+- 只接受 SCM 返回 PID、镜像为 `TrustedInstaller.exe` 且令牌属于系统服务身份
+  的对象；不使用任意 SYSTEM 进程，也不启动独立的 SYSTEM 执行层。
+
 推荐把完整命令放在 `--` 后的单个参数中，ZBroker 会原样交给
-`CreateProcessW`：
+对应权限层的进程创建 API：
 
 ```powershell
 .\ZBroker.exe run -- 'cmd.exe /d /c whoami /all > "%TEMP%\zbroker-whoami.txt"'
 .\ZBroker.exe run -- '"C:\Program Files\App\app.exe" /admin-task'
+.\ZBroker.exe run --as=standard -- 'cmd.exe /d /c whoami /groups'
+.\ZBroker.exe run --as=guest -- 'cmd.exe /d /c exit 0'
+.\ZBroker.exe run --as=trustedinstaller -- 'whoami.exe /user'
 ```
 
 也可以传多个参数，客户端会按 Windows 命令行规则加引号并用空格连接：
 
 ```powershell
-.\ZBroker.exe run cmd.exe /d /c echo hello
+.\ZBroker.exe run --as=standard cmd.exe /d /c echo hello
 ```
 
 行为：
 
-- 子进程使用 Broker 的管理员令牌，不隐式增加 shell 层。
+- 子进程使用所选档位的真实 `TokenPrimary`，不隐式增加 shell 层。
+- `standard`/`guest` 通过 `CreateProcessWithTokenW` 启动；`guest` 的
+  `CreateRestrictedToken` 保留 `SeChangeNotifyPrivilege`，避免控制台程序在
+  初始化阶段出现 `0xC0000142`。
+- `trustedinstaller` 使用从 TI 服务复制的 `TokenPrimary`，不是直接对 Broker
+  自己的令牌提权。
 - 工作目录取客户端提交请求时的当前目录；环境变量继承管理员服务启动时的环境。
 - 不捕获 stdout/stderr，需要输出时在命令内重定向。
 - 子进程 `CREATE_NO_WINDOW` 启动，不继承客户端标准句柄。
@@ -92,7 +124,7 @@ PID 必须是无符号十进制整数且非零。Broker 拒绝 PID 0、PID 4 和
 超时示例：
 
 ```json
-{"ok":true,"code":"STILL_RUNNING","message":"子进程已启动，120 秒内未退出","pid":4321}
+{"ok":true,"code":"STILL_RUNNING","message":"子进程已启动，120 秒内未退出","pid":4321,"privilege":"admin"}
 ```
 
 ### `help` / `version`
@@ -112,6 +144,17 @@ PID 必须是无符号十进制整数且非零。Broker 拒绝 PID 0、PID 4 和
 ```
 
 ## 管理界面与托盘
+
+窗口有两页：
+
+- **服务概览**：统计卡片、最近审计请求与日志操作。
+- **运行命令**：选择四档权限之一、输入原始命令行与工作目录，在后台提交给
+  同一个客户端管道。默认选中“标准用户”，避免窗口里无意以管理员执行。
+
+运行页不会把普通命令隐式交给 shell，也不捕获子进程 stdout/stderr；执行记录
+显示所选权限、PID、退出码、结果码、消息与审计摘要。需要正文输出时请在命令
+中重定向到文件。运行页提交期间可以继续切页或操作窗口，结果由 UI 定时轮询
+取回，不阻塞界面线程。
 
 界面显示服务 PID、审计事件统计以及最近请求：
 
@@ -139,7 +182,7 @@ PID 与审计日志确认状态。
 每行一个 UTF-8 JSON 对象：
 
 ```json
-{"seq":7,"time":"2026-12-25 21:00:00.123","pid":5678,"image":"C:\\Apps\\ZBroker\\ZBroker.exe","command":"RunProcess","target":"cmd.exe /d /c whoami","outcome":"ok","result":"退出码 0"}
+{"seq":7,"time":"2026-12-25 21:00:00.123","pid":5678,"image":"C:\\Apps\\ZBroker\\ZBroker.exe","command":"RunProcess","privilege":"guest","target":"cmd.exe /d /c whoami","outcome":"ok","result":"退出码 0"}
 ```
 
 `outcome` 为 `info`、`ok`、`denied` 或 `failure`。所有完整请求都同时记录
@@ -160,14 +203,15 @@ PID 与审计日志确认状态。
 - `INVALID_REQUEST`、`INVALID_ARGUMENTS`、`UNKNOWN_COMMAND`
 - `PROTECTED_PID`、`OPEN_PROCESS_FAILED`、`TERMINATE_FAILED`
 - `INVALID_COMMAND`、`INVALID_WORKING_DIRECTORY`
+- `INVALID_PRIVILEGE`
 - `CREATE_PROCESS_FAILED`、`WAIT_FAILED`、`SERVICE_STOPPING`
 
 ## 故障排查
 
 ### 管理员服务未运行
 
-先运行 `ZBroker.exe ensure`。若已有旧版 0.1.x 托盘服务，请先从旧托盘退出；
-2.0.0 使用独立管道与 protocol 2，并会轮换 HKCU 中的共享令牌。
+先运行 `ZBroker.exe ensure`。若已有旧版托盘服务，请先从旧托盘退出；
+2.1.0 使用独立管道与 protocol 3，并会轮换 HKCU 中的共享令牌。
 
 ### 认证失败 / 客户端未获授权
 

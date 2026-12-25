@@ -52,6 +52,7 @@ void TestProtocolRoundTrip() {
     expected.message = L"子进程仍在运行\n等待超时";
     expected.pid = 43210;
     expected.exitCode = 0;
+    expected.privilege = L"standard";
     std::vector<std::uint8_t> replyFrame;
     CHECK(EncodeReply(Command::RunProcess, expected, &replyFrame, &error));
     Reply actual;
@@ -64,6 +65,7 @@ void TestProtocolRoundTrip() {
     CHECK(actual.message == expected.message);
     CHECK(actual.pid == expected.pid);
     CHECK(actual.exitCode == expected.exitCode);
+    CHECK(actual.privilege == expected.privilege);
 }
 
 void TestProtocolRejectsMalformedFrames() {
@@ -83,7 +85,7 @@ void TestProtocolRejectsMalformedFrames() {
     badMagic[0] ^= 1;
     CHECK(!DecodeMessage(badMagic.data(), badMagic.size(), &output));
     auto badVersion = frame;
-    badVersion[4] = 3;
+    badVersion[4] = kProtocolVersion + 1;
     CHECK(!DecodeMessage(badVersion.data(), badVersion.size(), &output));
     auto badFlags = frame;
     badFlags[6] = 1;
@@ -200,6 +202,7 @@ void TestCommandLineParser() {
     CHECK(ParseCommandLine(
         {L"run", L"--", L"cmd.exe /d /c echo hello world"}, &parsed, &error));
     CHECK(parsed.action == Action::Run);
+    CHECK(parsed.privilege == PrivilegeLevel::Admin);
     CHECK(parsed.processCommandLine == L"cmd.exe /d /c echo hello world");
     CHECK(ParseCommandLine({L"run", L"cmd.exe", L"/c", L"echo", L"hello"},
                            &parsed, &error));
@@ -207,6 +210,38 @@ void TestCommandLineParser() {
     CHECK(!ParseCommandLine({L"run", L"--"}, &parsed, &error));
     CHECK(!ParseCommandLine({L"unknown"}, &parsed, &error));
     CHECK(!ParseCommandLine({L"ping", L"extra"}, &parsed, &error));
+
+    CHECK(ParseCommandLine(
+        {L"run", L"--as=trustedinstaller", L"--", L"cmd.exe", L"/c", L"ver"},
+        &parsed, &error));
+    CHECK(parsed.privilege == PrivilegeLevel::TrustedInstaller);
+    CHECK(parsed.processCommandLine == L"cmd.exe /c ver");
+    CHECK(ParseCommandLine(
+        {L"run", L"--privilege", L"standard", L"--", L"whoami"}, &parsed,
+        &error));
+    CHECK(parsed.privilege == PrivilegeLevel::Standard);
+    CHECK(ParseCommandLine(
+        {L"run", L"--as", L"guest", L"cmd.exe", L"/c", L"whoami"}, &parsed,
+        &error));
+    CHECK(parsed.privilege == PrivilegeLevel::Guest);
+    CHECK(parsed.processCommandLine == L"cmd.exe /c whoami");
+    CHECK(!ParseCommandLine(
+        {L"run", L"--as=system", L"--", L"cmd.exe"}, &parsed, &error));
+    CHECK(ParseCommandLine(
+        {L"run", L"--as=guest", L"--as=standard", L"cmd.exe"}, &parsed,
+        &error));
+    CHECK(parsed.privilege == PrivilegeLevel::Standard);
+
+    PrivilegeLevel privilege{};
+    CHECK(ParsePrivilege(L"admin", &privilege) &&
+          privilege == PrivilegeLevel::Admin);
+    CHECK(ParsePrivilege(L"ti", &privilege) &&
+          privilege == PrivilegeLevel::TrustedInstaller);
+    CHECK(ParsePrivilege(L"normal", &privilege) &&
+          privilege == PrivilegeLevel::Standard);
+    CHECK(ParsePrivilege(L"untrusted", &privilege) &&
+          privilege == PrivilegeLevel::Guest);
+    CHECK(!ParsePrivilege(L"system", &privilege));
 
     CHECK(QuoteArgument(L"plain") == L"plain");
     CHECK(QuoteArgument(L"a b") == L"\"a b\"");
@@ -368,6 +403,7 @@ void TestServiceIntegration() {
         CHECK(RunProcessViaBroker(L"cmd.exe /d /c exit 0", &reply, &error));
         CHECK(reply.ok);
         CHECK(reply.code == L"OK");
+        CHECK(reply.privilege == L"admin");
         CHECK(reply.pid && *reply.pid != 0);
         CHECK(reply.exitCode && *reply.exitCode == 0);
 

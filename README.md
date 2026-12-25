@@ -1,6 +1,6 @@
 # ZBroker
 
-ZBroker 是一个独立的 Windows 本机管理员处理服务。它把管理员权限的服务端、
+ZBroker 是一个独立的 Windows 本机多权限处理服务。它把管理员权限的服务端、
 托盘管理界面和普通权限命令行客户端合并到了同一个 `ZBroker.exe`：
 双击启动服务，带子命令调用则充当客户端。
 
@@ -31,6 +31,9 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 ```powershell
 .\ZBroker.exe kill --pid=1234
 .\ZBroker.exe run -- 'cmd.exe /d /c whoami /all > "%TEMP%\zbroker-whoami.txt"'
+.\ZBroker.exe run --as=standard -- 'cmd.exe /d /c whoami /groups'
+.\ZBroker.exe run --as=guest -- 'cmd.exe /d /c whoami /groups'
+.\ZBroker.exe run --as=trustedinstaller -- 'whoami.exe /user'
 ```
 
 客户端向标准输出写单行 UTF-8 JSON，并返回适合脚本判断的进程退出码。
@@ -40,7 +43,15 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 - **单文件双角色**：无参数或 `serve` 启动管理员托盘服务；`ensure`、`ping`、
   `kill`、`run` 作为客户端。旧的 `--client <命令>` 形式继续接受。
 - **协议白名单**：消息只有 `Ping`、`KillProcess`、`RunProcess` 三类，使用带
-  魔数、版本、精确长度和 64 KiB 上限的 protocol 2 帧。
+  魔数、版本、精确长度和 64 KiB 上限的 protocol 3 帧。
+- **四档权限层**：`admin`（旧调用默认）、`trustedinstaller`、`standard`、
+  `guest`。每次响应和审计都会带实际选择的 `privilege`。
+- **真实主令牌**：标准用户来自 Explorer 的非提升主令牌；访客由该主令牌执行
+  `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` 并降至 Low 完整性，保留
+  `SeChangeNotifyPrivilege` 等启动必需能力。
+- **克制的 TI 路径**：TrustedInstaller 仅从 SCM 确认的
+  `TrustedInstaller.exe` 服务进程复制主令牌。只查询状态并按需启动服务，
+  从不申请停止权限、不停止或重配 Windows Modules Installer。
 - **并发管道**：8 个命名管道实例并行服务。握手与响应各有 5 秒超时；一个
   `run` 等待子进程时不会冻结 UI，也不会堵住其他客户端。
 - **严格进程认证**：管道 DACL 只授予当前用户、Administrators 和 SYSTEM，
@@ -49,16 +60,18 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 - **非阻塞关闭**：停止事件会打断等待中的子进程、连接和 I/O；UI 只负责发起
   停止并轮询状态，不在 UI 线程 `join` 工作线程。
 - **结构化审计**：每个事件包含序号、时间、客户端 PID、客户端完整镜像路径、
-  命令、目标、结果与分类；内存保留最近 250 条，磁盘使用 JSON Lines。
+  命令、权限层、目标、结果与分类；内存保留最近 250 条，磁盘使用 JSON Lines。
+- **窗口内运行页**：第二页可直接选择权限层、命令与工作目录，后台提交到同一
+  protocol/认证/审计链，不阻塞 UI 线程。
 - **新版 ZufyUI**：托盘与请求表格使用 `third_party/ZufyUI` 中固定的正式发布
   快照，不使用旧版单个巨型兼容头。
 
 ## 安全边界
 
-`run` 按设计可以执行任意命令行，子进程继承 Broker 的管理员令牌。随机令牌、
-同路径镜像认证和管道 DACL 用于限制其他 Windows 用户及未认证进程，不能把
-同一用户下的代码变成低权限沙箱：同一用户本来就可以运行这个可信 EXE 或读取
-HKCU 令牌。
+`run` 省略 `--as` 时沿用旧行为使用 `admin`，子进程继承 Broker 的管理员令牌。
+`standard` 与 `guest` 用于调用方不确定命令是否应持有管理员能力时显式降权；
+`trustedinstaller` 只应用于确实需要该组件所有权的操作。随机令牌、同路径镜像
+认证和管道 DACL 不能把同一用户下的可信客户端本身变成安全沙箱。
 
 调用方在提交 `run`、`kill` 前必须获得用户明确确认。Broker 不提供交互式逐次
 授权，也不会捕获子进程标准输出；需要输出时请在命令内重定向到文件。
@@ -79,6 +92,6 @@ powershell -ExecutionPolicy Bypass -File tools\run_tests.ps1
 
 ## 版本与升级
 
-当前版本为 2.0.0，使用独立的 `ZBroker.Service.v2` 管道和 protocol 2。
-它与 0.1.x 的管道协议不兼容。升级前先从旧托盘菜单退出旧服务；不要同时保留
-两个版本的托盘服务。
+当前版本为 2.1.0，使用独立的 `ZBroker.Service.v3` 管道和 protocol 3。
+它与 2.0.x 及更早版本的管道协议不兼容。升级前先从旧托盘菜单退出旧服务；
+不要同时保留两个版本的托盘服务。

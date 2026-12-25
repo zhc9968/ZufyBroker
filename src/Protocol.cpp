@@ -52,7 +52,7 @@ bool EncodeFields(std::uint32_t command,
             return false;
         }
         if (argument.size() >
-            std::numeric_limits<std::size_t>::max() - characters - 1) {
+            (std::numeric_limits<std::size_t>::max)() - characters - 1) {
             if (error) *error = L"请求过大";
             return false;
         }
@@ -172,12 +172,13 @@ bool DecodeMessage(const std::uint8_t* data, std::size_t bytes, Message* message
 bool EncodeReply(Command echoCommand, const Reply& reply,
                  std::vector<std::uint8_t>* output, std::wstring* error) {
     std::vector<std::wstring> fields;
-    fields.reserve(5);
+    fields.reserve(6);
     fields.push_back(reply.ok ? L"1" : L"0");
     fields.push_back(reply.code);
     fields.push_back(reply.message);
     fields.push_back(reply.pid ? std::to_wstring(*reply.pid) : L"");
     fields.push_back(reply.exitCode ? std::to_wstring(*reply.exitCode) : L"");
+    fields.push_back(reply.privilege);
     return EncodeFields(static_cast<std::uint32_t>(echoCommand), fields, output,
                         error);
 }
@@ -186,7 +187,8 @@ bool DecodeReply(const std::uint8_t* data, std::size_t bytes, Reply* reply,
                  std::optional<Command>* echoCommand, std::wstring* error) {
     Message decoded;
     if (!DecodeMessage(data, bytes, &decoded, error) || !reply) return false;
-    if (decoded.arguments.size() != 5 || decoded.arguments[0].size() != 1 ||
+    if ((decoded.arguments.size() != 5 && decoded.arguments.size() != 6) ||
+        decoded.arguments[0].size() != 1 ||
         (decoded.arguments[0][0] != L'0' && decoded.arguments[0][0] != L'1')) {
         if (error) *error = L"服务端响应字段无效";
         return false;
@@ -200,7 +202,7 @@ bool DecodeReply(const std::uint8_t* data, std::size_t bytes, Reply* reply,
         for (const wchar_t ch : text) {
             if (ch < L'0' || ch > L'9') return false;
             number = number * 10 + static_cast<unsigned>(ch - L'0');
-            if (number > std::numeric_limits<std::uint32_t>::max()) return false;
+            if (number > (std::numeric_limits<std::uint32_t>::max)()) return false;
         }
         *value = static_cast<std::uint32_t>(number);
         return true;
@@ -215,6 +217,7 @@ bool DecodeReply(const std::uint8_t* data, std::size_t bytes, Reply* reply,
         if (error) *error = L"服务端响应数字字段无效";
         return false;
     }
+    if (decoded.arguments.size() == 6) parsed.privilege = decoded.arguments[5];
     *reply = std::move(parsed);
     if (echoCommand) *echoCommand = decoded.command;
     return true;
