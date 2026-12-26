@@ -1,0 +1,323 @@
+# ZBroker
+
+[简体中文](README.md) | [English](README.en.md)
+
+**A local Windows multi-privilege execution broker, task manager, and
+interactive STDIO service.**
+
+ZBroker combines an elevated Windows service, a tray management UI, and a
+standard-user CLI client into one `ZBroker.exe`. After a single UAC approval,
+scripts and automation can submit authenticated and policy-controlled command
+requests over a local named pipe with structured auditing.
+
+> **Security notice**
+>
+> ZBroker is a high-privilege execution tool, not a sandbox. The `admin` and
+> `trustedinstaller` tiers are highly privileged. Callers must obtain explicit
+> user approval before `run`, `kill`, or process-tree operations and should
+> follow least privilege.
+
+| Item | Value |
+| --- | --- |
+| Current version | 2.6.7 |
+| Protocol | protocol 8 |
+| Platform | Windows 10 / 11 x64 |
+| Distribution | Single `ZBroker.exe` |
+| Language | C++20 / MSVC |
+| UI | ZufyUI 2.3.4 (MIT) |
+| Detailed usage (Chinese) | [USAGE.md](USAGE.md) |
+| Changelog (Chinese) | [CHANGELOG.md](CHANGELOG.md) |
+
+## What ZBroker Does
+
+- **One binary, two roles**: without arguments (or with `serve`) it starts the
+  administrator tray service. With `ensure`, `ping`, `run`, `kill`, or `tasks`
+  it acts as the client.
+- **One UAC, long-lived service**: `ensure` elevates once. Subsequent
+  standard-user calls use an authenticated local named pipe.
+- **Four real token tiers**: `admin`, `standard`, `guest`, and
+  `trustedinstaller`. Every response and audit record includes the effective
+  `privilege`.
+- **Managed task lifecycle**: stable task IDs, PIDs, status, exit codes, wait,
+  terminate, process-tree terminate, suspend, and resume.
+- **Interactive STDIO and real consoles**: raw-byte bidirectional STDIO,
+  `create` / `attach:<PID>` / `create-attach` console modes, and STDIO
+  redirection of an already-running task to a new console.
+- **Policy and audit**: per-instance HKLM policy, caller whitelist/blacklist,
+  confirmation policy, bounded capture, structured JSON Lines audit.
+- **Isolated instances**: `--instance=<id>` creates independent pipes,
+  singleton, token store, and audit path for side-by-side validation.
+- **Rich local UI**: service overview, command runner, task manager, and
+  security settings with live filters, semantic colors, tooltips, and context
+  menus.
+
+ZBroker is local to one Windows machine. It does not expose an HTTP/REST/gRPC
+listener, cross-user broker, or remote-host execution interface.
+
+## Requirements
+
+### Runtime
+
+- Windows 10 or Windows 11, x64.
+- An administrator account for the initial UAC approval.
+- The Release executable statically links the C++ runtime; a separate VC++
+  Redistributable is not required.
+- No Authenticode certificate is configured in this repository. Windows may
+  show an "Unknown publisher" prompt for locally built or downloaded binaries.
+
+### Build
+
+- Visual Studio with the MSVC x64 C++20 toolchain.
+- Windows SDK.
+- PowerShell 5.1 or newer for `build.ps1` and `tools\run_tests.ps1`.
+
+## Quick Start
+
+### Build from source
+
+```powershell
+powershell -ExecutionPolicy Bypass -File build.ps1
+```
+
+The release artifact is `dist\ZBroker.exe`. To build without stopping a
+running default instance:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File build.ps1 -NoKill
+```
+
+The result is written under `tmp_fast\no-kill-<timestamp>\ZBroker.exe`.
+
+### Start the service
+
+```powershell
+.\dist\ZBroker.exe ensure
+.\dist\ZBroker.exe ping
+```
+
+`ensure` starts the same executable through `runas` and requests one UAC
+approval. You can also double-click `ZBroker.exe`.
+
+### Run commands
+
+Omitting `--as` keeps legacy behavior and uses `admin`. Prefer explicit
+`standard` or `guest` when elevation is not required:
+
+```powershell
+.\dist\ZBroker.exe run --as=standard -- 'cmd.exe /d /c whoami /groups'
+.\dist\ZBroker.exe run --as=guest -- 'cmd.exe /d /c whoami /groups'
+.\dist\ZBroker.exe run --as=admin -- 'cmd.exe /d /c whoami /all'
+.\dist\ZBroker.exe run --as=trustedinstaller -- 'whoami.exe /user'
+```
+
+### Inspect tasks
+
+```powershell
+.\dist\ZBroker.exe tasks list
+.\dist\ZBroker.exe tasks status --id=42
+.\dist\ZBroker.exe tasks wait --id=42 --timeout-ms=30000
+```
+
+The CLI writes one line of UTF-8 JSON to standard output and uses the process
+exit code for command-level success or failure.
+
+## Privilege Tiers
+
+| Tier | Token source | Intended use |
+| --- | --- | --- |
+| `admin` | Elevated Broker administrator primary token | Administrator commands explicitly approved by the user |
+| `standard` | Non-elevated primary token of the current interactive user's Explorer | Normal-user context without administrator capability |
+| `guest` | Restricted primary token derived from `standard`, Low integrity | Unknown or untrusted commands with reduced write and privilege capability |
+| `trustedinstaller` | TrustedInstaller primary token copied from an SCM-verified `TrustedInstaller.exe` service process | Operations that genuinely require component ownership |
+
+`guest` is not the built-in Windows Guest account and does not create a new
+user. It still represents the current user with reduced integrity and disabled
+maximum privileges. It is not a kernel or network malware sandbox.
+
+TrustedInstaller handling is deliberately conservative: ZBroker only queries
+the service and starts it on demand. It never requests `SERVICE_STOP`, never
+stops or reconfigures Windows Modules Installer, and exposes no generic SYSTEM
+tier.
+
+## Execution Modes
+
+| Mode | Arguments | Behavior |
+| --- | --- | --- |
+| Hidden start class | default, `--window=hidden` | Uses `CREATE_NO_WINDOW` |
+| Natural start class | `--window=auto` | Does not force a hidden or new console; controlled by `AllowWindow` |
+| Bounded capture | `--capture` | Runs through `cmd.exe /d /s /c`; returns at most 8000 characters per stream |
+| Interactive STDIO | `--interactive --encoding=<enc>` | Long-lived raw-byte stdin/stdout/stderr relay |
+| Real console | `--console=create`, `attach:<PID>`, `create-attach` | New console, attach to an existing console, or allocate and bind a new console; controlled by `AllowConsole` |
+
+`--capture`, `--window=auto`, `--interactive`, and real-console modes are
+mutually exclusive. A running in-window interactive task can move its STDIO to
+a newly allocated console through `BrokerInteractiveSession::RedirectToConsole`
+or the UI without changing its PID, task ID, token, or process.
+
+## Task Management
+
+```powershell
+.\dist\ZBroker.exe tasks list
+.\dist\ZBroker.exe tasks status --id=42
+.\dist\ZBroker.exe tasks wait --id=42
+.\dist\ZBroker.exe tasks wait --id=42 --timeout-ms=30000
+.\dist\ZBroker.exe tasks terminate --id=42 --reason="user requested"
+.\dist\ZBroker.exe tasks terminate --id=42 --tree --reason="cleanup"
+.\dist\ZBroker.exe tasks suspend --id=42 --tree
+.\dist\ZBroker.exe tasks resume --id=42 --tree
+```
+
+The service retains active tasks and the most recent 500 completed tasks.
+Suspend/resume use `NtSuspendProcess` / `NtResumeProcess` from ntdll and are
+governed by `AllowSuspend`.
+
+## Management UI
+
+- **Service overview**: PID and audit metrics, live audit keyword/result
+  filters, semantic result colors, full cell tooltips, context copy actions,
+  and log opening. Clicking the service-process card copies its PID.
+- **Run command**: privilege, command line and working directory selection;
+  structured application execution log on the left and a single editable
+  interactive terminal on the right.
+- **Task manager**: live keyword/state filters, semantic state colors,
+  context-menu copy and task operations, tree mode, completed-task visibility,
+  and refresh.
+- **Security settings**: privilege-tier switches, confirmation policy,
+  capture/window/console/suspend capabilities, and caller lists. Changes are
+  written to the current instance's HKLM policy immediately.
+
+The main window and ZufyUI confirmation dialogs explicitly disable UI
+Automation. Use the CLI, named pipe, and audit log for automation.
+
+## Isolation and Safe Updates
+
+Each `--instance=<id>` creates independent pipe names, a singleton mutex,
+token registry key, and audit path. Instance IDs are normalized to lowercase
+`[a-z0-9][a-z0-9_-]*`, up to 32 characters.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File build.ps1 -NoKill
+New-Item -ItemType Directory -Force .\standby
+Copy-Item .\tmp_fast\no-kill-<timestamp>\ZBroker.exe .\standby\ZBroker.exe
+.\standby\ZBroker.exe --instance=standby ensure
+.\standby\ZBroker.exe --instance=standby ping
+.\standby\ZBroker.exe --instance=standby run --as=guest -- 'cmd.exe /d /c exit 0'
+```
+
+The default and standby instances do not stop, overwrite tokens for, or share
+audits with each other. Exit the old default instance before switching the
+default executable to a new version.
+
+## CLI and C++ API
+
+The public C++ client API is in [`src/BrokerClient.h`](src/BrokerClient.h):
+
+- `PingBroker`, `EnsureBroker`, `InvokeBroker`
+- `RunProcessViaBroker`, `KillProcessViaBroker`
+- `ListTasksViaBroker`, `GetTaskStatusViaBroker`, `WaitTaskViaBroker`
+- `TerminateTaskViaBroker`, `SuspendTaskViaBroker`, `ResumeTaskViaBroker`
+- `ShutdownServiceViaBroker`
+- `BrokerInteractiveSession` (`Start`, `SendInput`, `CloseInput`,
+  `RedirectToConsole`, `Wait`, `Result`)
+
+There is no public HTTP/REST/gRPC API. Clients use local named pipes with
+protocol 8. The server accepts only clients at the same full executable path
+that possess the per-instance shared token. Frames are capped at a 64 KiB
+payload and at most 64 command-line arguments.
+
+## Audit and Security Boundaries
+
+Default audit log:
+
+```text
+%LOCALAPPDATA%\ZBroker\broker-audit.log
+```
+
+Standby instance audit log:
+
+```text
+%LOCALAPPDATA%\ZBroker\instances\<instance>\broker-audit.log
+```
+
+Each line is a UTF-8 JSON object containing sequence, time, caller PID and full
+image path, command, privilege, target, outcome class, and result. The UI
+retains the recent 250 records in memory for display; task history retains the
+recent 500 completed tasks. The audit file is append-only in normal operation
+but is not rotated or tamper-evident; archive it according to your operational
+requirements.
+
+Important boundaries:
+
+- High-privilege code running as the same user with access to the same
+  executable path and token can still abuse the broker.
+- `admin` and `trustedinstaller` tasks inherit high privilege.
+- `guest` is a Low-integrity restricted token, not a Windows Guest login or
+  kernel sandbox.
+- The audit log is an audit trail, not a tamper-proof ledger. The same user can
+  modify or delete files under `%LOCALAPPDATA%`.
+- Release binaries have no Authenticode certificate configured.
+- `--window=auto` is only a natural launch class and does not guarantee console
+  STDIO binding.
+
+## Build and Test
+
+```powershell
+powershell -ExecutionPolicy Bypass -File build.ps1
+powershell -ExecutionPolicy Bypass -File tools\run_tests.ps1
+```
+
+`build.ps1` creates `dist\ZBroker.exe`. `-NoKill` avoids stopping running
+instances and `-SkipTests` builds without running tests. The test script uses
+`/W4 /WX`, C++20, and x64. The latest Release build completed with
+`421 passed, 0 failed`.
+
+## Repository Layout
+
+```text
+src/                   Service, client, protocol, policy, audit, UI, terminal model
+tests/                 Core unit and loopback tests
+tools/run_tests.ps1    Warning-clean test build and execution
+third_party/ZufyUI/    Pinned ZufyUI 2.3.4 headers (MIT)
+build.ps1              Release/Debug build entry point
+ZBroker.vcxproj        MSVC x64 C++20 project
+USAGE.md               Detailed CLI/UI/policy/error documentation (Chinese)
+CHANGELOG.md           Version history (Chinese)
+AGENTS.md              Engineering constraints and validation gates (Chinese)
+README.md              Chinese project homepage
+README.en.md           English project homepage
+```
+
+## Contributing
+
+1. Read [AGENTS.md](AGENTS.md) for engineering, security, and validation
+   requirements.
+2. Preserve the single-EXE distribution model and the named-pipe
+   authentication, shared-token, same-path, policy, and audit boundaries.
+3. Update [USAGE.md](USAGE.md) and tests when protocol, privilege, policy,
+   task-management, or terminal behavior changes.
+4. Run `powershell -ExecutionPolicy Bypass -File tools\run_tests.ps1` and
+   `git diff --check` before submitting changes.
+5. Include Windows version, `ZBroker.exe version`, reproduction steps, expected
+   and actual results, and redacted logs in issue reports. Never publish tokens,
+   passwords, or sensitive command lines in a public issue.
+6. Report security issues privately through the hosting platform's security
+   reporting channel when available instead of posting exploit details in a
+   public issue.
+
+## Third-Party Components
+
+- **ZufyUI 2.3.4**: upstream
+  [zhc9968/ZufyUI](https://github.com/zhc9968/ZufyUI), commit
+  `2df7afb501d89e2474a9ae3f1b9f0a7ed7754c43`. See
+  [third_party/ZufyUI/LICENSE](third_party/ZufyUI/LICENSE) and
+  [third_party/ZufyUI/UPSTREAM.md](third_party/ZufyUI/UPSTREAM.md).
+- Other build dependencies are listed in [ZBroker.vcxproj](ZBroker.vcxproj).
+
+## License
+
+This repository is in a pre-publication state: **there is no project-level
+`LICENSE` at the repository root yet, and the maintainer must choose a license
+and supply the copyright holder and year.** Until a root `LICENSE` is added,
+all rights are reserved and the project should not be described as licensed
+under MIT, Apache-2.0, or any other open-source license. Replace this section
+with the final license name and a root `LICENSE` link once selected.
