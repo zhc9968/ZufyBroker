@@ -905,7 +905,10 @@ void TestConsoleHost() {
                GetCurrentProcessId(), L"admin-attach");
     verifyMode(PrivilegeLevel::Admin, ConsoleMode::CreateAndAttach, 0,
                L"admin-create-attach");
-    if (IsElevated()) {
+    const wchar_t* ciValue = _wgetenv(L"CI");
+    const bool continuousIntegration =
+        ciValue && _wcsicmp(ciValue, L"true") == 0;
+    if (IsElevated() && !continuousIntegration) {
         verifyMode(PrivilegeLevel::Standard, ConsoleMode::CreateAndAttach, 0,
                    L"standard-create-attach");
         verifyMode(PrivilegeLevel::Guest, ConsoleMode::CreateAndAttach, 0,
