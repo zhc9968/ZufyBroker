@@ -7,10 +7,11 @@
 namespace zb {
 namespace {
 
-// Windows cmd.exe 的默认屏幕缓冲区高度。DWrite TextEdit 会为每一行缓存
-// IDWriteTextLayout，继续放大行数会把常驻内存推到数百 MB。
-constexpr std::size_t kMaxLines = 9001;
+// 完整历史保存在轻量行缓冲中；ZufyUI 2.3.4 只为当前视口创建
+// IDWriteTextLayout，因此这里不再受 layout 常驻内存限制。
+constexpr std::size_t kMaxLines = 100000;
 constexpr std::size_t kMaxColumns = 32768;
+constexpr std::size_t kTrimSlackLines = 8192;
 
 int FirstParameter(const std::wstring& parameters, int fallback) {
     if (parameters.empty()) return fallback;
@@ -32,6 +33,7 @@ TerminalBuffer::TerminalBuffer() { Reset(); }
 
 void TerminalBuffer::Reset() {
     lines_.assign(1, std::wstring());
+    text_.clear();
     cursorColumn_ = 0;
     state_ = EscapeState::Normal;
     csiParameters_.clear();
@@ -39,14 +41,21 @@ void TerminalBuffer::Reset() {
 
 void TerminalBuffer::Put(wchar_t ch) {
     std::wstring& line = lines_.back();
+    const std::size_t lineStart = text_.size() - line.size();
     if (cursorColumn_ > kMaxColumns) cursorColumn_ = kMaxColumns;
     if (cursorColumn_ < line.size()) {
         line[cursorColumn_] = ch;
+        text_[lineStart + cursorColumn_] = ch;
     } else {
         if (cursorColumn_ > line.size()) {
-            line.append(cursorColumn_ - line.size(), L' ');
+            const std::size_t spaces = cursorColumn_ - line.size();
+            line.append(spaces, L' ');
+            text_.append(spaces, L' ');
         }
-        if (line.size() < kMaxColumns) line.push_back(ch);
+        if (line.size() < kMaxColumns) {
+            line.push_back(ch);
+            text_.push_back(ch);
+        }
     }
     ++cursorColumn_;
 }
@@ -56,16 +65,21 @@ void TerminalBuffer::ExecuteCsi(wchar_t finalCharacter) {
     std::wstring& line = lines_.back();
     switch (finalCharacter) {
         case L'K': {
+            const std::size_t lineStart =
+                text_.size() - lines_.back().size();
             if (parameter == 0) {
                 if (cursorColumn_ < line.size()) {
                     line.erase(cursorColumn_);
+                    text_.erase(lineStart + cursorColumn_);
                 }
             } else if (parameter == 1) {
                 const std::size_t end =
                     std::min(cursorColumn_, line.size());
                 line.replace(0, end, end, L' ');
+                text_.replace(lineStart, end, end, L' ');
             } else if (parameter == 2) {
                 line.clear();
+                text_.erase(lineStart);
                 cursorColumn_ = 0;
             }
             break;
@@ -73,14 +87,18 @@ void TerminalBuffer::ExecuteCsi(wchar_t finalCharacter) {
         case L'J': {
             if (parameter == 2 || parameter == 3) {
                 lines_.assign(1, std::wstring());
+                text_.clear();
                 cursorColumn_ = 0;
             } else if (parameter == 0) {
-                if (cursorColumn_ < line.size()) {
-                    line.erase(cursorColumn_);
-                }
+                const std::size_t lineStart =
+                    text_.size() - line.size();
+                if (cursorColumn_ < line.size()) line.erase(cursorColumn_);
+                text_.erase(lineStart + std::min(cursorColumn_,
+                                                 line.size()));
                 lines_.resize(1);
             } else if (parameter == 1) {
                 for (auto& oldLine : lines_) oldLine.clear();
+                text_.assign(lines_.size() - 1, L'\n');
             }
             break;
         }
@@ -102,7 +120,9 @@ void TerminalBuffer::ExecuteCsi(wchar_t finalCharacter) {
                 kMaxColumns,
                 static_cast<std::size_t>(std::max(1, parameter) - 1));
             if (cursorColumn_ > line.size()) {
-                line.append(cursorColumn_ - line.size(), L' ');
+                const std::size_t spaces = cursorColumn_ - line.size();
+                line.append(spaces, L' ');
+                text_.append(spaces, L' ');
             }
             break;
         }
@@ -121,6 +141,7 @@ void TerminalBuffer::Feed(std::wstring_view text) {
                     cursorColumn_ = 0;
                 } else if (ch == L'\n') {
                     lines_.emplace_back();
+                    text_.push_back(L'\n');
                     cursorColumn_ = 0;
                 } else if (ch == L'\b') {
                     if (cursorColumn_ > 0) --cursorColumn_;
@@ -163,27 +184,36 @@ void TerminalBuffer::Feed(std::wstring_view text) {
 }
 
 void TerminalBuffer::Trim() {
-    if (lines_.size() > kMaxLines) {
-        lines_.erase(lines_.begin(),
-                     lines_.begin() +
-                         static_cast<std::ptrdiff_t>(lines_.size() - kMaxLines));
+    if (lines_.size() > kMaxLines + kTrimSlackLines) {
+        const std::size_t removeCount = lines_.size() - kMaxLines;
+        std::size_t removeCharacters = removeCount;
+        for (std::size_t index = 0; index < removeCount; ++index) {
+            removeCharacters += lines_[index].size();
+        }
+        lines_.erase(
+            lines_.begin(),
+            lines_.begin() + static_cast<std::ptrdiff_t>(removeCount));
+        text_.erase(0, removeCharacters);
     }
+    bool columnsTrimmed = false;
     for (auto& line : lines_) {
-        if (line.size() > kMaxColumns) line.resize(kMaxColumns);
+        if (line.size() > kMaxColumns) {
+            line.resize(kMaxColumns);
+            columnsTrimmed = true;
+        }
+    }
+    if (columnsTrimmed) {
+        text_.clear();
+        for (std::size_t index = 0; index < lines_.size(); ++index) {
+            if (index) text_.push_back(L'\n');
+            text_ += lines_[index];
+        }
     }
     if (cursorColumn_ > kMaxColumns) cursorColumn_ = kMaxColumns;
 }
 
 std::wstring TerminalBuffer::Text() const {
-    std::size_t total = lines_.empty() ? 0 : lines_.size() - 1;
-    for (const auto& line : lines_) total += line.size();
-    std::wstring result;
-    result.reserve(total);
-    for (std::size_t index = 0; index < lines_.size(); ++index) {
-        if (index) result.push_back(L'\n');
-        result += lines_[index];
-    }
-    return result;
+    return text_;
 }
 
 }  // namespace zb

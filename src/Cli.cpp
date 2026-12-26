@@ -593,7 +593,7 @@ std::wstring UsageText() {
 }
 
 std::wstring VersionText() {
-    return L"ZBroker 2.6.0 (protocol 8, task client and wait API)";
+    return L"ZBroker 2.6.1 (protocol 8, virtual-viewport terminal)";
 }
 
 }  // namespace zb

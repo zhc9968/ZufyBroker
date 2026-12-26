@@ -502,14 +502,14 @@ void TestTerminalBuffer() {
 
     terminal.Reset();
     std::wstring longScrollback;
-    for (int line = 0; line < 9500; ++line) {
+    for (int line = 0; line < 110000; ++line) {
         longScrollback += L"line-" + std::to_wstring(line) + L"\n";
     }
     terminal.Feed(longScrollback);
     const std::wstring retained = terminal.Text();
-    CHECK(retained.find(L"line-499\n") == std::wstring::npos);
-    CHECK(retained.find(L"line-500\n") != std::wstring::npos);
-    CHECK(retained.find(L"line-9499\n") != std::wstring::npos);
+    CHECK(retained.find(L"line-10000\n") == std::wstring::npos);
+    CHECK(retained.find(L"line-10001\n") != std::wstring::npos);
+    CHECK(retained.find(L"line-109999\n") != std::wstring::npos);
 }
 
 void TestTerminalSelectionRemap() {

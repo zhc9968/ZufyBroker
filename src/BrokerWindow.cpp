@@ -99,8 +99,8 @@ public:
         ApplyCombined(input_.size(), true);
     }
 
-    void SetTranscript(std::wstring transcript) {
-        if (transcript == transcript_) return;
+    void SetTranscript(std::wstring_view transcript) {
+        if (transcript == std::wstring_view(transcript_)) return;
         const std::size_t oldTranscriptLength = transcript_.size();
         const std::size_t newTranscriptLength = transcript.size();
         const int oldCursor = GetCursorPosition();
@@ -115,7 +115,8 @@ public:
         std::size_t commonSuffix = 0;
         std::size_t commonPrefix = 0;
         if (newTranscriptLength >= oldTranscriptLength &&
-            transcript.compare(0, oldTranscriptLength, transcript_) == 0) {
+            transcript.compare(0, oldTranscriptLength,
+                               std::wstring_view(transcript_)) == 0) {
             change = TranscriptChange::Append;
         } else {
             const std::size_t probeLength =
@@ -129,7 +130,7 @@ public:
                     oldTranscriptLength - position <= newTranscriptLength &&
                     transcript.compare(
                         0, oldTranscriptLength - position,
-                        transcript_, position,
+                        std::wstring_view(transcript_), position,
                         oldTranscriptLength - position) == 0) {
                     change = TranscriptChange::Slide;
                     removedPrefix = position;
@@ -154,7 +155,8 @@ public:
             if (newTranscriptLength > oldTranscriptLength) {
                 ReplaceRange(
                     static_cast<int>(oldTranscriptLength), 0,
-                    transcript.substr(oldTranscriptLength));
+                    std::wstring(
+                        transcript.substr(oldTranscriptLength)));
             }
             transcript_.append(transcript.data() + oldTranscriptLength,
                                newTranscriptLength - oldTranscriptLength);
@@ -176,7 +178,7 @@ public:
             if (newTranscriptLength > commonSuffix) {
                 ReplaceRange(
                     static_cast<int>(commonSuffix), 0,
-                    transcript.substr(commonSuffix));
+                    std::wstring(transcript.substr(commonSuffix)));
             }
             transcript_.erase(0, removedPrefix);
             transcript_.append(transcript.data() + commonSuffix,
@@ -215,10 +217,12 @@ public:
                 ReplaceRange(
                     static_cast<int>(commonPrefix),
                     static_cast<int>(oldTail),
-                    transcript.substr(commonPrefix));
+                    std::wstring(transcript.substr(commonPrefix)));
             }
-            transcript_.replace(commonPrefix, oldTail, transcript,
-                                commonPrefix, std::wstring::npos);
+            transcript_.erase(commonPrefix, oldTail);
+            const std::wstring_view inserted =
+                transcript.substr(commonPrefix);
+            transcript_.append(inserted.data(), inserted.size());
             const auto mapPosition = [&](int position) {
                 if (position >= static_cast<int>(oldTranscriptLength)) {
                     return static_cast<int>(
@@ -1650,7 +1654,7 @@ private:
                 kTranscriptRefreshIntervalMs) {
             return false;
         }
-        runIoOutput_->SetTranscript(terminalBuffer_.Text());
+        runIoOutput_->SetTranscript(terminalBuffer_.TextView());
         terminalRenderDirty_ = false;
         lastTranscriptRefreshTick_ = now;
         return !moreQueued;

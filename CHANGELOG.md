@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.6.1
+
+- 更新 ZufyUI 到 `v2.3.4`（commit
+  `2df7afb501d89e2474a9ae3f1b9f0a7ed7754c43`）：`TextEdit` 使用轻量行 metrics
+  和可见视口 LRU DWrite layout，绘制、选区、行号和命中测试只处理可见行。
+- `TerminalBuffer` 恢复 100000 行滚动历史；内部维护增量 `text_` 镜像并通过
+  `TextView()` 零拷贝提供，避免每批输出重建整份字符串。历史满时按 8192 行批量
+  回收，摊薄文本前缀擦除成本。
+- `TerminalEdit` 直接读取 TerminalBuffer 视图，使用 `ReplaceRange` 执行滑动窗口
+  的前缀删除/尾部插入；4 MiB 队列背压和 16ms/32 KiB UI 时间片保持不变。
+
 ## 2.6.0
 
 - 协议升为 8，新增 `ListTasks`、`GetTaskStatus`、`WaitTask`、

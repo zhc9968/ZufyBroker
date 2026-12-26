@@ -18,6 +18,7 @@ public:
     void Reset();
     void Feed(std::wstring_view text);
     std::wstring Text() const;
+    const std::wstring& TextView() const { return text_; }
 
 private:
     enum class EscapeState {
@@ -33,6 +34,7 @@ private:
     void Trim();
 
     std::vector<std::wstring> lines_;
+    std::wstring text_;
     std::size_t cursorColumn_ = 0;
     EscapeState state_ = EscapeState::Normal;
     std::wstring csiParameters_;

@@ -1,9 +1,9 @@
 # ZufyUI vendor snapshot
 
 - Upstream: `https://github.com/zhc9968/ZufyUI`
-- Version: `2.3.3`
-- Commit: `1e4f4aa53cc059bc940ecdfaef34375303a32a74`
-- Commit date: `2026-12-26 10:43:01 +0800`
+- Version: `2.3.4`
+- Commit: `2df7afb501d89e2474a9ae3f1b9f0a7ed7754c43`
+- Commit date: `2026-12-26 12:04:46 +0800`
 - Copied on: `2026-12-26`
 
 `include/` is a direct copy of the upstream `src/include/` tree at that
