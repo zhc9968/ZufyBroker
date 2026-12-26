@@ -1418,9 +1418,9 @@ private:
                         }
                     });
                     const std::wstring detail =
-                        L"正在运行的任务 PID " +
+                        L"PID " +
                         std::to_wstring(process.dwProcessId) +
-                        L" 已把标准输入输出重定向到新控制台";
+                        L" 的 STDIO 已重定向到新控制台";
                     sendRedirectResult(true, detail);
                     Reply redirectedReply;
                     redirectedReply.ok = true;

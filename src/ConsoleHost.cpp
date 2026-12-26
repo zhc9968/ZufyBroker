@@ -975,9 +975,9 @@ int RunConsoleBridge(const std::wstring& encodingText) {
     }
     DWORD inputMode = 0;
     if (GetConsoleMode(consoleInput, &inputMode)) {
-        SetConsoleMode(consoleInput,
-                       inputMode | ENABLE_PROCESSED_INPUT |
-                           ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
+        inputMode |= ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT;
+        inputMode &= ~ENABLE_ECHO_INPUT;
+        SetConsoleMode(consoleInput, inputMode);
     }
 
     if (!WriteConsoleBridgeFrame(bridgeOutput,

@@ -270,7 +270,9 @@ $env:APP_SECRET | .\ZBroker.exe run --interactive --as=standard `
 Ctrl+D 结束子进程输入。没有独立 Send/EOF 按钮。右侧编码下拉框决定输入编码与
 输出解码；敏感草稿不会进入左侧记录或审计。终端和左侧记录使用 Consolas 等宽字体，
 历史文本可自由拖选/Ctrl+C 复制，输出追加时按偏移保持选区；提交后不额外插入空行，
-避免命令跳到提示符下一行。
+避免命令跳到提示符下一行。左栏“应用执行记录”只写结构化行为字段，例如
+`WINDOW_CONSOLE_START`、`NATURAL_CONSOLE_DONE`、`REDIRECT_TO_CONSOLE`、
+`pid`、`task`、`code`、`exit`、`privilege` 与 `message`，不写解释性长句。
 
 ## 持久策略与单次参数
 
@@ -355,7 +357,7 @@ PID 与审计日志确认状态。
 ### 管理员服务未运行
 
 先运行 `ZBroker.exe ensure`。若已有旧版托盘服务，请先从旧托盘退出；
-2.4.4 使用独立管道与 protocol 6，并会轮换当前实例自己的 HKCU 令牌。
+2.4.5 使用独立管道与 protocol 6，并会轮换当前实例自己的 HKCU 令牌。
 
 ### 认证失败 / 客户端未获授权
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.4.5
+
+- 修复会话重定向到真实控制台后输入行显示两次：桥接控制台关闭
+  `ENABLE_ECHO_INPUT`，只保留目标程序经 stdout 回传的单一回显。
+- 应用执行记录改为纯行为字段日志（`WINDOW_CONSOLE_START/DONE`、
+  `NATURAL_CONSOLE_START/DONE`、`REDIRECT_TO_CONSOLE`、PID、任务 ID、
+  code、exit、privilege、message），移除解释性说明句。
+
 ## 2.4.4
 
 - 协议升为 6，新增 `SessionRedirect` 与 C++ 客户端

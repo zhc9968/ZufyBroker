@@ -376,7 +376,7 @@ std::wstring UsageText() {
 }
 
 std::wstring VersionText() {
-    return L"ZBroker 2.4.4 (protocol 6, live console handoff)";
+    return L"ZBroker 2.4.5 (protocol 6, console echo and log cleanup)";
 }
 
 }  // namespace zb

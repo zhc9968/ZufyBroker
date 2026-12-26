@@ -311,6 +311,7 @@ struct NaturalConsoleUiState {
     std::wstring error;
     std::wstring command;
     std::wstring displayName;
+    std::wstring privilege;
     std::wstring startedAt;
 };
 
@@ -1073,9 +1074,11 @@ private:
                                  L" 权限运行交互任务…");
         runStatusLabel_->SetTextColor(Argb(255, 26, 111, 173));
         runOutput_->AppendPlainText(
-            L"[" + state->startedAt + L"] [" + state->displayName + L"] " +
-            command + L"\n    工作目录：" + directory + L"\n    编码：" +
-            TextEncodingDisplayName(state->encoding));
+            L"[" + state->startedAt +
+            L"] WINDOW_CONSOLE_START · privilege=" + state->privilege +
+            L"\n    cmd=" + command + L"\n    cwd=" + directory +
+            L"\n    encoding=" +
+            TextEncodingWireName(state->encoding));
         runOutput_->SetCursorPosition(
             static_cast<int>(runOutput_->GetText().size()));
 
@@ -1203,13 +1206,12 @@ private:
             return;
         }
         options.visibleWindow = true;
-        const std::wstring modeText =
-            L"自然控制台模式（由目标程序和系统决定窗口）";
         const auto level = static_cast<PrivilegeLevel>(
             std::clamp(runPrivilege_->GetSelectedIndex(), 0, 3));
         auto taskState = std::make_shared<NaturalConsoleUiState>();
         taskState->command = command;
         taskState->displayName = PrivilegeDisplayName(level);
+        taskState->privilege = PrivilegeWireName(level);
         taskState->startedAt = CurrentTimeText();
         naturalConsoleTasks_.push_back(taskState);
         std::thread([taskState, command, directory, level, options] {
@@ -1224,10 +1226,10 @@ private:
         }).detach();
         if (runOutput_) {
             runOutput_->AppendPlainText(
-                L"\n[" + taskState->startedAt + L"] 自然控制台任务（" +
-                modeText + L"，" +
-                PrivilegeDisplayName(level) + L"）：\n    " + command +
-                L"\n    窗口不跟踪该任务；结果会继续写入应用执行记录和审计。");
+                L"\n[" + taskState->startedAt +
+                L"] NATURAL_CONSOLE_START · privilege=" +
+                std::wstring(PrivilegeWireName(level)) +
+                L"\n    cmd=" + command);
             runOutput_->SetCursorPosition(
                 static_cast<int>(runOutput_->GetText().size()));
         }
@@ -1257,12 +1259,15 @@ private:
                 continue;
             }
             std::wstring report =
-                L"\n[" + CurrentTimeText() + L"] 自然控制台任务完成 · " +
-                state->displayName + L"\n    " + state->command + L"\n    ";
+                L"\n[" + CurrentTimeText() +
+                L"] NATURAL_CONSOLE_DONE · privilege=" +
+                state->privilege + L"\n    cmd=" + state->command +
+                L"\n    ";
             if (!error.empty()) {
-                report += L"客户端错误：" + error;
+                report += L"error=" + error;
             } else {
-                report += std::wstring(reply.ok ? L"成功" : L"失败") +
+                report += L"result=" +
+                          std::wstring(reply.ok ? L"ok" : L"failed") +
                           L" · code=" + reply.code;
                 if (reply.pid) {
                     report += L" · PID=" + std::to_wstring(*reply.pid);
@@ -1275,7 +1280,9 @@ private:
                     report += L" · 退出码=" +
                               std::to_wstring(*reply.exitCode);
                 }
-                report += L"\n    " + reply.message;
+                if (!reply.message.empty()) {
+                    report += L"\n    message=" + reply.message;
+                }
             }
             runOutput_->AppendPlainText(report);
             runOutput_->SetCursorPosition(
@@ -1318,32 +1325,41 @@ private:
         UpdateRunTaskButtons();
 
         bool ok = error.empty() && reply.ok;
+        const std::wstring completedAt = CurrentTimeText();
         std::wstring report;
         if (!error.empty()) {
-            report = L"    客户端错误：" + error;
+            report = L"\n[" + completedAt +
+                     L"] WINDOW_CONSOLE_ERROR · error=" + error;
         } else if (reply.code == L"REDIRECTED") {
-            report = L"    任务已转到新真实控制台继续运行";
-            if (reply.pid) report += L" · PID=" + std::to_wstring(*reply.pid);
-            if (reply.taskId) {
-                report += L" · 任务 ID=" + std::to_wstring(*reply.taskId);
+            report = L"\n[" + completedAt +
+                     L"] REDIRECT_TO_CONSOLE";
+            if (reply.pid) {
+                report += L" · pid=" + std::to_wstring(*reply.pid);
             }
-            report += L"\n    " + reply.message +
-                      L"\n    窗口内终端已解除跟踪，可立即开始下一个任务。";
-        } else {
-            report = L"    " + std::wstring(reply.ok ? L"成功" : L"失败") +
-                     L" · code=" + reply.code;
-            if (reply.pid) report += L" · PID=" + std::to_wstring(*reply.pid);
             if (reply.taskId) {
-                report += L" · 任务 ID=" + std::to_wstring(*reply.taskId);
+                report += L" · task=" + std::to_wstring(*reply.taskId);
+            }
+        } else {
+            report = L"\n[" + completedAt +
+                     L"] WINDOW_CONSOLE_DONE · result=" +
+                     std::wstring(reply.ok ? L"ok" : L"failed") +
+                     L" · code=" + reply.code;
+            if (reply.pid) {
+                report += L" · pid=" + std::to_wstring(*reply.pid);
+            }
+            if (reply.taskId) {
+                report += L" · task=" + std::to_wstring(*reply.taskId);
             }
             if (reply.exitCode) {
-                report += L" · 退出码=" +
+                report += L" · exit=" +
                           std::to_wstring(*reply.exitCode);
             }
             if (!reply.privilege.empty()) {
-                report += L" · 权限=" + reply.privilege;
+                report += L" · privilege=" + reply.privilege;
             }
-            report += L"\n    " + reply.message + L"\n    STDIO 输出见右侧面板";
+            if (!reply.message.empty()) {
+                report += L"\n    message=" + reply.message;
+            }
         }
         if (runOutput_) {
             runOutput_->AppendPlainText(report);
