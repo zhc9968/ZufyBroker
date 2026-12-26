@@ -954,6 +954,11 @@ int RunConsoleBridge(const std::wstring& encodingText) {
         return 3;
     }
     SetConsoleTitleW(L"ZBroker Console");
+    SetConsoleCtrlHandler(
+        [](DWORD event) -> BOOL {
+            return event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT;
+        },
+        TRUE);
 
     HANDLE consoleInput = INVALID_HANDLE_VALUE;
     HANDLE consoleOutput = INVALID_HANDLE_VALUE;

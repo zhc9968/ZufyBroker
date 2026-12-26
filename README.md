@@ -85,8 +85,8 @@ Copy-Item .\tmp_fast\no-kill-时间戳\ZBroker.exe .\standby\ZBroker.exe
   恢复。挂起/恢复调用 ntdll 的 `NtSuspendProcess` / `NtResumeProcess`。
 - **长连接 STDIO 会话**：`run --interactive` 保持客户端进程存活，原始字节经
   Base64 帧双向中转 stdin/stdout/stderr；敏感参数只在 stdin 传输，不进入
-  命令行与审计。UI 右栏是单一可编辑终端：Enter 发送、↑/↓ 历史、Ctrl+U 清行、
-  Ctrl+D 结束输入；左栏是应用执行记录。
+  命令行与审计。UI 右栏上方是只读大容量滚动输出，下方是同一面板内的单行输入栏：
+  Enter 发送、↑/↓ 历史、Ctrl+U 清行、Ctrl+D 结束输入；左栏是应用执行记录。
 - **真实控制台任务**：API/CLI 独立支持 `--console=create`（新分配控制台）、
   `--console=attach:<PID>`（把 stdin/stdout/stderr 重定向到已有控制台）与
   `--console=create-attach`（分配新控制台并重定向）。标准/访客/TI 档通过
@@ -130,7 +130,7 @@ powershell -ExecutionPolicy Bypass -File tools\run_tests.ps1
 
 ## 版本与升级
 
-当前版本为 2.4.5，默认实例使用 `ZBroker.Service.v6` 管道和 protocol 6。
+当前版本为 2.4.6，默认实例使用 `ZBroker.Service.v6` 管道和 protocol 6。
 `--instance=standby` 使用 `ZBroker.Service.standby.v6`、独立单例、独立令牌
 和独立审计目录。
 它与 2.0.x 及更早版本的管道协议不兼容。升级前先从旧托盘菜单退出旧服务；

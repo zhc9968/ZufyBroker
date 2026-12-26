@@ -7,8 +7,8 @@
 namespace zb {
 namespace {
 
-constexpr std::size_t kMaxLines = 4000;
-constexpr std::size_t kMaxColumns = 12000;
+constexpr std::size_t kMaxLines = 100000;
+constexpr std::size_t kMaxColumns = 32768;
 
 int FirstParameter(const std::wstring& parameters, int fallback) {
     if (parameters.empty()) return fallback;

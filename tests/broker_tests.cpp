@@ -418,6 +418,16 @@ void TestTerminalBuffer() {
     terminal.Feed(L"C:\\work>");
     terminal.Feed(L"dir\r\nnext");
     CHECK(terminal.Text() == L"C:\\work>dir\nnext");
+
+    terminal.Reset();
+    std::wstring longScrollback;
+    for (int line = 0; line < 5000; ++line) {
+        longScrollback += L"line-" + std::to_wstring(line) + L"\n";
+    }
+    terminal.Feed(longScrollback);
+    const std::wstring retained = terminal.Text();
+    CHECK(retained.find(L"line-0\n") != std::wstring::npos);
+    CHECK(retained.find(L"line-4999\n") != std::wstring::npos);
 }
 
 void TestTerminalSelectionRemap() {

@@ -128,6 +128,10 @@ public:
 
 protected:
     void OnKeyDown(WPARAM key, LPARAM lParam) override {
+        if (IsReadOnly()) {
+            TextEdit::OnKeyDown(key, lParam);
+            return;
+        }
         if (key == VK_CONTROL || key == VK_SHIFT || key == VK_MENU ||
             key == VK_LWIN || key == VK_RWIN) {
             return;
@@ -288,6 +292,107 @@ private:
     bool syncing_ = false;
 };
 
+class TerminalInputBox final : public TextBox {
+public:
+    TerminalInputBox() {
+        FontSpec font;
+        font.familyName = L"Consolas";
+        font.size = 13.5f;
+        SetFont(font);
+        SetHeight(36.0f);
+        SetMaxLength(30000);
+        SetPlaceholder(
+            L"输入一行，Enter 发送；↑/↓ 历史；Ctrl+U 清行；Ctrl+D 结束输入");
+    }
+
+    void SetSubmitHandler(std::function<void(const std::wstring&)> handler) {
+        submitHandler_ = std::move(handler);
+    }
+
+    void SetEofHandler(std::function<void()> handler) {
+        eofHandler_ = std::move(handler);
+    }
+
+    void ClearDraft() { SetText(L""); }
+
+    void OnDragOver(DragEventArgs& e) override {
+        TextBox::OnDragOver(e);
+        if (e.effect != DROPEFFECT_NONE) e.effect = DROPEFFECT_COPY;
+    }
+
+    DWORD OnDrop(DragEventArgs& e) override {
+        const DWORD result = TextBox::OnDrop(e);
+        if (result == DROPEFFECT_NONE) return DROPEFFECT_NONE;
+        e.effect = DROPEFFECT_COPY;
+        return DROPEFFECT_COPY;
+    }
+
+protected:
+    void OnKeyDown(WPARAM key, LPARAM lParam) override {
+        const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (key == VK_RETURN && !shift) {
+            const std::wstring line = GetText();
+            if (submitHandler_) submitHandler_(line);
+            AddHistory(line);
+            SetText(L"");
+            return;
+        }
+        if (key == VK_UP && !shift && !ctrl) {
+            NavigateHistory(-1);
+            return;
+        }
+        if (key == VK_DOWN && !shift && !ctrl) {
+            NavigateHistory(1);
+            return;
+        }
+        if (ctrl && key == 'D') {
+            if (eofHandler_) eofHandler_();
+            return;
+        }
+        if (ctrl && key == 'U') {
+            SetText(L"");
+            return;
+        }
+        TextBox::OnKeyDown(key, lParam);
+    }
+
+private:
+    void AddHistory(std::wstring line) {
+        if (!line.empty() &&
+            (history_.empty() || history_.back() != line)) {
+            history_.push_back(std::move(line));
+            if (history_.size() > 200) history_.erase(history_.begin());
+        }
+        historyIndex_ = history_.size();
+        savedDraft_.clear();
+    }
+
+    void NavigateHistory(int direction) {
+        if (history_.empty()) return;
+        if (historyIndex_ == history_.size()) savedDraft_ = GetText();
+        if (direction < 0) {
+            if (historyIndex_ == 0) return;
+            --historyIndex_;
+        } else {
+            if (historyIndex_ + 1 < history_.size()) {
+                ++historyIndex_;
+            } else {
+                historyIndex_ = history_.size();
+                SetText(savedDraft_);
+                return;
+            }
+        }
+        SetText(history_[historyIndex_]);
+    }
+
+    std::wstring savedDraft_;
+    std::vector<std::wstring> history_;
+    std::size_t historyIndex_ = 0;
+    std::function<void(const std::wstring&)> submitHandler_;
+    std::function<void()> eofHandler_;
+};
+
 struct OutputChunk {
     bool stderrStream = false;
     std::vector<std::uint8_t> bytes;
@@ -304,8 +409,6 @@ struct RunUiState {
     std::shared_ptr<BrokerInteractiveSession> session;
     std::mutex ioMutex;
     std::vector<OutputChunk> output;
-    std::size_t outputBytes = 0;
-    bool outputTruncated = false;
     bool redirectPending = false;
 };
 
@@ -826,9 +929,16 @@ private:
         runIoOutput_ = terminal;
         runIoOutput_->SetFillWidth(true);
         runIoOutput_->SetFillHeight(true);
-        terminal->SetSubmitHandler(
+        runIoOutput_->SetReadOnly(true);
+        runIoOutput_->SetPlaceholder(
+            L"STDIO 输出（只读，可框选复制或拖入下方输入栏）");
+        rightColumn->AddChild(runIoOutput_);
+        auto input = std::make_shared<TerminalInputBox>();
+        runIoInput_ = input;
+        runIoInput_->SetFillWidth(true);
+        input->SetSubmitHandler(
             [this](const std::wstring& line) { SubmitUiLine(line); });
-        terminal->SetEofHandler([this] {
+        input->SetEofHandler([this] {
             if (runState_ && runState_->session &&
                 runState_->session->IsActive()) {
                 runState_->session->CloseInput();
@@ -837,12 +947,12 @@ private:
                 }
             }
         });
-        rightColumn->AddChild(runIoOutput_);
+        rightColumn->AddChild(runIoInput_);
         auto ioActions = std::make_shared<RowBox>();
         ioActions->SetSpacing(8.0f);
         ioActions->SetHeight(30.0f);
         runIoStatusLabel_ = std::make_shared<Label>(
-            L"直接在右侧终端末尾输入，Enter 发送；↑/↓ 历史；Ctrl+U 清行；Ctrl+D 结束输入");
+            L"在下方输入栏输入，Enter 发送；↑/↓ 历史；Ctrl+U 清行；Ctrl+D 结束输入");
         runIoStatusLabel_->SetFillWidth(true);
         runIoStatusLabel_->SetFontSize(11.5f);
         runIoStatusLabel_->SetTextOverflow(Label::TextOverflow::Ellipsis);
@@ -1067,11 +1177,10 @@ private:
         runState_ = state;
         runBusy_ = true;
         terminalBuffer_.Reset();
-        terminalConsumedEvents_ = 0;
-        terminalTruncNoticeShown_ = false;
         if (runIoOutput_) {
             runIoOutput_->ResetSession();
         }
+        if (runIoInput_) runIoInput_->ClearDraft();
         if (runIoStatusLabel_) {
             runIoStatusLabel_->SetText(L"正在建立交互 STDIO 会话…");
         }
@@ -1099,21 +1208,10 @@ private:
                     auto current = weakState.lock();
                     if (!current) return;
                     std::lock_guard<std::mutex> lock(current->ioMutex);
-                    constexpr std::size_t kLimit = 128 * 1024;
-                    if (current->outputBytes < kLimit) {
-                        const std::size_t room =
-                            kLimit - current->outputBytes;
-                        const std::size_t take =
-                            (std::min)(room, bytes.size());
-                        OutputChunk chunk;
-                        chunk.stderrStream = stderrStream;
-                        chunk.bytes.assign(bytes.begin(), bytes.begin() + take);
-                        current->output.push_back(std::move(chunk));
-                        current->outputBytes += take;
-                    }
-                    if (current->outputBytes >= kLimit) {
-                        current->outputTruncated = true;
-                    }
+                    OutputChunk chunk;
+                    chunk.stderrStream = stderrStream;
+                    chunk.bytes = bytes;
+                    current->output.push_back(std::move(chunk));
                 },
                 &error, directory)) {
             runState_.reset();
@@ -1128,6 +1226,7 @@ private:
             runIoStatusLabel_->SetText(
                 L"交互会话运行中 · 可在 STDIN 输入敏感参数");
         }
+        window_.FocusElement(runIoInput_.get());
         UpdateRunTaskButtons();
     }
 
@@ -1402,27 +1501,17 @@ private:
     void RenderInteractiveOutput(const RunUiState& state) {
         if (!runIoOutput_) return;
         std::vector<OutputChunk> pending;
-        bool truncated = false;
         {
             std::lock_guard<std::mutex> lock(
                 const_cast<RunUiState&>(state).ioMutex);
-            if (terminalConsumedEvents_ < state.output.size()) {
-                pending.assign(
-                    state.output.begin() +
-                        static_cast<std::ptrdiff_t>(terminalConsumedEvents_),
-                    state.output.end());
-                terminalConsumedEvents_ = state.output.size();
+            if (!state.output.empty()) {
+                pending.swap(
+                    const_cast<RunUiState&>(state).output);
             }
-            truncated = state.outputTruncated;
         }
         for (const auto& chunk : pending) {
             terminalBuffer_.Feed(
                 DecodeTextBytes(chunk.bytes, state.encoding));
-        }
-        if (truncated && !terminalTruncNoticeShown_) {
-            terminalBuffer_.Feed(
-                L"\n[STDIO 达到 128 KiB，后续内容未显示]\n");
-            terminalTruncNoticeShown_ = true;
         }
         runIoOutput_->SetTranscript(terminalBuffer_.Text());
     }
@@ -2169,10 +2258,9 @@ private:
     std::shared_ptr<TextEdit> runOutput_;
     std::shared_ptr<ComboBox> runEncoding_;
     std::shared_ptr<TerminalEdit> runIoOutput_;
+    std::shared_ptr<TerminalInputBox> runIoInput_;
     std::shared_ptr<Label> runIoStatusLabel_;
     TerminalBuffer terminalBuffer_;
-    std::size_t terminalConsumedEvents_ = 0;
-    bool terminalTruncNoticeShown_ = false;
     std::shared_ptr<RunUiState> runState_;
     std::vector<std::shared_ptr<NaturalConsoleUiState>>
         naturalConsoleTasks_;
