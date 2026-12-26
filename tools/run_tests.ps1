@@ -14,6 +14,8 @@ $sourceList = @(
     'tests\broker_tests.cpp',
     'src\Common.cpp',
     'src\ConsoleHost.cpp',
+    'src\McpServer.cpp',
+    'src\MiniJson.cpp',
     'src\Privilege.cpp',
     'src\Policy.cpp',
     'src\Protocol.cpp',

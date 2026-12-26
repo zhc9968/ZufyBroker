@@ -16,13 +16,14 @@ ZBroker 把管理员服务端、托盘管理界面和普通权限命令行客户
 
 | 项目 | 信息 |
 | --- | --- |
-| 当前版本 | 2.6.7 |
+| 当前版本 | 2.7.0 |
 | 通信协议 | protocol 8 |
 | 支持平台 | Windows 10 / 11 x64 |
 | 发布形态 | 单文件 `ZBroker.exe` |
 | 开发语言 | C++20 / MSVC |
 | 界面库 | ZufyUI 2.3.4（MIT） |
 | 使用文档 | [USAGE.md](USAGE.md) |
+| MCP 指南 | [MCP.md](MCP.md) |
 | 变更记录 | [CHANGELOG.md](CHANGELOG.md) |
 
 ## 目录
@@ -31,6 +32,7 @@ ZBroker 把管理员服务端、托盘管理界面和普通权限命令行客户
 - [核心功能](#核心功能)
 - [系统要求](#系统要求)
 - [快速开始](#快速开始)
+- [MCP 与 Agent 接入](#mcp-与-agent-接入)
 - [权限分层](#权限分层)
 - [运行模式](#运行模式)
 - [任务管理](#任务管理)
@@ -86,6 +88,9 @@ ZBroker 当前仅提供 Windows 本机能力，不提供网络监听服务、跨
   `--console=create-attach`，并有对应的运行中任务 STDIO 重定向能力。
 - **实时管理界面**：服务概览、运行命令、任务管理、安全设置四页；表格支持
   实时筛选、语义着色、完整 tooltip、右键复制和任务操作。
+- **MCP Server（Agent 工具协议）**：`ZBroker.exe mcp --stdio` 作为普通权限
+  MCP Server，兼容 modern `2026-07-28` 与 legacy `2025-11-25`，向 Agent
+  暴露 9 个受策略与审计约束的工具。
 - **隔离实例**：`--instance=<id>` 派生独立管道、单例互斥体、HKCU 令牌与
   审计文件，可用于备用版本无中断验证和并行运行。
 - **结构化审计**：记录时间、客户端 PID、完整镜像路径、命令、权限、目标、
@@ -166,6 +171,33 @@ powershell -ExecutionPolicy Bypass -File build.ps1 -NoKill
 
 CLI 向标准输出写单行 UTF-8 JSON，并用进程退出码表示命令级成功或失败。
 完整命令、参数和错误码见 [USAGE.md](USAGE.md)。
+
+## MCP 与 Agent 接入
+
+MCP（Model Context Protocol，模型上下文协议）是 Agent 宿主发现和调用外部工具
+的标准。ZBroker 内置一个标准输入输出（STDIO，Standard Input/Output）MCP
+Server，入口为：
+
+```powershell
+.\dist\ZBroker.exe mcp --stdio
+```
+
+这个 MCP Server 进程以**普通用户权限**运行，不自行提权；它只把 Agent 的工具
+调用转换为对 ZBroker 管理员服务的本机命名管道请求。真正的提权、策略检查、
+确认框和审计仍由已启动的 Broker 服务完成。
+
+首版暴露 9 个工具：
+
+- `zbroker_status`：检查服务
+- `zbroker_run`：显式选择 `admin/standard/guest/trustedinstaller` 运行命令
+- `zbroker_list_tasks`、`zbroker_task_status`、`zbroker_wait_task`：查询/等待任务
+- `zbroker_terminate_task`、`zbroker_suspend_task`、`zbroker_resume_task`：管理任务
+- `zbroker_kill_process`：按 PID 结束进程
+
+MCP 配置示例（Claude Desktop / Cursor / VS Code / Codex）见
+[MCP.md](MCP.md)。所有工具都保留 Broker 的调用者策略、用户确认和审计；
+`zbroker_run` 强制显式权限层，不隐式添加 shell，也不把 `admin` 设为默认值。
+当前版本尚未实现 MCP 进度通知、事件订阅、resources/prompts 和 HTTP 传输。
 
 ## 权限分层
 
@@ -291,6 +323,7 @@ Copy-Item .\tmp_fast\no-kill-<时间戳>\ZBroker.exe .\standby\ZBroker.exe
 - `kill`：按 PID 结束单个进程，拒绝 PID 0、PID 4 和服务自身。
 - `tasks` / `terminate-task`：列出、查询、等待、终止、挂起和恢复任务。
 - `shutdown-instance` / `restart-instance`：优雅停止或重启当前实例。
+- `mcp [--stdio]`：作为 MCP Server 向 Agent 暴露 ZBroker 工具。
 - `help`、`version`：帮助与版本信息。
 
 ### C++ 客户端
@@ -361,7 +394,7 @@ powershell -ExecutionPolicy Bypass -File tools\run_tests.ps1
 测试脚本以 `/W4 /WX`、C++20 和 x64 编译测试程序，覆盖协议往返与畸形帧、
 CLI 解析、Windows 参数引用、JSON 转义、并发审计、管道安全描述符、隔离实例、
 权限层、长命令与停止、任务列表/等待/挂起/恢复、交互式 STDIO 与 decoder 等。
-最近一次 Release 构建后测试结果为 `421 passed, 0 failed`。
+最近一次 Release 构建后测试结果为 `478 passed, 0 failed`。
 
 ## 项目结构
 
@@ -379,6 +412,7 @@ ZBroker/
 ├─ build.ps1                # Release/Debug 构建入口
 ├─ ZBroker.vcxproj          # MSVC x64 C++20 项目
 ├─ USAGE.md                 # 完整 CLI、界面、策略与错误码文档
+├─ MCP.md                   # MCP 术语、Agent 配置、工具协议与边界
 ├─ CHANGELOG.md             # 版本变更
 ├─ AGENTS.md                # 本仓库开发约束与验证门禁
 ├─ README.md                # 中文项目首页

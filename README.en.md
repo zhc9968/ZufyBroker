@@ -19,13 +19,14 @@ requests over a local named pipe with structured auditing.
 
 | Item | Value |
 | --- | --- |
-| Current version | 2.6.7 |
+| Current version | 2.7.0 |
 | Protocol | protocol 8 |
 | Platform | Windows 10 / 11 x64 |
 | Distribution | Single `ZBroker.exe` |
 | Language | C++20 / MSVC |
 | UI | ZufyUI 2.3.4 (MIT) |
 | Detailed usage (Chinese) | [USAGE.md](USAGE.md) |
+| MCP guide (Chinese) | [MCP.md](MCP.md) |
 | Changelog (Chinese) | [CHANGELOG.md](CHANGELOG.md) |
 
 ## What ZBroker Does
@@ -50,6 +51,9 @@ requests over a local named pipe with structured auditing.
 - **Rich local UI**: service overview, command runner, task manager, and
   security settings with live filters, semantic colors, tooltips, and context
   menus.
+- **MCP server for agents**: `ZBroker.exe mcp --stdio` exposes nine
+  policy-controlled and audited tools to MCP hosts. It supports both modern
+  `2026-07-28` and legacy `2025-11-25` protocol eras.
 
 ZBroker is local to one Windows machine. It does not expose an HTTP/REST/gRPC
 listener, cross-user broker, or remote-host execution interface.
@@ -120,6 +124,30 @@ Omitting `--as` keeps legacy behavior and uses `admin`. Prefer explicit
 
 The CLI writes one line of UTF-8 JSON to standard output and uses the process
 exit code for command-level success or failure.
+
+## MCP for Agents
+
+MCP (Model Context Protocol) is a standard that lets agent hosts discover and
+invoke external tools. ZBroker includes an STDIO MCP server:
+
+```powershell
+.\dist\ZBroker.exe mcp --stdio
+```
+
+The MCP process runs with normal user privileges. It forwards tool calls over
+the authenticated local named pipe to the already-running ZBroker service;
+that service still enforces policy, user confirmations, same-path/token
+authentication, and audit logging.
+
+Initial tools: `zbroker_status`, `zbroker_run`, `zbroker_list_tasks`,
+`zbroker_task_status`, `zbroker_wait_task`, `zbroker_terminate_task`,
+`zbroker_suspend_task`, `zbroker_resume_task`, and `zbroker_kill_process`.
+`zbroker_run` requires an explicit privilege tier, adds no implicit shell, and
+does not default to `admin`.
+
+See [MCP.md](MCP.md) for terminology, client configuration examples, tool
+schemas, and security notes. MCP progress notifications, event subscriptions,
+resources/prompts, and Streamable HTTP are not implemented yet.
 
 ## Privilege Tiers
 
@@ -219,6 +247,7 @@ The public C++ client API is in [`src/BrokerClient.h`](src/BrokerClient.h):
 - `ShutdownServiceViaBroker`
 - `BrokerInteractiveSession` (`Start`, `SendInput`, `CloseInput`,
   `RedirectToConsole`, `Wait`, `Result`)
+- CLI MCP entry point: `ZBroker.exe mcp --stdio`
 
 There is no public HTTP/REST/gRPC API. Clients use local named pipes with
 protocol 8. The server accepts only clients at the same full executable path
@@ -269,7 +298,7 @@ powershell -ExecutionPolicy Bypass -File tools\run_tests.ps1
 `build.ps1` creates `dist\ZBroker.exe`. `-NoKill` avoids stopping running
 instances and `-SkipTests` builds without running tests. The test script uses
 `/W4 /WX`, C++20, and x64. The latest Release build completed with
-`421 passed, 0 failed`.
+`478 passed, 0 failed`.
 
 ## Repository Layout
 
@@ -283,6 +312,7 @@ ZBroker.vcxproj        MSVC x64 C++20 project
 USAGE.md               Detailed CLI/UI/policy/error documentation (Chinese)
 CHANGELOG.md           Version history (Chinese)
 AGENTS.md              Engineering constraints and validation gates (Chinese)
+MCP.md                 MCP terminology, client setup, tools, and boundaries
 README.md              Chinese project homepage
 README.en.md           English project homepage
 ```

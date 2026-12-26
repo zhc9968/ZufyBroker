@@ -4,6 +4,8 @@
 #include "src/Cli.h"
 #include "src/Common.h"
 #include "src/ConsoleHost.h"
+#include "src/McpServer.h"
+#include "src/MiniJson.h"
 #include "src/Policy.h"
 #include "src/Protocol.h"
 #include "src/Security.h"
@@ -274,6 +276,15 @@ void TestCommandLineParser() {
     CHECK(parsed.action == Action::Shutdown);
     CHECK(ParseCommandLine({L"restart"}, &parsed, &error));
     CHECK(parsed.action == Action::Restart);
+    CHECK(ParseCommandLine({L"mcp"}, &parsed, &error));
+    CHECK(parsed.action == Action::Mcp);
+    CHECK(ParseCommandLine({L"mcp", L"--stdio"}, &parsed, &error));
+    CHECK(parsed.action == Action::Mcp);
+    CHECK(!ParseCommandLine({L"mcp", L"--http"}, &parsed, &error));
+    CHECK(ParseCommandLine({L"--instance=standby", L"mcp", L"--stdio"},
+                           &parsed, &error));
+    CHECK(parsed.action == Action::Mcp &&
+          parsed.instanceId == L"standby");
 
     CHECK(ParseCommandLine(
         {L"run", L"--", L"cmd.exe /d /c echo hello world"}, &parsed, &error));
@@ -476,6 +487,169 @@ void TestTextUtilities() {
         CHECK(IsValidSecurityDescriptor(descriptor) != FALSE);
         LocalFree(descriptor);
     }
+}
+
+void TestMiniJson() {
+    using namespace zb;
+    const std::wstring input = LR"JSON({"a":true,"b":-12.5e2,"c":"line\n\u4e2d\ud83d\ude00","d":[null,false]})JSON";
+    json::Value parsed;
+    std::wstring error;
+    CHECK(json::Parse(input, &parsed, &error));
+    CHECK(parsed.IsObject());
+    const json::Value* a = parsed.Find(L"a");
+    const json::Value* b = parsed.Find(L"b");
+    const json::Value* c = parsed.Find(L"c");
+    const json::Value* d = parsed.Find(L"d");
+    CHECK(a && a->IsBool() && a->boolean);
+    CHECK(b && b->IsNumber() && b->scalar == L"-12.5e2");
+    CHECK(c && c->IsString() &&
+          c->scalar == std::wstring(L"line\n\u4e2d") + L"\U0001F600");
+    CHECK(d && d->IsArray() && d->array.size() == 2 &&
+          d->array[0].IsNull() && d->array[1].IsBool() &&
+          !d->array[1].boolean);
+    const std::wstring serialized = json::Stringify(parsed);
+    json::Value roundTrip;
+    CHECK(json::Parse(serialized, &roundTrip, &error));
+    CHECK(json::Stringify(roundTrip) == serialized);
+
+    std::uint64_t number = 0;
+    CHECK(json::TryUnsignedInteger(json::Value::MakeNumber(L"18446744073709551615"),
+                                   &number));
+    CHECK(number == 18446744073709551615ull);
+    number = 0;
+    CHECK(json::TryUnsignedInteger(json::Value::MakeString(L"42"), &number));
+    CHECK(number == 42);
+    CHECK(!json::TryUnsignedInteger(json::Value::MakeNumber(L"-1"), &number));
+    CHECK(!json::TryUnsignedInteger(json::Value::MakeNumber(L"1.5"), &number));
+
+    json::Value rejected;
+    for (const std::wstring invalid :
+         {LR"JSON({"a":01})JSON", LR"JSON({"a":1,})JSON",
+          LR"JSON({"a":1,"a":2})JSON", LR"JSON([1,])JSON",
+          LR"JSON({"a":"\x"})JSON", LR"JSON({"a":1} trailing)JSON",
+          LR"JSON({"a":"\ud800"})JSON"}) {
+        CHECK(!json::Parse(invalid, &rejected, &error));
+    }
+}
+
+void TestMcpSession() {
+    using namespace zb;
+    int calls = 0;
+    McpSession session([&](const std::wstring& name,
+                           const json::Value& arguments) {
+        ++calls;
+        McpToolOutcome outcome;
+        const json::Value* value = arguments.Find(L"value");
+        outcome.text = L"stub:" + name +
+                       (value && value->IsString()
+                            ? L":" + value->scalar
+                            : L"");
+        outcome.hasStructured = true;
+        outcome.structured = json::Value::MakeObject();
+        outcome.structured.Set(
+            L"name", json::Value::MakeString(name));
+        return outcome;
+    });
+
+    auto parseResponse = [](const std::wstring& line,
+                            json::Value* value) {
+        std::wstring parseError;
+        return !line.empty() &&
+               json::Parse(line, value, &parseError);
+    };
+
+    json::Value response;
+    CHECK(parseResponse(
+        session.HandleLine(
+            LR"JSON({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}})JSON"),
+        &response));
+    const json::Value* result = response.Find(L"result");
+    CHECK(result && result->Find(L"protocolVersion") &&
+          result->Find(L"protocolVersion")->scalar == L"2025-11-25");
+    CHECK(result && result->Find(L"capabilities") &&
+          result->Find(L"capabilities")->Find(L"tools"));
+    CHECK(result && !result->Find(L"resultType"));
+
+    CHECK(session.HandleLine(
+              LR"JSON({"jsonrpc":"2.0","method":"notifications/initialized"})JSON")
+              .empty());
+    CHECK(parseResponse(
+        session.HandleLine(
+            LR"JSON({"jsonrpc":"2.0","id":"list-1","method":"tools/list","params":{}})JSON"),
+        &response));
+    result = response.Find(L"result");
+    CHECK(result && result->Find(L"tools") &&
+          result->Find(L"tools")->IsArray() &&
+          result->Find(L"tools")->array.size() == 9);
+    CHECK(!result->Find(L"resultType"));
+
+    CHECK(parseResponse(
+        session.HandleLine(
+            LR"JSON({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"zbroker_status","arguments":{"value":"x"}}})JSON"),
+        &response));
+    result = response.Find(L"result");
+    CHECK(calls == 1);
+    CHECK(result && result->Find(L"isError") &&
+          !result->Find(L"isError")->boolean);
+    CHECK(result && result->Find(L"structuredContent") &&
+          result->Find(L"structuredContent")->Find(L"name")->scalar ==
+              L"zbroker_status");
+    CHECK(!result->Find(L"resultType"));
+
+    CHECK(parseResponse(
+        session.HandleLine(
+            LR"JSON({"jsonrpc":"2.0","id":3,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}})JSON"),
+        &response));
+    result = response.Find(L"result");
+    CHECK(result && result->Find(L"resultType") &&
+          result->Find(L"resultType")->scalar == L"complete");
+    CHECK(result && result->Find(L"supportedVersions") &&
+          result->Find(L"supportedVersions")->array.size() == 1 &&
+          result->Find(L"supportedVersions")->array[0].scalar ==
+              L"2026-07-28");
+
+    CHECK(parseResponse(
+        session.HandleLine(
+            LR"JSON({"jsonrpc":"2.0","id":4,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}})JSON"),
+        &response));
+    result = response.Find(L"result");
+    CHECK(result && result->Find(L"resultType") &&
+          result->Find(L"resultType")->scalar == L"complete");
+    CHECK(result && result->Find(L"ttlMs") &&
+          result->Find(L"cacheScope") &&
+          result->Find(L"cacheScope")->scalar == L"public");
+
+    CHECK(parseResponse(
+        session.HandleLine(
+            LR"JSON({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"zbroker_status","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}})JSON"),
+        &response));
+    result = response.Find(L"result");
+    CHECK(calls == 2);
+    CHECK(result && result->Find(L"resultType") &&
+          result->Find(L"resultType")->scalar == L"complete");
+    CHECK(result && result->Find(L"isError") &&
+          !result->Find(L"isError")->boolean);
+
+    CHECK(parseResponse(
+        session.HandleLine(
+            LR"JSON({"jsonrpc":"2.0","id":6,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"1900-01-01","io.modelcontextprotocol/clientCapabilities":{}}}})JSON"),
+        &response));
+    const json::Value* error = response.Find(L"error");
+    CHECK(error && error->Find(L"code") &&
+          error->Find(L"code")->scalar == L"-32022");
+
+    CHECK(parseResponse(
+        session.HandleLine(
+            LR"JSON({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"unknown","arguments":{}}})JSON"),
+        &response));
+    error = response.Find(L"error");
+    CHECK(error && error->Find(L"code") &&
+          error->Find(L"code")->scalar == L"-32602");
+
+    CHECK(parseResponse(session.HandleLine(L"{not json"), &response));
+    error = response.Find(L"error");
+    CHECK(error && error->Find(L"code") &&
+          error->Find(L"code")->scalar == L"-32700");
 }
 
 void TestTerminalBuffer() {
@@ -1488,6 +1662,8 @@ int wmain(int argc, wchar_t** argv) {
     TestReplyRejectsMalformedFields();
     TestCommandLineParser();
     TestTextUtilities();
+    TestMiniJson();
+    TestMcpSession();
     TestTerminalBuffer();
     TestTerminalSelectionRemap();
     TestConsoleHost();

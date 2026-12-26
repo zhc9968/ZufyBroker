@@ -249,6 +249,28 @@ $env:APP_SECRET | .\ZBroker.exe run --interactive --as=standard `
   由 `RunInteractive` 审计中的 `任务 #ID 退出码` 驱动窗口“应用执行记录”补报
   `WINDOW_CONSOLE_DONE`，审计表始终可见。
 
+### `mcp`
+
+```powershell
+.\ZBroker.exe mcp
+.\ZBroker.exe mcp --stdio
+```
+
+作为 MCP（Model Context Protocol，模型上下文协议）Server 通过标准输入输出
+（STDIO）与 Agent 宿主通信。MCP 进程以普通权限运行，只把工具调用转换为对当前
+实例 Broker 的认证管道请求；真正的提权、策略、确认框和审计仍由已启动的管理员
+服务完成。
+
+支持 modern `2026-07-28`（`server/discover` + 每请求 `_meta`）与 legacy
+`2025-11-25`（`initialize` 握手）两代协议。首版提供 `zbroker_status`、
+`zbroker_run`、`zbroker_list_tasks`、`zbroker_task_status`、
+`zbroker_wait_task`、`zbroker_terminate_task`、`zbroker_suspend_task`、
+`zbroker_resume_task`、`zbroker_kill_process` 九个工具。
+
+`zbroker_run` 强制显式指定 `admin/standard/guest/trustedinstaller`，不隐式添加
+shell，也不默认使用管理员。完整术语、Claude Desktop / Cursor / VS Code /
+Codex 配置和工具参数见 [MCP.md](MCP.md)。
+
 ### `help` / `version`
 
 ```powershell
@@ -422,7 +444,7 @@ PID 与审计日志确认状态。
 ### 管理员服务未运行
 
 先运行 `ZBroker.exe ensure`。若已有旧版托盘服务，请先从旧托盘退出；
-2.6.7 使用独立管道与 protocol 8，并会轮换当前实例自己的 HKCU 令牌。
+2.7.0 使用独立管道与 protocol 8，并会轮换当前实例自己的 HKCU 令牌。
 
 ### 认证失败 / 客户端未获授权
 

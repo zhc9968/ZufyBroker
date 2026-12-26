@@ -168,6 +168,16 @@ bool ParseCommandLine(const std::vector<std::wstring>& arguments,
         }
         return true;
     }
+    if (EqualsIgnoreCase(verb, L"mcp")) {
+        if (tokens.size() == 1 ||
+            (tokens.size() == 2 &&
+             EqualsIgnoreCase(tokens[1], L"--stdio"))) {
+            parsed->action = Action::Mcp;
+            return true;
+        }
+        if (error) *error = L"用法：ZBroker.exe mcp [--stdio]";
+        return false;
+    }
     if (EqualsIgnoreCase(verb, L"help") ||
         EqualsIgnoreCase(verb, L"--help") ||
         EqualsIgnoreCase(verb, L"-help") ||
@@ -528,6 +538,8 @@ std::wstring UsageText() {
         L"  ZBroker.exe help | /help | /? | -help | /h | -h | --help\n"
         L"  ZBroker.exe shutdown-instance            停止当前实例\n"
         L"  ZBroker.exe restart-instance             停止后重新确保实例运行\n"
+        L"  ZBroker.exe mcp [--stdio]               作为 MCP server 通过 STDIO 服务 Agent\n"
+        L"      modern 2026-07-28 + legacy 2025-11-25；工具经认证 Broker 执行并审计\n"
         L"\n"
         L"二、任务管理\n"
         L"  ZBroker.exe tasks list\n"
@@ -593,7 +605,7 @@ std::wstring UsageText() {
 }
 
 std::wstring VersionText() {
-    return L"ZBroker 2.6.7 (protocol 8, live table filters)";
+    return L"ZBroker 2.7.0 (protocol 8, MCP 2026-07-28 + 2025-11-25)";
 }
 
 }  // namespace zb

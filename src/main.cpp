@@ -4,6 +4,7 @@
 #include "Cli.h"
 #include "Common.h"
 #include "ConsoleHost.h"
+#include "McpServer.h"
 #include "Protocol.h"
 
 #include <shellapi.h>
@@ -239,6 +240,8 @@ int wmain(int argc, wchar_t** argv) {
         case Action::Serve:
             return RunService(parsed.hideServiceConsole ||
                               arguments.empty());
+        case Action::Mcp:
+            return RunMcpStdioServer();
         case Action::Ping:
         case Action::Ensure: {
             Reply reply;

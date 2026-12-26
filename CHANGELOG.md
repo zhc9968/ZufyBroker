@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.7.0
+
+- 新增 `ZBroker.exe mcp [--stdio]`：单 EXE 内置 MCP（Model Context Protocol）
+  Server，通过 STDIO 逐行 JSON-RPC 2.0 为 Agent 宿主提供工具。MCP 进程以普通
+  权限运行，只代理到已认证的 Broker 命名管道，不自行提权、不绕过策略/确认/审计。
+- MCP Server 为 dual-era（双代兼容）：同时支持 modern `2026-07-28`
+  （`server/discover`、每请求 `_meta`、`resultType`、`ttlMs`/`cacheScope`）
+  与 legacy `2025-11-25` 及更早常用版本的 `initialize` 握手。
+- 首版暴露 9 个工具：`zbroker_status`、`zbroker_run`、
+  `zbroker_list_tasks`、`zbroker_task_status`、`zbroker_wait_task`、
+  `zbroker_terminate_task`、`zbroker_suspend_task`、`zbroker_resume_task`、
+  `zbroker_kill_process`；每个工具带 JSON Schema、标题、说明与
+  `readOnlyHint/destructiveHint/idempotentHint/openWorldHint` 注解。
+- `zbroker_run` 强制显式权限层，不隐式套 shell，不把 `admin` 作为默认值；
+  支持有界 capture、自然启动类、真实控制台与工作目录，返回结构化结果。
+- 新增独立 `MiniJson`（严格 UTF-8 JSON 解析/序列化、Unicode 代理对、数字/对象
+  校验）和 MCP 会话测试；测试总数提升到 478。新增中文 [MCP.md](MCP.md)：
+  解释 MCP/Host/Client/Server/STDIO/JSON-RPC/Tool/`_meta`/modern/legacy 等术语，
+  并给出 Claude Desktop、Cursor、VS Code、Codex 的配置样例和安全边界。
+- 当前 MCP 首版不含 resources/prompts、`progressToken` 进度通知、
+  `subscriptions/listen` 事件订阅或 Streamable HTTP；事件订阅 API 为下一优先级。
+
 ## 2.6.7
 
 - 重写中英文仓库首页 README，补充项目定位、核心功能、系统要求、快速开始、

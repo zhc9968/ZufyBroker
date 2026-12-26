@@ -22,6 +22,7 @@ enum class Action {
     Shutdown,
     Restart,
     Run,
+    Mcp,
 };
 
 struct ParsedCommand {

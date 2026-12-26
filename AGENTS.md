@@ -43,6 +43,11 @@
 15. UI 使用 `third_party/ZufyUI` 的正式提交快照。更新时必须记录上游版本和
    commit，先确认上游工作区已提交且干净，再整份复制公共头；不得复制未提交
    文件、构建缓存、Demo 产物或 `temp/`。
+16. `mcp [--stdio]` 必须作为普通权限 MCP Server 运行，只通过已认证命名管道
+    调用当前实例 Broker，不得在 MCP 进程内提权或绕过策略/确认/审计。STDIO
+    的 stdout 只能写合法 JSON-RPC/MCP 消息，日志只能写 stderr；同时兼容
+    modern `2026-07-28` 与 legacy `2025-11-25`。`zbroker_run` 必须要求显式
+    权限层，不得隐式添加 shell，不得默认使用 `admin`。
 
 ## TableView 列模型
 
