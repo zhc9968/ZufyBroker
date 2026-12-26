@@ -104,6 +104,282 @@ bool SameTaskSnapshots(const std::vector<TaskSnapshot>& left,
     return true;
 }
 
+std::wstring TaskStateText(const TaskSnapshot& task) {
+    if (task.completed) return task.success ? L"已完成" : L"失败";
+    return task.suspended ? L"已挂起" : L"运行中";
+}
+
+std::wstring TaskColumnName(int column) {
+    switch (column) {
+        case 0: return L"任务 ID";
+        case 1: return L"PID";
+        case 2: return L"状态";
+        case 3: return L"权限";
+        case 4: return L"命令";
+        case 5: return L"调用者";
+        case 6: return L"开始 / 结束";
+        default: return L"单元格";
+    }
+}
+
+std::wstring TaskCellText(const TaskSnapshot& task, int column) {
+    const TaskInfo& info = task.info;
+    switch (column) {
+        case 0: return L"#" + std::to_wstring(info.id);
+        case 1: return std::to_wstring(info.pid);
+        case 2: return TaskStateText(task);
+        case 3: return info.privilege;
+        case 4: return info.command;
+        case 5: return info.callerImage;
+        case 6: return task.completed ? task.finishedAt : info.startedAt;
+        default: return {};
+    }
+}
+
+std::wstring TaskCellTooltipText(const TaskSnapshot& task, int column) {
+    const TaskInfo& info = task.info;
+    switch (column) {
+        case 0:
+            return L"任务 ID：#" + std::to_wstring(info.id) +
+                   L"\r\nPID：" + std::to_wstring(info.pid) +
+                   L"\r\n状态：" + TaskStateText(task) +
+                   L"\r\n权限：" + info.privilege;
+        case 1:
+            return L"PID：" + std::to_wstring(info.pid) +
+                   L"\r\n任务 ID：#" + std::to_wstring(info.id) +
+                   L"\r\n权限：" + info.privilege +
+                   L"\r\n调用者：" +
+                   (info.callerImage.empty() ? L"—" : info.callerImage);
+        case 2: {
+            std::wstring text = L"状态：" + TaskStateText(task);
+            text += L"\r\n结果代码：" +
+                    (task.code.empty() ? std::wstring(L"—") : task.code);
+            text += L"\r\n结果信息：" +
+                    (task.message.empty() ? std::wstring(L"—") : task.message);
+            if (task.completed) {
+                text += L"\r\n退出码：" + std::to_wstring(task.exitCode);
+            }
+            return text;
+        }
+        case 3:
+            return L"权限层：" + info.privilege +
+                   L"\r\n任务 ID：#" + std::to_wstring(info.id);
+        case 4:
+            return L"完整命令行：" +
+                   (info.command.empty() ? std::wstring(L"—") : info.command) +
+                   L"\r\n工作目录：" +
+                   (info.workingDirectory.empty()
+                        ? std::wstring(L"—")
+                        : info.workingDirectory);
+        case 5:
+            return L"调用者镜像：" +
+                   (info.callerImage.empty() ? std::wstring(L"—")
+                                             : info.callerImage) +
+                   L"\r\n来源：" +
+                   (info.uiOrigin ? L"ZBroker 窗口" : L"外部进程");
+        case 6:
+            return L"开始时间：" + info.startedAt +
+                   L"\r\n结束时间：" +
+                   (task.completed ? task.finishedAt : L"（尚未结束）");
+        default:
+            return {};
+    }
+}
+
+std::wstring TaskRowCopyText(const TaskSnapshot& task) {
+    std::wstring row;
+    for (int column = 0; column < 7; ++column) {
+        if (column) row.push_back(L'\t');
+        row += SanitizeOneLine(TaskCellText(task, column));
+    }
+    return row;
+}
+
+std::wstring TaskDetailText(const TaskSnapshot& task) {
+    const TaskInfo& info = task.info;
+    std::wstring detail;
+    detail += L"任务 ID：#" + std::to_wstring(info.id);
+    detail += L"\r\nPID：" + std::to_wstring(info.pid);
+    detail += L"\r\n状态：" + TaskStateText(task);
+    detail += L"\r\n权限：" + info.privilege;
+    detail += L"\r\n调用者：" +
+              (info.callerImage.empty() ? std::wstring(L"—")
+                                        : info.callerImage);
+    detail += L"\r\n来源：" +
+              (info.uiOrigin ? std::wstring(L"ZBroker 窗口")
+                             : std::wstring(L"外部进程"));
+    detail += L"\r\n开始时间：" + info.startedAt;
+    detail += L"\r\n结束时间：" +
+              (task.completed ? task.finishedAt : L"（尚未结束）");
+    if (task.completed) {
+        detail += L"\r\n退出码：" + std::to_wstring(task.exitCode);
+    }
+    detail += L"\r\n结果代码：" +
+              (task.code.empty() ? std::wstring(L"—") : task.code);
+    detail += L"\r\n结果信息：" +
+              (task.message.empty() ? std::wstring(L"—") : task.message);
+    detail += L"\r\n命令行：" +
+              (info.command.empty() ? std::wstring(L"—") : info.command);
+    detail += L"\r\n工作目录：" +
+              (info.workingDirectory.empty()
+                   ? std::wstring(L"—")
+                   : info.workingDirectory);
+    return detail;
+}
+
+std::wstring AuditOutcomeText(AuditOutcome outcome) {
+    switch (outcome) {
+        case AuditOutcome::Info: return L"信息";
+        case AuditOutcome::Success: return L"成功";
+        case AuditOutcome::Denied: return L"拒绝";
+        case AuditOutcome::Failure: return L"失败";
+        default: return L"未知";
+    }
+}
+
+std::wstring AuditColumnName(int column) {
+    switch (column) {
+        case 0: return L"时间";
+        case 1: return L"客户端进程";
+        case 2: return L"命令";
+        case 3: return L"目标";
+        case 4: return L"结果";
+        default: return L"单元格";
+    }
+}
+
+std::wstring AuditCellText(const AuditEvent& event, int column) {
+    switch (column) {
+        case 0: return event.time;
+        case 1: {
+            const std::wstring image =
+                event.clientImage.empty() ? L"未知镜像"
+                                          : FileNameOf(event.clientImage);
+            return L"PID " + std::to_wstring(event.clientPid) + L" · " +
+                   image;
+        }
+        case 2:
+            return event.privilege.empty()
+                       ? event.command
+                       : event.command + L" · " + event.privilege;
+        case 3: return event.target.empty() ? L"—" : event.target;
+        case 4: return event.result.empty() ? L"—" : event.result;
+        default: return {};
+    }
+}
+
+std::wstring AuditCellTooltipText(const AuditEvent& event, int column) {
+    switch (column) {
+        case 0:
+            return L"时间：" + event.time +
+                   L"\r\n序号：#" + std::to_wstring(event.sequence);
+        case 1:
+            return L"客户端 PID：" + std::to_wstring(event.clientPid) +
+                   L"\r\n客户端镜像：" +
+                   (event.clientImage.empty() ? std::wstring(L"—")
+                                              : event.clientImage) +
+                   L"\r\n调用者镜像：" +
+                   (event.callerImage.empty() ? std::wstring(L"—")
+                                              : event.callerImage);
+        case 2:
+            return L"命令：" +
+                   (event.command.empty() ? std::wstring(L"—")
+                                          : event.command) +
+                   L"\r\n权限：" +
+                   (event.privilege.empty() ? std::wstring(L"—")
+                                            : event.privilege);
+        case 3:
+            return L"目标：" +
+                   (event.target.empty() ? std::wstring(L"—")
+                                         : event.target);
+        case 4:
+            return L"结果分类：" + AuditOutcomeText(event.outcome) +
+                   L"\r\n结果详情：" +
+                   (event.result.empty() ? std::wstring(L"—")
+                                         : event.result);
+        default:
+            return {};
+    }
+}
+
+std::wstring AuditRowCopyText(const AuditEvent& event) {
+    std::wstring row;
+    for (int column = 0; column < 5; ++column) {
+        if (column) row.push_back(L'\t');
+        row += SanitizeOneLine(AuditCellText(event, column));
+    }
+    return row;
+}
+
+std::wstring AuditDetailText(const AuditEvent& event) {
+    std::wstring detail;
+    detail += L"序号：#" + std::to_wstring(event.sequence);
+    detail += L"\r\n时间：" + event.time;
+    detail += L"\r\n客户端 PID：" + std::to_wstring(event.clientPid);
+    detail += L"\r\n客户端镜像：" +
+              (event.clientImage.empty() ? std::wstring(L"—")
+                                         : event.clientImage);
+    detail += L"\r\n调用者镜像：" +
+              (event.callerImage.empty() ? std::wstring(L"—")
+                                         : event.callerImage);
+    detail += L"\r\n命令：" +
+              (event.command.empty() ? std::wstring(L"—") : event.command);
+    detail += L"\r\n权限：" +
+              (event.privilege.empty() ? std::wstring(L"—")
+                                       : event.privilege);
+    detail += L"\r\n目标：" +
+              (event.target.empty() ? std::wstring(L"—") : event.target);
+    detail += L"\r\n结果分类：" + AuditOutcomeText(event.outcome);
+    detail += L"\r\n结果详情：" +
+              (event.result.empty() ? std::wstring(L"—") : event.result);
+    return detail;
+}
+
+bool CopyTextToClipboard(HWND owner, const std::wstring& text,
+                         std::wstring* error) {
+    DWORD lastError = ERROR_GEN_FAILURE;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (OpenClipboard(owner)) {
+            DWORD failure = ERROR_SUCCESS;
+            bool copied = false;
+            if (!EmptyClipboard()) {
+                failure = GetLastError();
+            } else {
+                const SIZE_T bytes =
+                    (text.size() + 1u) * sizeof(wchar_t);
+                HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+                if (!memory) {
+                    failure = GetLastError();
+                } else {
+                    void* destination = GlobalLock(memory);
+                    if (!destination) {
+                        failure = GetLastError();
+                        GlobalFree(memory);
+                    } else {
+                        std::memcpy(destination, text.c_str(), bytes);
+                        GlobalUnlock(memory);
+                        if (SetClipboardData(CF_UNICODETEXT, memory)) {
+                            copied = true;
+                        } else {
+                            failure = GetLastError();
+                            GlobalFree(memory);
+                        }
+                    }
+                }
+            }
+            CloseClipboard();
+            if (copied) return true;
+            if (failure == ERROR_SUCCESS) failure = ERROR_GEN_FAILURE;
+            if (error) *error = FormatWin32Error(failure);
+            return false;
+        }
+        lastError = GetLastError();
+        if (attempt + 1 < 5) Sleep(10);
+    }
+    if (error) *error = FormatWin32Error(lastError);
+    return false;
+}
+
 std::wstring CurrentDirectory() {
     std::vector<wchar_t> buffer(512);
     for (;;) {
@@ -797,6 +1073,7 @@ private:
         hintLabel->SetTextOverflow(Label::TextOverflow::Ellipsis);
         column->AddChild(hintLabel);
         card->SetContent(column);
+        card->SetToolTip(title + L"\r\n" + hint);
         return card;
     }
 
@@ -809,11 +1086,15 @@ private:
         tabs_->SetFillWidth(true);
         tabs_->SetFillHeight(true);
 
-        auto page = std::make_shared<ColumnBox>();
+        auto page = std::make_shared<Page>();
         page->SetFillWidth(true);
         page->SetFillHeight(true);
-        page->SetSpacing(14.0f);
-        page->SetMargin(Thickness(12.0f, 10.0f, 12.0f, 8.0f));
+        page->SetPadding(16.0f);
+        auto body = std::make_shared<ColumnBox>();
+        body->SetFillWidth(true);
+        body->SetFillHeight(true);
+        body->SetSpacing(14.0f);
+        page->SetLayout(body);
 
         auto heroCard = std::make_shared<Card>();
         heroCard->SetFillWidth(true);
@@ -854,19 +1135,29 @@ private:
         statusBadge_->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD);
         hero->AddChild(statusBadge_);
         heroCard->SetContent(hero);
-        page->AddChild(heroCard);
+        body->AddChild(heroCard);
 
         auto metrics = std::make_shared<RowBox>();
         metrics->SetSpacing(12.0f);
-        metrics->AddChild(MakeMetricCard(L"服务进程", &pidValue_,
-                                         L"本机命名管道服务端"));
+        auto serviceCard = MakeMetricCard(
+            L"服务进程", &pidValue_,
+            L"本机命名管道服务端 · 点击卡片复制 PID");
+        serviceCard->SetClickEnabled(true);
+        serviceCard->SetToolTip(
+            L"点击复制服务进程 PID：" +
+            std::to_wstring(GetCurrentProcessId()) +
+            L"\r\n镜像：" + GetModulePath() +
+            L"\r\n管道：" + ActiveInstance().pipeName);
+        serviceCard->Clicked.connect(
+            [this] { CopyServicePidToClipboard(); });
+        metrics->AddChild(serviceCard);
         metrics->AddChild(MakeMetricCard(L"本次审计事件", &totalValue_,
                                          L"界面保留最近 250 条"));
         metrics->AddChild(MakeMetricCard(L"已放行 / 成功", &successValue_,
                                          L"通过认证并完成处理"));
         metrics->AddChild(MakeMetricCard(L"拒绝 / 失败", &problemsValue_,
                                          L"认证拒绝、策略拒绝或执行失败"));
-        page->AddChild(metrics);
+        body->AddChild(metrics);
 
         auto section = std::make_shared<RowBox>();
         section->SetSpacing(8.0f);
@@ -881,7 +1172,7 @@ private:
         summaryLabel_->SetFontSize(12.0f);
         summaryLabel_->SetTextOverflow(Label::TextOverflow::Ellipsis);
         section->AddChild(summaryLabel_);
-        page->AddChild(section);
+        body->AddChild(section);
 
         table_ = std::make_shared<TableView>();
         table_->SetFillWidth(true);
@@ -895,7 +1186,12 @@ private:
         table_->SetColumnWidth(3, 320.0f);
         table_->SetColumnWidth(4, 250.0f);
         table_->SetRowHeight(36.0f);
-        page->AddChild(table_);
+        table_->SetContextMenuEnabled(true);
+        table_->SetContextMenuFactory([this] {
+            return BuildAuditContextMenu(table_->GetContextRow(),
+                                         table_->GetContextColumn());
+        });
+        body->AddChild(table_);
 
         auto actions = std::make_shared<RowBox>();
         actions->SetSpacing(8.0f);
@@ -940,7 +1236,7 @@ private:
                         Argb(255, 143, 28, 18));
         exit->Clicked.connect([this] { RequestStop(); });
         actions->AddChild(exit);
-        page->AddChild(actions);
+        body->AddChild(actions);
 
         tabs_->AddTab(L"服务概览", page);
         tabs_->AddTab(L"运行命令", BuildRunPage());
@@ -1914,11 +2210,15 @@ private:
     }
 
     std::shared_ptr<UIElement> BuildTasksPage() {
-        auto page = std::make_shared<ColumnBox>();
+        auto page = std::make_shared<Page>();
         page->SetFillWidth(true);
         page->SetFillHeight(true);
-        page->SetSpacing(14.0f);
-        page->SetMargin(Thickness(12.0f, 10.0f, 12.0f, 8.0f));
+        page->SetPadding(16.0f);
+        auto body = std::make_shared<ColumnBox>();
+        body->SetFillWidth(true);
+        body->SetFillHeight(true);
+        body->SetSpacing(14.0f);
+        page->SetLayout(body);
 
         auto intro = std::make_shared<Card>();
         intro->SetFillWidth(true);
@@ -1936,7 +2236,7 @@ private:
         description->SetTextOverflow(Label::TextOverflow::Wrap);
         introColumn->AddChild(description);
         intro->SetContent(introColumn);
-        page->AddChild(intro);
+        body->AddChild(intro);
 
         auto heading = std::make_shared<RowBox>();
         heading->SetSpacing(8.0f);
@@ -1950,7 +2250,7 @@ private:
         taskSummaryLabel_ = std::make_shared<Label>(L"");
         taskSummaryLabel_->SetFontSize(12.0f);
         heading->AddChild(taskSummaryLabel_);
-        page->AddChild(heading);
+        body->AddChild(heading);
 
         taskTable_ = std::make_shared<TableView>();
         taskTable_->SetFillWidth(true);
@@ -1978,52 +2278,48 @@ private:
                 selectedTaskId_ = 0;
             }
         });
-        page->AddChild(taskTable_);
+        taskTable_->CellRightClicked.connect([this](int row, int column) {
+            taskContextRow_ = row;
+            taskContextCol_ = column;
+            if (taskSnapshot_ && row >= 0 &&
+                row < static_cast<int>(taskSnapshot_->size())) {
+                selectedTaskId_ =
+                    (*taskSnapshot_)[static_cast<std::size_t>(row)].info.id;
+                taskTable_->SelectRow(row);
+            }
+        });
+        taskTable_->SetContextMenuEnabled(true);
+        taskTable_->SetContextMenuFactory([this] {
+            return BuildTaskContextMenu(taskContextRow_,
+                                        taskContextCol_);
+        });
+        body->AddChild(taskTable_);
 
         auto actions = std::make_shared<RowBox>();
-        actions->SetSpacing(8.0f);
+        actions->SetSpacing(12.0f);
         actions->SetHeight(36.0f);
         taskTree_ = std::make_shared<ToggleSwitch>(false);
         taskTree_->SetSize(174.0f, 28.0f);
         taskTree_->SetLabel(L"包含子进程树");
+        taskTree_->SetToolTip(
+            L"开启后，右键菜单中的终止、挂起、恢复会作用于当前快照内的后代进程树");
         actions->AddChild(taskTree_);
-        auto addAction = [&](const std::wstring& text, float width,
-                             std::function<void()> callback,
-                             Color normal = Argb(255, 0, 120, 212),
-                             Color hover = Argb(255, 0, 103, 192),
-                             Color pressed = Argb(255, 0, 88, 168)) {
-            auto button = std::make_shared<Button>(text);
-            button->SetWidth(width);
-            button->SetHeight(34.0f);
-            button->SetHorizontalStretchWeight(0.0f);
-            button->SetColors(normal, hover, pressed);
-            button->Clicked.connect(std::move(callback));
-            actions->AddChild(button);
-        };
-        addAction(L"终止任务", 100.0f, [this] { TaskAction(0); },
-                  Argb(255, 196, 43, 28), Argb(255, 173, 35, 22),
-                  Argb(255, 143, 28, 18));
-        addAction(L"挂起", 82.0f, [this] { TaskAction(1); });
-        addAction(L"恢复", 82.0f, [this] { TaskAction(2); });
         taskShowCompleted_ = std::make_shared<ToggleSwitch>(true);
         taskShowCompleted_->SetSize(158.0f, 28.0f);
         taskShowCompleted_->SetLabel(L"显示已完成");
+        taskShowCompleted_->SetToolTip(
+            L"控制列表是否包含最近完成的任务；也可在任务表右键菜单中切换");
         taskShowCompleted_->Toggled.connect(
             [this](bool) { RefreshTasks(); });
         actions->AddChild(taskShowCompleted_);
-        auto refresh = std::make_shared<Button>(L"刷新");
-        refresh->SetWidth(82.0f);
-        refresh->SetHeight(34.0f);
-        refresh->SetHorizontalStretchWeight(0.0f);
-        refresh->Clicked.connect([this] { RefreshTasks(); });
-        actions->AddChild(refresh);
         taskStatusLabel_ = std::make_shared<Label>(
-            L"选择任务后执行操作；默认只作用于主进程。");
+            L"右键任务行可复制单元格、整行或详情，并终止、挂起、恢复任务；右键空白处可刷新。");
         taskStatusLabel_->SetFillWidth(true);
         taskStatusLabel_->SetFontSize(12.0f);
         taskStatusLabel_->SetTextOverflow(Label::TextOverflow::Ellipsis);
+        taskStatusLabel_->SetToolTip(taskStatusLabel_->GetText());
         actions->AddChild(taskStatusLabel_);
-        page->AddChild(actions);
+        body->AddChild(actions);
         RefreshTasks();
         return page;
     }
@@ -2055,44 +2351,20 @@ private:
                     }
                     const TaskSnapshot& snapshotTask =
                         (*snapshot)[static_cast<std::size_t>(row)];
-                    const TaskInfo& task = snapshotTask.info;
                     label.SetTextOverflow(Label::TextOverflow::Ellipsis);
-                    label.SetToolTip(L"");
-                    switch (column) {
-                        case 0: label.SetTextFast(L"#" + std::to_wstring(task.id)); break;
-                        case 1: label.SetTextFast(std::to_wstring(task.pid)); break;
-                        case 2:
-                            label.SetTextFast(
-                                snapshotTask.completed
-                                    ? (snapshotTask.success ? L"已完成"
-                                                            : L"失败")
-                                    : (snapshotTask.suspended ? L"已挂起"
-                                                              : L"运行中"));
-                            label.SetToolTip(snapshotTask.message);
-                            break;
-                        case 3: label.SetTextFast(task.privilege); break;
-                        case 4:
-                            label.SetTextFast(SanitizeOneLine(task.command));
-                            label.SetToolTip(task.command);
-                            break;
-                        case 5:
-                            label.SetTextFast(SanitizeOneLine(task.callerImage));
-                            label.SetToolTip(task.callerImage);
-                            break;
-                        case 6:
-                            label.SetTextFast(
-                                snapshotTask.completed
-                                    ? snapshotTask.finishedAt
-                                    : task.startedAt);
-                            label.SetToolTip(
-                                L"start=" + task.startedAt +
-                                (snapshotTask.completed
-                                     ? L" finish=" + snapshotTask.finishedAt
-                                     : L""));
-                            break;
-                        default: break;
-                    }
+                    label.SetTextFast(SanitizeOneLine(
+                        TaskCellText(snapshotTask, column)));
                 });
+            for (int row = 0;
+                 row < static_cast<int>(taskSnapshot_->size()); ++row) {
+                const TaskSnapshot& task =
+                    (*taskSnapshot_)[static_cast<std::size_t>(row)];
+                for (int column = 0; column < 7; ++column) {
+                    taskTable_->SetCellToolTip(
+                        row, column,
+                        TaskCellTooltipText(task, column));
+                }
+            }
             if (selectedTaskId_ != 0) {
                 int row = -1;
                 for (int i = 0; i < static_cast<int>(tasks.size()); ++i) {
@@ -2121,6 +2393,149 @@ private:
                 L"活动 " + std::to_wstring(active) + L" · 已完成 " +
                     std::to_wstring(completed) + L" · 每 400ms 刷新");
         }
+    }
+
+    void ShowTransientNotice(const std::wstring& text) {
+        transientNotice_ = text;
+        transientNoticeUntil_ = GetTickCount64() + 3500;
+        Refresh();
+    }
+
+    void CopyServicePidToClipboard() {
+        const std::wstring pid = std::to_wstring(GetCurrentProcessId());
+        std::wstring error;
+        if (CopyTextToClipboard(window_.GetHwnd(), pid, &error)) {
+            ShowTransientNotice(L"已复制服务进程 PID：" + pid);
+        } else {
+            ShowTransientNotice(L"复制服务进程 PID 失败：" + error);
+        }
+    }
+
+    void CopyTaskValue(const std::wstring& text,
+                       const std::wstring& description) {
+        std::wstring error;
+        if (CopyTextToClipboard(window_.GetHwnd(), text, &error)) {
+            SetTaskStatus(L"已复制" + description + L"到剪贴板", true);
+        } else {
+            SetTaskStatus(L"复制失败：" + error, false);
+        }
+    }
+
+    void CopyAuditValue(const std::wstring& text,
+                        const std::wstring& description) {
+        std::wstring error;
+        if (CopyTextToClipboard(window_.GetHwnd(), text, &error)) {
+            ShowTransientNotice(L"已复制" + description + L"到剪贴板");
+        } else {
+            ShowTransientNotice(L"复制失败：" + error);
+        }
+    }
+
+    std::shared_ptr<Menu> BuildTaskContextMenu(int row, int column) {
+        auto menu = std::make_shared<Menu>();
+        if (taskSnapshot_ && row >= 0 &&
+            row < static_cast<int>(taskSnapshot_->size())) {
+            const TaskSnapshot task =
+                (*taskSnapshot_)[static_cast<std::size_t>(row)];
+            const int actualColumn =
+                (column >= 0 && column < 7) ? column : 0;
+            const std::wstring columnName =
+                TaskColumnName(actualColumn);
+            menu->AddItem(
+                L"复制此单元格（" + columnName + L"）",
+                [this, text = TaskCellText(task, actualColumn),
+                 description = L"单元格：" + columnName] {
+                    CopyTaskValue(text, description);
+                });
+            menu->AddItem(
+                L"复制整行（制表符分隔）",
+                [this, text = TaskRowCopyText(task)] {
+                    CopyTaskValue(text, L"任务整行");
+                });
+            menu->AddItem(
+                L"复制任务详情",
+                [this, text = TaskDetailText(task)] {
+                    CopyTaskValue(text, L"任务详情");
+                });
+            if (!task.completed) {
+                menu->AddSeparator();
+                const bool tree =
+                    taskTree_ && taskTree_->IsOn();
+                const std::uint64_t taskId = task.info.id;
+                auto terminate = Menu::MakeItem(
+                    tree ? L"终止任务树" : L"终止任务",
+                    [this, taskId] {
+                        selectedTaskId_ = taskId;
+                        TaskAction(0);
+                    });
+                terminate->danger = true;
+                menu->items.push_back(terminate);
+                if (task.suspended) {
+                    menu->AddItem(
+                        tree ? L"恢复任务树" : L"恢复任务",
+                        [this, taskId] {
+                            selectedTaskId_ = taskId;
+                            TaskAction(2);
+                        });
+                } else {
+                    menu->AddItem(
+                        tree ? L"挂起任务树" : L"挂起任务",
+                        [this, taskId] {
+                            selectedTaskId_ = taskId;
+                            TaskAction(1);
+                        });
+                }
+            }
+            menu->AddSeparator();
+        }
+        menu->AddItem(L"刷新任务列表", [this] { RefreshTasks(); });
+        const bool showCompleted =
+            taskShowCompleted_ && taskShowCompleted_->IsOn();
+        auto toggle = Menu::MakeItem(
+            showCompleted ? L"隐藏已完成任务" : L"显示已完成任务",
+            [this, showCompleted] {
+                if (taskShowCompleted_) {
+                    taskShowCompleted_->SetOn(!showCompleted);
+                }
+                RefreshTasks();
+            });
+        toggle->checkable = true;
+        toggle->checked = showCompleted;
+        menu->items.push_back(toggle);
+        return menu;
+    }
+
+    std::shared_ptr<Menu> BuildAuditContextMenu(int row, int column) {
+        auto menu = std::make_shared<Menu>();
+        if (auditSnapshot_ && row >= 0 &&
+            row < static_cast<int>(auditSnapshot_->size())) {
+            const AuditEvent event =
+                (*auditSnapshot_)[static_cast<std::size_t>(row)];
+            const int actualColumn =
+                (column >= 0 && column < 5) ? column : 0;
+            const std::wstring columnName =
+                AuditColumnName(actualColumn);
+            menu->AddItem(
+                L"复制此单元格（" + columnName + L"）",
+                [this, text = AuditCellText(event, actualColumn),
+                 description = L"审计单元格：" + columnName] {
+                    CopyAuditValue(text, description);
+                });
+            menu->AddItem(
+                L"复制整行（制表符分隔）",
+                [this, text = AuditRowCopyText(event)] {
+                    CopyAuditValue(text, L"审计整行");
+                });
+            menu->AddItem(
+                L"复制审计详情",
+                [this, text = AuditDetailText(event)] {
+                    CopyAuditValue(text, L"审计详情");
+                });
+            menu->AddSeparator();
+        }
+        menu->AddItem(L"打开审计日志", [this] { OpenAuditLog(); });
+        menu->AddItem(L"刷新", [this] { Refresh(); });
+        return menu;
     }
 
     void SetTaskStatus(const std::wstring& text, bool ok) {
@@ -2227,6 +2642,7 @@ private:
         auto row = std::make_shared<RowBox>();
         row->SetSpacing(12.0f);
         row->SetMinHeight(42.0f);
+        row->SetToolTip(title + L"\r\n" + description);
         auto text = std::make_shared<ColumnBox>();
         text->SetSpacing(2.0f);
         text->SetFillWidth(true);
@@ -2241,6 +2657,7 @@ private:
         row->AddChild(text);
         auto toggle = std::make_shared<ToggleSwitch>(false);
         toggle->SetSize(48.0f, 24.0f);
+        toggle->SetToolTip(title + L"\r\n" + description);
         toggle->Toggled.connect([this](bool) { OnPolicyEdited(); });
         row->AddChild(toggle);
         parent->AddChild(row);
@@ -2248,11 +2665,15 @@ private:
     }
 
     std::shared_ptr<UIElement> BuildSettingsPage() {
-        auto page = std::make_shared<ColumnBox>();
+        auto page = std::make_shared<Page>();
         page->SetFillWidth(true);
         page->SetFillHeight(true);
-        page->SetSpacing(14.0f);
-        page->SetMargin(Thickness(12.0f, 10.0f, 12.0f, 8.0f));
+        page->SetPadding(16.0f);
+        auto body = std::make_shared<ColumnBox>();
+        body->SetFillWidth(true);
+        body->SetFillHeight(true);
+        body->SetSpacing(14.0f);
+        page->SetLayout(body);
 
         auto intro = std::make_shared<Card>();
         intro->SetFillWidth(true);
@@ -2271,7 +2692,7 @@ private:
         text->SetTextOverflow(Label::TextOverflow::Wrap);
         introColumn->AddChild(text);
         intro->SetContent(introColumn);
-        page->AddChild(intro);
+        body->AddChild(intro);
 
         auto scroll = std::make_shared<ScrollViewer>();
         scroll->SetFillWidth(true);
@@ -2405,7 +2826,7 @@ private:
         content->AddChild(actions);
 
         scroll->SetContent(content);
-        page->AddChild(scroll);
+        body->AddChild(scroll);
         LoadPolicyIntoUi();
         return page;
     }
@@ -2639,13 +3060,23 @@ private:
                               std::to_wstring(denied) + L" / " +
                                   std::to_wstring(failure));
         if (summaryLabel_) {
-            SetLabelTextIfChanged(
-                summaryLabel_,
-                fileError.empty()
-                    ? L"显示最近 " + std::to_wstring(events.size()) +
-                          L" 条 · 新请求自动置顶"
-                    : L"警告：" + fileError);
-            summaryLabel_->SetToolTip(fileError);
+            const bool noticeVisible =
+                !transientNotice_.empty() &&
+                GetTickCount64() < transientNoticeUntil_;
+            if (!noticeVisible) transientNotice_.clear();
+            const std::wstring summary =
+                !fileError.empty()
+                    ? L"警告：" + fileError
+                    : (noticeVisible
+                           ? transientNotice_
+                           : L"显示最近 " +
+                                 std::to_wstring(events.size()) +
+                                 L" 条 · 新请求自动置顶 · 右键可复制");
+            SetLabelTextIfChanged(summaryLabel_, summary);
+            summaryLabel_->SetToolTip(
+                !fileError.empty()
+                    ? fileError
+                    : (noticeVisible ? transientNotice_ : summary));
         }
 
         UpdateAuditTableLastColumnWidth(events.size());
@@ -2661,56 +3092,19 @@ private:
                     const AuditEvent& event =
                         (*snapshot)[static_cast<std::size_t>(row)];
                     label.SetTextOverflow(Label::TextOverflow::Ellipsis);
-                    std::wstring tooltip;
-                    switch (column) {
-                        case 0:
-                            label.SetTextFast(event.time);
-                            tooltip = event.time;
-                            break;
-                        case 1: {
-                            const std::wstring fullImage =
-                                event.clientImage.empty() ? L"未知镜像"
-                                                          : event.clientImage;
-                            const std::wstring image =
-                                FileNameOf(fullImage);
-                            label.SetTextFast(L"PID " +
-                                              std::to_wstring(event.clientPid) +
-                                              L" · " + image);
-                            tooltip = L"PID " +
-                                      std::to_wstring(event.clientPid) +
-                                      L" · " + fullImage;
-                            break;
-                        }
-                        case 2: {
-                            const std::wstring command =
-                                event.privilege.empty()
-                                    ? event.command
-                                    : event.command + L" · " + event.privilege;
-                            label.SetTextFast(command);
-                            tooltip = command;
-                            break;
-                        }
-                        case 3: {
-                            const std::wstring target =
-                                SanitizeOneLine(event.target);
-                            label.SetTextFast(target.empty() ? L"—" : target);
-                            tooltip = event.target.empty() ? L"—"
-                                                           : event.target;
-                            break;
-                        }
-                        case 4: {
-                            const std::wstring result =
-                                SanitizeOneLine(event.result);
-                            label.SetTextFast(result);
-                            tooltip =
-                                event.result.empty() ? L"—" : event.result;
-                            break;
-                        }
-                        default:
-                            break;
-                    }
-                    label.SetToolTip(tooltip.empty() ? L"—" : tooltip);
+                    label.SetTextFast(
+                        SanitizeOneLine(AuditCellText(event, column)));
                 });
+            for (int row = 0;
+                 row < static_cast<int>(snapshot->size()); ++row) {
+                const AuditEvent& event =
+                    (*snapshot)[static_cast<std::size_t>(row)];
+                for (int column = 0; column < 5; ++column) {
+                    table_->SetCellToolTip(
+                        row, column,
+                        AuditCellTooltipText(event, column));
+                }
+            }
         }
         RefreshTasks();
     }
@@ -2721,6 +3115,8 @@ private:
     std::shared_ptr<Label> statusBadge_;
     std::shared_ptr<Label> auditPathLabel_;
     std::shared_ptr<Label> summaryLabel_;
+    std::wstring transientNotice_;
+    ULONGLONG transientNoticeUntil_ = 0;
     std::shared_ptr<Label> pidValue_;
     std::shared_ptr<Label> totalValue_;
     std::shared_ptr<Label> successValue_;
@@ -2761,6 +3157,8 @@ private:
     std::shared_ptr<ToggleSwitch> taskShowCompleted_;
     std::shared_ptr<const std::vector<TaskSnapshot>> taskSnapshot_;
     std::uint64_t selectedTaskId_ = 0;
+    int taskContextRow_ = -1;
+    int taskContextCol_ = -1;
     std::shared_ptr<ToggleSwitch> policyAllowAdmin_;
     std::shared_ptr<ToggleSwitch> policyAllowTi_;
     std::shared_ptr<ToggleSwitch> policyAllowStandard_;
