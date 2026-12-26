@@ -100,7 +100,9 @@ public:
         ApplyCombined(input_.size(), true);
     }
 
-    void SetTranscript(std::wstring_view transcript) {
+    void SetTranscript(
+        std::wstring_view transcript,
+        const TerminalBuffer::TextUpdate* trusted = nullptr) {
         if (transcript == std::wstring_view(transcript_)) return;
         const std::size_t oldTranscriptLength = transcript_.size();
         const std::size_t newTranscriptLength = transcript.size();
@@ -115,11 +117,24 @@ public:
         std::size_t removedPrefix = 0;
         std::size_t commonSuffix = 0;
         std::size_t commonPrefix = 0;
-        if (newTranscriptLength >= oldTranscriptLength &&
+        const bool hasTrustedUpdate =
+            trusted && trusted->valid && !trusted->reset;
+        if (hasTrustedUpdate && trusted->removedPrefix == 0 &&
+            newTranscriptLength >= oldTranscriptLength) {
+            change = TranscriptChange::Append;
+        } else if (hasTrustedUpdate && trusted->removedPrefix > 0 &&
+                   trusted->removedPrefix <= oldTranscriptLength &&
+                   newTranscriptLength >=
+                       oldTranscriptLength - trusted->removedPrefix) {
+            change = TranscriptChange::Slide;
+            removedPrefix = trusted->removedPrefix;
+            commonSuffix = oldTranscriptLength - removedPrefix;
+        } else if (!trusted &&
+                   newTranscriptLength >= oldTranscriptLength &&
             transcript.compare(0, oldTranscriptLength,
                                std::wstring_view(transcript_)) == 0) {
             change = TranscriptChange::Append;
-        } else {
+        } else if (!trusted) {
             const std::size_t probeLength =
                 (std::min)(newTranscriptLength, static_cast<std::size_t>(256));
             std::size_t searchFrom = 0;
@@ -1687,6 +1702,7 @@ private:
             moreQueued = !mutableState.output.empty();
             mutableState.ioSpaceAvailable.notify_all();
         }
+        terminalBuffer_.BeginTextViewUpdate();
         if (!pending.empty()) {
             for (const auto& chunk : pending) {
                 const std::wstring text =
@@ -1707,6 +1723,8 @@ private:
                 terminalRenderDirty_ = true;
             }
         }
+        const TerminalBuffer::TextUpdate textUpdate =
+            terminalBuffer_.EndTextViewUpdate();
         if (!terminalRenderDirty_) return !moreQueued;
         const ULONGLONG now = GetTickCount64();
         if (moreQueued && lastTranscriptRefreshTick_ != 0 &&
@@ -1714,7 +1732,7 @@ private:
                 kTranscriptRefreshIntervalMs) {
             return false;
         }
-        runIoOutput_->SetTranscript(terminalBuffer_.TextView());
+        runIoOutput_->SetTranscript(terminalBuffer_.TextView(), &textUpdate);
         terminalRenderDirty_ = false;
         lastTranscriptRefreshTick_ = now;
         return !moreQueued;

@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.6.3
+
+- `TerminalBuffer` 在每批输出期间记录轻量文本变更提示：纯追加、
+  “删除前缀 + 追加”、尾字符覆盖和清屏。`TerminalEdit` 对纯追加/滑窗直接调用
+  `ReplaceRange`，不再每次扫描比较几十 MB 的完整 transcript；只有覆盖进度字符、
+  CSI 改写等罕见路径回退通用 diff。
+- TerminalBuffer 增加追加、覆盖和批量裁剪的 diff 提示断言。
+
 ## 2.6.2
 
 - STDIO 原始字节链路与显示解码解耦：协议、客户端回调和 UI 会话状态只保存原始

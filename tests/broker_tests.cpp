@@ -501,11 +501,27 @@ void TestTerminalBuffer() {
     CHECK(terminal.Text() == L"C:\\work>dir\nnext");
 
     terminal.Reset();
+    terminal.Feed(L"base");
+    terminal.BeginTextViewUpdate();
+    terminal.Feed(L"+tail\n");
+    const auto appendUpdate = terminal.EndTextViewUpdate();
+    CHECK(appendUpdate.valid && !appendUpdate.reset);
+    CHECK(appendUpdate.removedPrefix == 0);
+    terminal.BeginTextViewUpdate();
+    terminal.Feed(L"X\bY");
+    const auto overwriteUpdate = terminal.EndTextViewUpdate();
+    CHECK(!overwriteUpdate.valid);
+
+    terminal.Reset();
     std::wstring longScrollback;
     for (int line = 0; line < 110000; ++line) {
         longScrollback += L"line-" + std::to_wstring(line) + L"\n";
     }
+    terminal.BeginTextViewUpdate();
     terminal.Feed(longScrollback);
+    const auto trimmedUpdate = terminal.EndTextViewUpdate();
+    CHECK(trimmedUpdate.valid && !trimmedUpdate.reset);
+    CHECK(trimmedUpdate.removedPrefix > 0);
     const std::wstring retained = terminal.Text();
     CHECK(retained.find(L"line-10000\n") == std::wstring::npos);
     CHECK(retained.find(L"line-10001\n") != std::wstring::npos);

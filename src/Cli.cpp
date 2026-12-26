@@ -593,7 +593,7 @@ std::wstring UsageText() {
 }
 
 std::wstring VersionText() {
-    return L"ZBroker 2.6.2 (protocol 8, live raw-byte decoding)";
+    return L"ZBroker 2.6.3 (protocol 8, terminal diff hints)";
 }
 
 }  // namespace zb

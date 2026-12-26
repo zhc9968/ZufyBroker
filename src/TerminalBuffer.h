@@ -13,12 +13,20 @@ namespace zb {
 // backspace and tabs.
 class TerminalBuffer {
 public:
+    struct TextUpdate {
+        bool valid = true;
+        bool reset = false;
+        std::size_t removedPrefix = 0;
+    };
+
     TerminalBuffer();
 
     void Reset();
     void Feed(std::wstring_view text);
     std::wstring Text() const;
     const std::wstring& TextView() const { return text_; }
+    void BeginTextViewUpdate();
+    TextUpdate EndTextViewUpdate();
 
 private:
     enum class EscapeState {
@@ -38,6 +46,8 @@ private:
     std::size_t cursorColumn_ = 0;
     EscapeState state_ = EscapeState::Normal;
     std::wstring csiParameters_;
+    bool updateTracking_ = false;
+    TextUpdate pendingUpdate_;
 };
 
 }  // namespace zb

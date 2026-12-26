@@ -37,6 +37,11 @@ void TerminalBuffer::Reset() {
     cursorColumn_ = 0;
     state_ = EscapeState::Normal;
     csiParameters_.clear();
+    if (updateTracking_) {
+        pendingUpdate_.valid = false;
+        pendingUpdate_.reset = true;
+        pendingUpdate_.removedPrefix = 0;
+    }
 }
 
 void TerminalBuffer::Put(wchar_t ch) {
@@ -46,6 +51,7 @@ void TerminalBuffer::Put(wchar_t ch) {
     if (cursorColumn_ < line.size()) {
         line[cursorColumn_] = ch;
         text_[lineStart + cursorColumn_] = ch;
+        if (updateTracking_) pendingUpdate_.valid = false;
     } else {
         if (cursorColumn_ > line.size()) {
             const std::size_t spaces = cursorColumn_ - line.size();
@@ -65,6 +71,7 @@ void TerminalBuffer::ExecuteCsi(wchar_t finalCharacter) {
     std::wstring& line = lines_.back();
     switch (finalCharacter) {
         case L'K': {
+            if (updateTracking_) pendingUpdate_.valid = false;
             const std::size_t lineStart =
                 text_.size() - lines_.back().size();
             if (parameter == 0) {
@@ -85,6 +92,12 @@ void TerminalBuffer::ExecuteCsi(wchar_t finalCharacter) {
             break;
         }
         case L'J': {
+            if (updateTracking_) {
+                pendingUpdate_.valid = false;
+                if (parameter == 2 || parameter == 3) {
+                    pendingUpdate_.reset = true;
+                }
+            }
             if (parameter == 2 || parameter == 3) {
                 lines_.assign(1, std::wstring());
                 text_.clear();
@@ -194,6 +207,10 @@ void TerminalBuffer::Trim() {
             lines_.begin(),
             lines_.begin() + static_cast<std::ptrdiff_t>(removeCount));
         text_.erase(0, removeCharacters);
+        if (updateTracking_ && pendingUpdate_.valid &&
+            !pendingUpdate_.reset) {
+            pendingUpdate_.removedPrefix += removeCharacters;
+        }
     }
     bool columnsTrimmed = false;
     for (auto& line : lines_) {
@@ -203,6 +220,7 @@ void TerminalBuffer::Trim() {
         }
     }
     if (columnsTrimmed) {
+        if (updateTracking_) pendingUpdate_.valid = false;
         text_.clear();
         for (std::size_t index = 0; index < lines_.size(); ++index) {
             if (index) text_.push_back(L'\n');
@@ -210,6 +228,18 @@ void TerminalBuffer::Trim() {
         }
     }
     if (cursorColumn_ > kMaxColumns) cursorColumn_ = kMaxColumns;
+}
+
+void TerminalBuffer::BeginTextViewUpdate() {
+    updateTracking_ = true;
+    pendingUpdate_ = {};
+}
+
+TerminalBuffer::TextUpdate TerminalBuffer::EndTextViewUpdate() {
+    const TextUpdate result = pendingUpdate_;
+    updateTracking_ = false;
+    pendingUpdate_ = {};
+    return result;
 }
 
 std::wstring TerminalBuffer::Text() const {
