@@ -4,7 +4,7 @@
        BOM-less non-ASCII file as ANSI and fails with c1010070.
        Also: XML comments must not contain a double hyphen, so avoid writing
        command line switches with two leading dashes in comments. -->
-  <assemblyIdentity type="win32" name="ZBroker.app" version="2.6.1.0" processorArchitecture="*"/>
+  <assemblyIdentity type="win32" name="ZBroker.app" version="2.6.2.0" processorArchitecture="*"/>
   <description>ZBroker single-file administrator broker</description>
 
   <!-- Launch as invoker; elevation is explicit, not forced here. -->

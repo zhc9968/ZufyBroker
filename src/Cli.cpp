@@ -593,7 +593,7 @@ std::wstring UsageText() {
 }
 
 std::wstring VersionText() {
-    return L"ZBroker 2.6.1 (protocol 8, virtual-viewport terminal)";
+    return L"ZBroker 2.6.2 (protocol 8, live raw-byte decoding)";
 }
 
 }  // namespace zb

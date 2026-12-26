@@ -39,6 +39,7 @@ namespace {
 
 constexpr int kAppIconResource = 101;
 constexpr std::size_t kQueuedOutputLimit = 4u * 1024u * 1024u;
+constexpr std::size_t kRawHistoryLimit = 64u * 1024u * 1024u;
 constexpr std::size_t kRenderBudgetPerTick = 32u * 1024u;
 constexpr ULONGLONG kTranscriptRefreshIntervalMs = 50;
 
@@ -488,6 +489,8 @@ struct RunUiState {
     std::condition_variable ioSpaceAvailable;
     std::deque<OutputChunk> output;
     std::size_t outputBytes = 0;
+    std::deque<OutputChunk> history;
+    std::size_t historyBytes = 0;
     bool outputDropped = false;
     bool redirectPending = false;
 };
@@ -1006,7 +1009,9 @@ private:
               TextEncoding::Ansi, TextEncoding::Utf16LE}) {
             runEncoding_->AddItem(TextEncodingDisplayName(encoding));
         }
-        runEncoding_->SetSelectedIndex(0);
+        runEncoding_->SetSelectedIndex(2);
+        runEncoding_->SelectionChanged.connect(
+            [this](int index) { OnRunEncodingChanged(index); });
         ioHeader->AddChild(runEncoding_);
         rightColumn->AddChild(ioHeader);
         auto terminal = std::make_shared<TerminalEdit>();
@@ -1050,6 +1055,56 @@ private:
         const auto level = static_cast<PrivilegeLevel>(index);
         privilegeDetailLabel_->SetText(PrivilegeDescription(level));
         privilegeDetailLabel_->SetToolTip(PrivilegeDescription(level));
+    }
+
+    static TextEncoding RunEncodingAt(int index) {
+        static constexpr TextEncoding kEncodings[] = {
+            TextEncoding::Utf8, TextEncoding::Gbk, TextEncoding::Oem,
+            TextEncoding::Ansi, TextEncoding::Utf16LE};
+        return kEncodings[std::clamp(index, 0, 4)];
+    }
+
+    void OnRunEncodingChanged(int index) {
+        const TextEncoding encoding = RunEncodingAt(index);
+        if (!runState_ || !runState_->session ||
+            !runState_->session->IsActive()) {
+            if (runIoStatusLabel_) {
+                runIoStatusLabel_->SetText(
+                    L"编码已选择：" +
+                    std::wstring(TextEncodingDisplayName(encoding)));
+            }
+            return;
+        }
+        std::vector<OutputChunk> history;
+        {
+            std::lock_guard<std::mutex> lock(runState_->ioMutex);
+            runState_->encoding = encoding;
+            runState_->output.clear();
+            runState_->outputBytes = 0;
+            runState_->ioSpaceAvailable.notify_all();
+            history.assign(runState_->history.begin(),
+                           runState_->history.end());
+        }
+        stdoutDecoder_.Reset(encoding);
+        stderrDecoder_.Reset(encoding);
+        terminalBuffer_.Reset();
+        terminalRenderDirty_ = false;
+        lastTranscriptRefreshTick_ = 0;
+        for (const auto& chunk : history) {
+            const std::wstring text =
+                chunk.stderrStream ? stderrDecoder_.Decode(chunk.bytes)
+                                   : stdoutDecoder_.Decode(chunk.bytes);
+            if (!text.empty()) terminalBuffer_.Feed(text);
+        }
+        if (runIoOutput_) {
+            runIoOutput_->SetTranscript(terminalBuffer_.TextView());
+        }
+        if (runIoStatusLabel_) {
+            runIoStatusLabel_->SetText(
+                L"已切换编码：" +
+                std::wstring(TextEncodingDisplayName(encoding)) +
+                L"（已按新编码重放当前会话输出）");
+        }
     }
 
     std::uint64_t CurrentInWindowTaskId() const {
@@ -1244,12 +1299,9 @@ private:
         state->displayName = PrivilegeDisplayName(level);
         state->startedAt = CurrentTimeText();
         const int encodingIndex =
-            std::clamp(runEncoding_ ? runEncoding_->GetSelectedIndex() : 0,
+            std::clamp(runEncoding_ ? runEncoding_->GetSelectedIndex() : 2,
                        0, 4);
-        static constexpr TextEncoding kEncodings[] = {
-            TextEncoding::Utf8, TextEncoding::Gbk, TextEncoding::Oem,
-            TextEncoding::Ansi, TextEncoding::Utf16LE};
-        state->encoding = kEncodings[encodingIndex];
+        state->encoding = RunEncodingAt(encodingIndex);
         stdoutDecoder_.Reset(state->encoding);
         stderrDecoder_.Reset(state->encoding);
         state->session = std::make_shared<BrokerInteractiveSession>();
@@ -1300,6 +1352,14 @@ private:
                     OutputChunk chunk;
                     chunk.stderrStream = stderrStream;
                     chunk.bytes = bytes;
+                    current->history.push_back(chunk);
+                    current->historyBytes += chunk.bytes.size();
+                    while (current->historyBytes > kRawHistoryLimit &&
+                           !current->history.empty()) {
+                        current->historyBytes -=
+                            current->history.front().bytes.size();
+                        current->history.pop_front();
+                    }
                     current->output.push_back(std::move(chunk));
                     current->outputBytes += bytes.size();
                 },

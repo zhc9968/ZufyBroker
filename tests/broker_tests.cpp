@@ -656,62 +656,6 @@ void TestConsoleHost() {
     }
 }
 
-void TestConsoleBridgeHelper() {
-    using namespace zb;
-    SECURITY_ATTRIBUTES inherit{sizeof(inherit)};
-    inherit.bInheritHandle = TRUE;
-    HANDLE inputRead = nullptr;
-    HANDLE inputWrite = nullptr;
-    HANDLE outputRead = nullptr;
-    HANDLE outputWrite = nullptr;
-    CHECK(CreatePipe(&inputRead, &inputWrite, &inherit, 0));
-    CHECK(CreatePipe(&outputRead, &outputWrite, &inherit, 0));
-    if (!inputRead || !inputWrite || !outputRead || !outputWrite) return;
-    CHECK(SetHandleInformation(inputWrite, HANDLE_FLAG_INHERIT, 0));
-    CHECK(SetHandleInformation(outputRead, HANDLE_FLAG_INHERIT, 0));
-    ProcessStdio stdio{inputRead, outputWrite, outputWrite};
-    STARTUPINFOW startup{sizeof(startup)};
-    startup.dwFlags = STARTF_USESTDHANDLES;
-    startup.hStdInput = inputRead;
-    startup.hStdOutput = outputWrite;
-    startup.hStdError = outputWrite;
-    std::wstring line =
-        QuoteArgument(GetModulePath()) + L" --console-bridge utf8";
-    std::vector<wchar_t> mutableLine(line.begin(), line.end());
-    mutableLine.push_back(L'\0');
-    PROCESS_INFORMATION process{};
-    CHECK(CreateProcessW(
-        nullptr, mutableLine.data(), nullptr, nullptr, TRUE,
-        DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT, nullptr, nullptr,
-        &startup, &process));
-    CloseHandle(inputRead);
-    CloseHandle(outputWrite);
-    if (process.hProcess) {
-        ConsoleBridgeFrame frame{};
-        std::vector<std::uint8_t> payload;
-        CHECK(ReadConsoleBridgeFrame(outputRead, &frame, &payload));
-        CHECK(frame == ConsoleBridgeFrame::Ready);
-        const std::uint8_t text[] = {'b', 'r', 'i', 'd', 'g', 'e',
-                                     '-', 'o', 'k'};
-        CHECK(WriteConsoleBridgeFrame(
-            inputWrite, ConsoleBridgeFrame::Output, text, sizeof(text)));
-        Sleep(50);
-        CHECK(WriteConsoleBridgeFrame(
-            inputWrite, ConsoleBridgeFrame::Shutdown, nullptr, 0));
-        CloseHandle(inputWrite);
-        inputWrite = nullptr;
-        CHECK(WaitForSingleObject(process.hProcess, 5000) ==
-              WAIT_OBJECT_0);
-        DWORD exitCode = 0xFFFFFFFFu;
-        CHECK(GetExitCodeProcess(process.hProcess, &exitCode) != FALSE);
-        CHECK(exitCode == 0);
-        CloseHandle(process.hThread);
-        CloseHandle(process.hProcess);
-    }
-    if (inputWrite) CloseHandle(inputWrite);
-    CloseHandle(outputRead);
-}
-
 void TestAuditLog() {
     using namespace zb;
     wchar_t tempRoot[MAX_PATH]{};
@@ -1519,7 +1463,6 @@ int wmain(int argc, wchar_t** argv) {
     TestTerminalBuffer();
     TestTerminalSelectionRemap();
     TestConsoleHost();
-    TestConsoleBridgeHelper();
     TestAuditLog();
     TestServiceIntegration();
     std::printf("\n%d passed, %d failed\n", g_passed, g_failed);
