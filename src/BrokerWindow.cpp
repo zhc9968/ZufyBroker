@@ -17,7 +17,10 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <future>
 #include <memory>
@@ -35,6 +38,7 @@ namespace zb {
 namespace {
 
 constexpr int kAppIconResource = 101;
+constexpr std::size_t kQueuedOutputLimit = 4u * 1024u * 1024u;
 
 HICON LoadAppIcon(int width, int height) {
     return static_cast<HICON>(LoadImageW(
@@ -475,7 +479,10 @@ struct RunUiState {
     TextEncoding encoding = TextEncoding::Utf8;
     std::shared_ptr<BrokerInteractiveSession> session;
     std::mutex ioMutex;
-    std::vector<OutputChunk> output;
+    std::condition_variable ioSpaceAvailable;
+    std::deque<OutputChunk> output;
+    std::size_t outputBytes = 0;
+    bool outputDropped = false;
     bool redirectPending = false;
 };
 
@@ -1270,11 +1277,21 @@ private:
                             const std::vector<std::uint8_t>& bytes) {
                     auto current = weakState.lock();
                     if (!current) return;
-                    std::lock_guard<std::mutex> lock(current->ioMutex);
+                    std::unique_lock<std::mutex> lock(current->ioMutex);
+                    if (!current->ioSpaceAvailable.wait_for(
+                            lock, std::chrono::milliseconds(500),
+                            [&] {
+                                return current->outputBytes <
+                                       kQueuedOutputLimit;
+                            })) {
+                        current->outputDropped = true;
+                        return;
+                    }
                     OutputChunk chunk;
                     chunk.stderrStream = stderrStream;
                     chunk.bytes = bytes;
                     current->output.push_back(std::move(chunk));
+                    current->outputBytes += bytes.size();
                 },
                 &error, directory)) {
             runState_.reset();
@@ -1566,14 +1583,38 @@ private:
 
     void RenderInteractiveOutput(const RunUiState& state) {
         if (!runIoOutput_) return;
-        std::vector<OutputChunk> pending;
+        constexpr std::size_t kRenderBudget = 512u * 1024u;
+        std::deque<OutputChunk> pending;
         {
-            std::lock_guard<std::mutex> lock(
-                const_cast<RunUiState&>(state).ioMutex);
-            if (!state.output.empty()) {
-                pending.swap(
-                    const_cast<RunUiState&>(state).output);
+            RunUiState& mutableState = const_cast<RunUiState&>(state);
+            std::lock_guard<std::mutex> lock(mutableState.ioMutex);
+            std::size_t budget = kRenderBudget;
+            while (budget > 0 && !mutableState.output.empty()) {
+                OutputChunk chunk = std::move(mutableState.output.front());
+                mutableState.output.pop_front();
+                const std::size_t size = chunk.bytes.size();
+                if (size <= budget) {
+                    mutableState.outputBytes -= size;
+                    budget -= size;
+                    pending.push_back(std::move(chunk));
+                    continue;
+                }
+                OutputChunk part;
+                part.stderrStream = chunk.stderrStream;
+                part.bytes.assign(
+                    chunk.bytes.begin(),
+                    chunk.bytes.begin() +
+                        static_cast<std::ptrdiff_t>(budget));
+                chunk.bytes.erase(
+                    chunk.bytes.begin(),
+                    chunk.bytes.begin() +
+                        static_cast<std::ptrdiff_t>(budget));
+                mutableState.outputBytes -= budget;
+                budget = 0;
+                pending.push_back(std::move(part));
+                mutableState.output.push_front(std::move(chunk));
             }
+            mutableState.ioSpaceAvailable.notify_all();
         }
         if (pending.empty()) return;
         for (const auto& chunk : pending) {
