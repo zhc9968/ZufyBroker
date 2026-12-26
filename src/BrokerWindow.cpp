@@ -195,6 +195,16 @@ std::wstring TaskRowCopyText(const TaskSnapshot& task) {
     return row;
 }
 
+std::wstring TaskTableCopyText(
+    const std::vector<TaskSnapshot>& tasks) {
+    std::wstring text =
+        L"任务 ID\tPID\t状态\t权限\t命令\t调用者\t开始 / 结束";
+    for (const auto& task : tasks) {
+        text += L"\r\n" + TaskRowCopyText(task);
+    }
+    return text;
+}
+
 std::wstring TaskDetailText(const TaskSnapshot& task) {
     const TaskInfo& info = task.info;
     std::wstring detail;
@@ -309,6 +319,15 @@ std::wstring AuditRowCopyText(const AuditEvent& event) {
         row += SanitizeOneLine(AuditCellText(event, column));
     }
     return row;
+}
+
+std::wstring AuditTableCopyText(
+    const std::vector<AuditEvent>& events) {
+    std::wstring text = L"时间\t客户端进程\t命令\t目标\t结果";
+    for (const auto& event : events) {
+        text += L"\r\n" + AuditRowCopyText(event);
+    }
+    return text;
 }
 
 std::wstring AuditDetailText(const AuditEvent& event) {
@@ -2295,31 +2314,13 @@ private:
         });
         body->AddChild(taskTable_);
 
-        auto actions = std::make_shared<RowBox>();
-        actions->SetSpacing(12.0f);
-        actions->SetHeight(36.0f);
-        taskTree_ = std::make_shared<ToggleSwitch>(false);
-        taskTree_->SetSize(174.0f, 28.0f);
-        taskTree_->SetLabel(L"包含子进程树");
-        taskTree_->SetToolTip(
-            L"开启后，右键菜单中的终止、挂起、恢复会作用于当前快照内的后代进程树");
-        actions->AddChild(taskTree_);
-        taskShowCompleted_ = std::make_shared<ToggleSwitch>(true);
-        taskShowCompleted_->SetSize(158.0f, 28.0f);
-        taskShowCompleted_->SetLabel(L"显示已完成");
-        taskShowCompleted_->SetToolTip(
-            L"控制列表是否包含最近完成的任务；也可在任务表右键菜单中切换");
-        taskShowCompleted_->Toggled.connect(
-            [this](bool) { RefreshTasks(); });
-        actions->AddChild(taskShowCompleted_);
         taskStatusLabel_ = std::make_shared<Label>(
-            L"右键任务行可复制单元格、整行或详情，并终止、挂起、恢复任务；右键空白处可刷新。");
+            L"右键任务行可复制、执行任务操作，并切换“包含子进程树 / 显示已完成”；右键空白处可刷新。");
         taskStatusLabel_->SetFillWidth(true);
         taskStatusLabel_->SetFontSize(12.0f);
         taskStatusLabel_->SetTextOverflow(Label::TextOverflow::Ellipsis);
         taskStatusLabel_->SetToolTip(taskStatusLabel_->GetText());
-        actions->AddChild(taskStatusLabel_);
-        body->AddChild(actions);
+        body->AddChild(taskStatusLabel_);
         RefreshTasks();
         return page;
     }
@@ -2327,7 +2328,7 @@ private:
     void RefreshTasks() {
         if (!taskTable_) return;
         std::vector<TaskSnapshot> tasks = service_.ListTaskSnapshots();
-        if (!taskShowCompleted_ || !taskShowCompleted_->IsOn()) {
+        if (!taskShowCompleted_) {
             tasks.erase(
                 std::remove_if(tasks.begin(), tasks.end(),
                                [](const TaskSnapshot& task) {
@@ -2459,11 +2460,9 @@ private:
                 });
             if (!task.completed) {
                 menu->AddSeparator();
-                const bool tree =
-                    taskTree_ && taskTree_->IsOn();
                 const std::uint64_t taskId = task.info.id;
                 auto terminate = Menu::MakeItem(
-                    tree ? L"终止任务树" : L"终止任务",
+                    L"终止任务",
                     [this, taskId] {
                         selectedTaskId_ = taskId;
                         TaskAction(0);
@@ -2472,14 +2471,14 @@ private:
                 menu->items.push_back(terminate);
                 if (task.suspended) {
                     menu->AddItem(
-                        tree ? L"恢复任务树" : L"恢复任务",
+                        L"恢复任务",
                         [this, taskId] {
                             selectedTaskId_ = taskId;
                             TaskAction(2);
                         });
                 } else {
                     menu->AddItem(
-                        tree ? L"挂起任务树" : L"挂起任务",
+                        L"挂起任务",
                         [this, taskId] {
                             selectedTaskId_ = taskId;
                             TaskAction(1);
@@ -2488,20 +2487,35 @@ private:
             }
             menu->AddSeparator();
         }
+        const bool hasTasks =
+            taskSnapshot_ && !taskSnapshot_->empty();
+        auto copyAll = Menu::MakeItem(
+            L"复制全部任务（制表符分隔）",
+            hasTasks
+                ? std::function<void()>(
+                      [this, text = TaskTableCopyText(*taskSnapshot_)] {
+                          CopyTaskValue(text, L"全部任务");
+                      })
+                : std::function<void()>());
+        copyAll->enabled = hasTasks;
+        menu->items.push_back(copyAll);
+        menu->AddSeparator();
         menu->AddItem(L"刷新任务列表", [this] { RefreshTasks(); });
-        const bool showCompleted =
-            taskShowCompleted_ && taskShowCompleted_->IsOn();
-        auto toggle = Menu::MakeItem(
-            showCompleted ? L"隐藏已完成任务" : L"显示已完成任务",
-            [this, showCompleted] {
-                if (taskShowCompleted_) {
-                    taskShowCompleted_->SetOn(!showCompleted);
-                }
+        auto includeTree = Menu::MakeItem(
+            L"包含子进程树",
+            [this] { taskIncludeTree_ = !taskIncludeTree_; });
+        includeTree->checkable = true;
+        includeTree->checked = taskIncludeTree_;
+        menu->items.push_back(includeTree);
+        auto showCompleted = Menu::MakeItem(
+            L"显示已完成",
+            [this] {
+                taskShowCompleted_ = !taskShowCompleted_;
                 RefreshTasks();
             });
-        toggle->checkable = true;
-        toggle->checked = showCompleted;
-        menu->items.push_back(toggle);
+        showCompleted->checkable = true;
+        showCompleted->checked = taskShowCompleted_;
+        menu->items.push_back(showCompleted);
         return menu;
     }
 
@@ -2533,6 +2547,19 @@ private:
                 });
             menu->AddSeparator();
         }
+        const bool hasEvents =
+            auditSnapshot_ && !auditSnapshot_->empty();
+        auto copyAll = Menu::MakeItem(
+            L"复制全部审计记录（制表符分隔）",
+            hasEvents
+                ? std::function<void()>(
+                      [this, text = AuditTableCopyText(*auditSnapshot_)] {
+                          CopyAuditValue(text, L"全部审计记录");
+                      })
+                : std::function<void()>());
+        copyAll->enabled = hasEvents;
+        menu->items.push_back(copyAll);
+        menu->AddSeparator();
         menu->AddItem(L"打开审计日志", [this] { OpenAuditLog(); });
         menu->AddItem(L"刷新", [this] { Refresh(); });
         return menu;
@@ -2565,7 +2592,7 @@ private:
                 break;
             }
         }
-        const bool tree = taskTree_ && taskTree_->IsOn();
+        const bool tree = taskIncludeTree_;
         std::wstring terminationReason;
         if (action == 0) {
             const std::wstring prompt =
@@ -2803,27 +2830,12 @@ private:
         callerCard->SetContent(callerColumn);
         content->AddChild(callerCard);
 
-        auto actions = std::make_shared<RowBox>();
-        actions->SetSpacing(8.0f);
-        actions->SetHeight(36.0f);
-        auto save = std::make_shared<Button>(L"立即写回");
-        save->SetWidth(112.0f);
-        save->SetHeight(34.0f);
-        save->SetHorizontalStretchWeight(0.0f);
-        save->Clicked.connect([this] { SavePolicyFromUi(); });
-        actions->AddChild(save);
-        auto reload = std::make_shared<Button>(L"重新加载");
-        reload->SetWidth(112.0f);
-        reload->SetHeight(34.0f);
-        reload->SetHorizontalStretchWeight(0.0f);
-        reload->Clicked.connect([this] { LoadPolicyIntoUi(); });
-        actions->AddChild(reload);
         policyStatusLabel_ = std::make_shared<Label>(L"");
         policyStatusLabel_->SetFillWidth(true);
         policyStatusLabel_->SetFontSize(12.0f);
         policyStatusLabel_->SetTextOverflow(Label::TextOverflow::Ellipsis);
-        actions->AddChild(policyStatusLabel_);
-        content->AddChild(actions);
+        policyStatusLabel_->SetMargin(Thickness(4.0f, 0.0f, 4.0f, 0.0f));
+        content->AddChild(policyStatusLabel_);
 
         scroll->SetContent(content);
         body->AddChild(scroll);
@@ -3153,8 +3165,8 @@ private:
     std::shared_ptr<TableView> taskTable_;
     std::shared_ptr<Label> taskSummaryLabel_;
     std::shared_ptr<Label> taskStatusLabel_;
-    std::shared_ptr<ToggleSwitch> taskTree_;
-    std::shared_ptr<ToggleSwitch> taskShowCompleted_;
+    bool taskIncludeTree_ = false;
+    bool taskShowCompleted_ = true;
     std::shared_ptr<const std::vector<TaskSnapshot>> taskSnapshot_;
     std::uint64_t selectedTaskId_ = 0;
     int taskContextRow_ = -1;
