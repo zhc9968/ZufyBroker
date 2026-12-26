@@ -149,6 +149,15 @@ See [MCP.md](MCP.md) for terminology, client configuration examples, tool
 schemas, and security notes. MCP progress notifications, event subscriptions,
 resources/prompts, and Streamable HTTP are not implemented yet.
 
+### DSHNext / DeepSeek Harness Plugin
+
+The verified DSHNext configuration bundle is in [dsh-plugin/](dsh-plugin/).
+Its MCP row connects `@deepseek-ai/dsh-mcp-client` to
+`ZBroker.exe mcp --stdio` and registers nine `mcp__zbroker__*` tools in the
+DSH agent. It was installed and read-only tested on DSH Desktop Next
+`2.0.22-next`; see [dsh-plugin/README.md](dsh-plugin/README.md) for setup and
+verification details.
+
 ## Privilege Tiers
 
 | Tier | Token source | Intended use |
@@ -313,6 +322,7 @@ USAGE.md               Detailed CLI/UI/policy/error documentation (Chinese)
 CHANGELOG.md           Version history (Chinese)
 AGENTS.md              Engineering constraints and validation gates (Chinese)
 MCP.md                 MCP terminology, client setup, tools, and boundaries
+dsh-plugin/            DSHNext/DeepSeek Harness plugin bundle and verification
 README.md              Chinese project homepage
 README.en.md           English project homepage
 ```

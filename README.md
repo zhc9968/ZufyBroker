@@ -199,6 +199,15 @@ MCP 配置示例（Claude Desktop / Cursor / VS Code / Codex）见
 `zbroker_run` 强制显式权限层，不隐式添加 shell，也不把 `admin` 设为默认值。
 当前版本尚未实现 MCP 进度通知、事件订阅、resources/prompts 和 HTTP 传输。
 
+### DSHNext / DeepSeek Harness 插件
+
+仓库的 [dsh-plugin/](dsh-plugin/) 提供已验证的 DSHNext 配置型 MCP bundle
+`@local/zbroker-mcp`。它把 DSH 的 `@deepseek-ai/dsh-mcp-client` 指向
+`ZBroker.exe mcp --stdio`，自动在 DSH Agent 中注册 9 个
+`mcp__zbroker__*` 工具。DSH Desktop Next `2.0.22-next` 已实测安装并通过
+只读调用验证，安装说明、完整规格和记录见
+[dsh-plugin/README.md](dsh-plugin/README.md)。
+
 ## 权限分层
 
 每次 `run` 都可以显式选择目标权限层；省略时兼容使用 `admin`。响应会带
@@ -413,6 +422,7 @@ ZBroker/
 ├─ ZBroker.vcxproj          # MSVC x64 C++20 项目
 ├─ USAGE.md                 # 完整 CLI、界面、策略与错误码文档
 ├─ MCP.md                   # MCP 术语、Agent 配置、工具协议与边界
+├─ dsh-plugin/              # DSHNext/DeepSeek Harness 插件 bundle 与验证记录
 ├─ CHANGELOG.md             # 版本变更
 ├─ AGENTS.md                # 本仓库开发约束与验证门禁
 ├─ README.md                # 中文项目首页

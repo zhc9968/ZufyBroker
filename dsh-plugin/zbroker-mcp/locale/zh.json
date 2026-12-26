@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "ZBroker",
+    "description": "通过本机 ZBroker 服务按显式权限层运行 Windows 进程。"
+  }
+}

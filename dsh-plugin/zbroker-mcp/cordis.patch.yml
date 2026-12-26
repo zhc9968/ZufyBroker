@@ -1,0 +1,11 @@
+- insert:
+    - id: zbroker-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: zbroker
+        transport: stdio
+        command: 'C:\project\ZBroker\dist\ZBroker.exe'
+        args: ['mcp', '--stdio']
+        cwd: 'C:\project\ZBroker'
+        failOnStartupError: true
+        toolCallTimeoutMs: 620000

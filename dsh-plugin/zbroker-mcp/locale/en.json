@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "ZBroker",
+    "description": "Runs Windows processes through the local ZBroker service with an explicit privilege layer."
+  }
+}
