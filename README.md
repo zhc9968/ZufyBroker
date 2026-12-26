@@ -40,6 +40,7 @@ ZBroker 把管理员服务端、托盘管理界面和普通权限命令行客户
 - [安全策略](#安全策略)
 - [隔离实例与安全更新](#隔离实例与安全更新)
 - [CLI 与 C++ 客户端 API](#cli-与-c-客户端-api)
+- [Native System API 路线图](#native-system-api-路线图)
 - [审计与安全边界](#审计与安全边界)
 - [构建与测试](#构建与测试)
 - [项目结构](#项目结构)
@@ -404,6 +405,63 @@ Copy-Item .\tmp_fast\no-kill-<时间戳>\ZBroker.exe .\standby\ZBroker.exe
 ZBroker 目前没有公开的 HTTP/REST/gRPC 服务。客户端通过本机命名管道使用
 protocol 9；服务端只接受与自身完整镜像路径一致、持有该实例共享令牌的客户端。
 协议帧上限为 64 KiB payload，最多 64 个命令行参数。
+
+## Native System API 路线图
+
+> 本节是后续规划，不代表 2.8.0 已全部实现。2.8.0 已落地的是
+> `capabilities`、`environment` 和固定 `RunSystemOperation` 目录：
+> `environment.get`、`process.list`、`process.get`、`service.query`、
+> `filesystem.stat`、`filesystem.create_directory`。
+
+ZBroker 的下一阶段目标不是把每个 Win32 API 暴露成一个 MCP 工具，而是建立
+**领域级、固定白名单、可审计的 Native System API**：让 Agent 面对稳定的业务
+语义，由 Broker 内部组合一个或多个原生 API，并统一处理参数 Schema、权限层、
+暂停闸门、确认策略、超时、取消、结果验证和审计。
+
+### 设计原则
+
+- 按领域建模，例如 `process.inspect`、`security.inspect_token`、
+  `service.inspect`、`filesystem.inspect_security`，不暴露原始 API 函数名。
+- 只读查询和变更操作分开；固定目录仍由代码生成，不接受调用方注册任意
+  Win32 API 或加载高权限 DLL。
+- 所有操作仍在所选 `admin/standard/guest/trustedinstaller` 真实令牌下执行，
+  策略、确认、暂停和审计由 Broker 服务端决定，不能相信客户端声明。
+- 结果必须区分“确实不存在”“无权限读取”“当前系统不支持”“未知/已退出”，
+  不能把所有失败折叠为空字符串；进程身份至少使用 PID + 创建时间，避免 PID
+  复用。大型 ACL、组列表和进程结果需要分页或游标，不能突破 64 KiB 协议限制。
+
+### 建议优先级
+
+1. 升级能力注册模型：增加 `domain`、细分风险等级、暂停类别、确认类别、单项
+   超时、最大结果大小、敏感字段脱敏和稳定错误码，并让 Schema、CLI 帮助、MCP
+   描述与参数校验共享同一份定义。
+2. 用 Windows Job Object（内核维护的进程组）强化任务树和生命周期：新任务可在
+   `CREATE_SUSPENDED` 后加入 Job 再恢复，减少仅靠父子 PID 快照造成的断链、
+   PID 复用和取消不完整问题。
+3. 首批只读 Inspector：Process（镜像、父进程、创建时间、session、基础令牌
+   摘要、完整性）、Token（SID、组、特权、提升/受限状态）、Service（状态、
+   配置、依赖和账户摘要）、File Security（所有者、DACL/SACL 读取、继承、
+   重解析点和明确访问掩码的 `AccessCheck`）。SACL（系统访问控制列表）和
+   安全描述符只读本身也需要字段级脱敏与权限失败语义。
+4. 在现有事件订阅 API 上统一实现文件、注册表、服务、设备和进程监控：必须
+   复用 Task ID，支持取消、超时、背压和缓冲溢出提示，不另造一套异步体系。
+5. 最后再加入受控变更操作。服务控制必须使用受保护服务黑名单，绝不操作
+   TrustedInstaller、Windows Update、Defender 等关键服务；注册表写入、ACL
+   修改等安全敏感操作应单独分级、默认关闭并强确认。
+
+### 暂不开放
+
+- 不对外暴露 `SetThreadToken`、`ImpersonateLoggedOnUser` 或
+  `AdjustTokenPrivileges`（调整访问令牌特权）；令牌创建、复制和提权仍只属于
+  Broker 内部权限层实现。`AdjustTokenPrivileges` 只能启用令牌原本已有的特权，
+  不能凭空增加权限。
+- 不把通过 `NtQueryInformationProcess`（NT 原生接口，不是稳定公开 Win32 API）
+  读取任意进程 PEB/命令行作为基础能力；它易受版本、位数、保护进程和权限影响，
+  命令行也经常包含敏感信息。
+- 不早期开放任意注册表写入、`RegSetKeySecurity` 或 `SetFileSecurityW`；不把
+  “测试文件能否被打开”宣称为可靠的“文件是否被占用”判断。
+- 不在第一阶段做窗口自动化。窗口句柄属于具体窗口站和登录会话，ZBroker 也
+  明确关闭 UIA（UI Automation）；窗口存在、可见和可交互是不同概念。
 
 ## 审计与安全边界
 

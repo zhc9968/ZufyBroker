@@ -304,6 +304,71 @@ protocol 9. The server accepts only clients at the same full executable path
 that possess the per-instance shared token. Frames are capped at a 64 KiB
 payload and at most 64 command-line arguments.
 
+## Native System API Roadmap
+
+> This section is a roadmap, not a claim that everything is already available
+> in 2.8.0. The current release ships `capabilities`, `environment`, and the
+> fixed `RunSystemOperation` catalog: `environment.get`, `process.list`,
+> `process.get`, `service.query`, `filesystem.stat`, and
+> `filesystem.create_directory`.
+
+The next stage is not to expose every Win32 API as an MCP tool. The goal is a
+**domain-level, fixed-allowlist, auditable Native System API**: agents receive
+stable operations while ZBroker composes one or more native APIs internally and
+enforces schemas, the selected token tier, pause gate, confirmation policy,
+timeouts, cancellation, result validation, and auditing in one place.
+
+Design rules:
+
+- Model domains such as `process.inspect`, `security.inspect_token`,
+  `service.inspect`, and `filesystem.inspect_security`, not raw API function
+  names.
+- Keep read-only inspection separate from mutation. The capability registry is
+  code-defined; callers cannot register arbitrary Win32 calls or load elevated
+  plug-ins.
+- Execute under the chosen real `admin` / `standard` / `guest` /
+  `trustedinstaller` token. Policy, confirmation, pause decisions, and audit are
+  enforced by the Broker, never trusted from the client.
+- Distinguish not-found, access-denied, unsupported, exited, and unknown fields.
+  Process identity uses PID plus creation time to detect PID reuse. Large ACL,
+  group, and process results need pagination or cursors rather than exceeding the
+  64 KiB protocol limit.
+
+Recommended order:
+
+1. Extend operation metadata with domain, fine-grained risk, pause class,
+   confirmation class, per-operation timeout, result limits, redaction, and
+   stable error codes, generated from one source for validation, CLI, and MCP.
+2. Add Windows Job Objects for kernel-owned process-tree and lifecycle control.
+   New tasks can be created suspended, assigned to the job, and resumed, avoiding
+   snapshot-only parent/PID weaknesses.
+3. Ship read-only inspectors first: Process (image, parent, creation time,
+   session, basic token summary, integrity), Token (SID, groups, privileges,
+   elevation/restricted state), Service (state, config, dependencies, account
+   summary), and File Security (owner, DACL/SACL where readable, inheritance,
+   reparse point, and `AccessCheck` for an explicit access mask).
+4. Build file, registry, service, device, and process monitoring on the existing
+   event-subscription API and Task IDs, including cancellation, timeouts,
+   backpressure, and explicit overflow signals.
+5. Add mutations last. Service control needs a protected-service deny list and
+   must never touch TrustedInstaller, Windows Update, Defender, or other critical
+   services. Registry writes and ACL changes need separate policy classes,
+   default-off configuration, and strong confirmation.
+
+Explicitly out of scope for the first phase:
+
+- Exposing `SetThreadToken`, `ImpersonateLoggedOnUser`, or
+  `AdjustTokenPrivileges` to callers. Token creation, duplication, and elevation
+  remain internal Broker privilege machinery.
+- Treating `NtQueryInformationProcess` command-line/PEB reads as a general
+  feature. They are version-, architecture-, protection-, and access-sensitive,
+  and command lines often contain secrets.
+- Early arbitrary registry writes, `RegSetKeySecurity`, or `SetFileSecurityW`;
+  also do not label an open-probe as a definitive “file is locked” answer.
+- Desktop/window automation in the first phase. Window handles belong to a
+  specific window station and logon session, ZBroker disables UIA, and existence,
+  visibility, and interactability are different properties.
+
 ## Audit and Security Boundaries
 
 Default audit log:
