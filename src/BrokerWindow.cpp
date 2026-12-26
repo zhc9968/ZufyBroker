@@ -39,6 +39,8 @@ namespace {
 
 constexpr int kAppIconResource = 101;
 constexpr std::size_t kQueuedOutputLimit = 4u * 1024u * 1024u;
+constexpr std::size_t kRenderBudgetPerTick = 32u * 1024u;
+constexpr ULONGLONG kTranscriptRefreshIntervalMs = 50;
 
 HICON LoadAppIcon(int width, int height) {
     return static_cast<HICON>(LoadImageW(
@@ -539,7 +541,7 @@ public:
 
         refreshTimer_ = window_.CreateTimer(400);
         refreshTimer_->Tick.connect([this] { Refresh(); });
-        runTimer_ = window_.CreateTimer(100);
+        runTimer_ = window_.CreateTimer(16);
         runTimer_->Tick.connect([this] {
             if (!exiting_) PollRunFromWindow();
         });
@@ -1248,6 +1250,8 @@ private:
         runState_ = state;
         runBusy_ = true;
         terminalBuffer_.Reset();
+        terminalRenderDirty_ = false;
+        lastTranscriptRefreshTick_ = 0;
         if (runIoOutput_) {
             runIoOutput_->ResetSession();
         }
@@ -1477,7 +1481,7 @@ private:
     void PollRunFromWindow() {
         if (!runBusy_ || !runState_) return;
         const auto state = runState_;
-        RenderInteractiveOutput(*state);
+        const bool outputDrained = RenderInteractiveOutput(*state);
         bool redirectOk = false;
         std::wstring redirectDetail;
         if (state->session &&
@@ -1498,10 +1502,10 @@ private:
             }
         }
         if (state->session && state->session->IsActive()) return;
+        if (!outputDrained) return;
 
         std::wstring error;
         const Reply reply = state->session->Result(&error);
-        RenderInteractiveOutput(*state);
         runState_.reset();
         runBusy_ = false;
         inWindowTaskSuspended_ = false;
@@ -1581,14 +1585,14 @@ private:
         }
     }
 
-    void RenderInteractiveOutput(const RunUiState& state) {
-        if (!runIoOutput_) return;
-        constexpr std::size_t kRenderBudget = 512u * 1024u;
+    bool RenderInteractiveOutput(const RunUiState& state) {
+        if (!runIoOutput_) return true;
         std::deque<OutputChunk> pending;
+        bool moreQueued = false;
         {
             RunUiState& mutableState = const_cast<RunUiState&>(state);
             std::lock_guard<std::mutex> lock(mutableState.ioMutex);
-            std::size_t budget = kRenderBudget;
+            std::size_t budget = kRenderBudgetPerTick;
             while (budget > 0 && !mutableState.output.empty()) {
                 OutputChunk chunk = std::move(mutableState.output.front());
                 mutableState.output.pop_front();
@@ -1614,14 +1618,27 @@ private:
                 pending.push_back(std::move(part));
                 mutableState.output.push_front(std::move(chunk));
             }
+            moreQueued = !mutableState.output.empty();
             mutableState.ioSpaceAvailable.notify_all();
         }
-        if (pending.empty()) return;
-        for (const auto& chunk : pending) {
-            terminalBuffer_.Feed(
-                DecodeTextBytes(chunk.bytes, state.encoding));
+        if (!pending.empty()) {
+            for (const auto& chunk : pending) {
+                terminalBuffer_.Feed(
+                    DecodeTextBytes(chunk.bytes, state.encoding));
+            }
+            terminalRenderDirty_ = true;
+        }
+        if (!terminalRenderDirty_) return !moreQueued;
+        const ULONGLONG now = GetTickCount64();
+        if (moreQueued && lastTranscriptRefreshTick_ != 0 &&
+            now - lastTranscriptRefreshTick_ <
+                kTranscriptRefreshIntervalMs) {
+            return false;
         }
         runIoOutput_->SetTranscript(terminalBuffer_.Text());
+        terminalRenderDirty_ = false;
+        lastTranscriptRefreshTick_ = now;
+        return !moreQueued;
     }
 
     void SubmitUiLine(const std::wstring& rawLine) {
@@ -2283,7 +2300,6 @@ private:
             return;
         }
 
-        PollRunFromWindow();
         PollNaturalConsoleTasks();
 
         const auto events = service_.Audit().Snapshot();
@@ -2403,6 +2419,8 @@ private:
     std::shared_ptr<TerminalEdit> runIoOutput_;
     std::shared_ptr<Label> runIoStatusLabel_;
     TerminalBuffer terminalBuffer_;
+    bool terminalRenderDirty_ = false;
+    ULONGLONG lastTranscriptRefreshTick_ = 0;
     std::shared_ptr<RunUiState> runState_;
     std::vector<std::shared_ptr<NaturalConsoleUiState>>
         naturalConsoleTasks_;
