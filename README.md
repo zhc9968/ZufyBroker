@@ -108,8 +108,8 @@ Copy-Item .\tmp_fast\no-kill-时间戳\ZBroker.exe .\standby\ZBroker.exe
 - **ZufyUI 模态确认**：确认框复用 ZufyUI MessageBox；主窗口和确认框均关闭 UIA。
 - **审计表可读性**：拒绝原因与终止原因保留在结果列并写入磁盘审计日志；所有单元格
   都有完整 tooltip，最后一列随窗口与前四列宽度变化自动填充剩余空间。
-- **新版 ZufyUI**：托盘与请求表格使用 `third_party/ZufyUI` 中固定的正式发布
-  快照，不使用旧版单个巨型兼容头。
+- **新版 ZufyUI**：固定到 `v2.3.3` 正式快照；`TextEdit` 增量编辑只失效受影响行，
+  终端输入与输出追加复用未修改行的 DWrite layout。
 
 ## 安全边界
 
@@ -137,7 +137,7 @@ powershell -ExecutionPolicy Bypass -File tools\run_tests.ps1
 
 ## 版本与升级
 
-当前版本为 2.4.7，默认实例使用 `ZBroker.Service.v7` 管道和 protocol 7。
+当前版本为 2.4.8，默认实例使用 `ZBroker.Service.v7` 管道和 protocol 7。
 `--instance=standby` 使用 `ZBroker.Service.standby.v7`、独立单例、独立令牌
 和独立审计目录。
 它与 2.0.x 及更早版本的管道协议不兼容。升级前先从旧托盘菜单退出旧服务；

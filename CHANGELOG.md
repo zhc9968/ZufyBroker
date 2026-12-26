@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.4.8
+
+- 更新 ZufyUI 正式快照到 `v2.3.3`（commit
+  `1e4f4aa53cc059bc940ecdfaef34375303a32a74`）：`TextEdit` 支持增量区间编辑、
+  行索引/行 layout 缓存迁移、局部失效、增量撤销重做与只读 `GetTextView()`。
+- `TerminalEdit` 改用零拷贝文本视图同步草稿，不再在每个输入字符上复制整份
+  transcript；组合文本通过右值 `SetText(std::wstring&&)` 传入，只对前后缀差异
+  区间更新，未变化的输出行复用已有 DWrite layout。
+- 单一终端输入流保持不变；“输出追加到历史末尾但位于当前输入之前”现在只重建
+  新增输出行与当前输入行，不再全量重建长滚动历史。
+
 ## 2.4.7
 
 - 协议升为 7，新增 `TerminateTask`。客户端 API

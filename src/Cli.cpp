@@ -445,7 +445,7 @@ std::wstring UsageText() {
 }
 
 std::wstring VersionText() {
-    return L"ZBroker 2.4.7 (protocol 7, task-id control)";
+    return L"ZBroker 2.4.8 (protocol 7, incremental terminal TextEdit)";
 }
 
 }  // namespace zb

@@ -24,6 +24,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -92,30 +93,32 @@ public:
         ApplyCombined(input_.size(), true);
     }
 
-    void SetTranscript(const std::wstring& transcript) {
+    void SetTranscript(std::wstring transcript) {
         if (transcript == transcript_) return;
-        const std::wstring oldTranscript = transcript_;
+        const std::size_t oldTranscriptLength = transcript_.size();
         const bool appended =
-            transcript.size() >= oldTranscript.size() &&
-            transcript.compare(0, oldTranscript.size(), oldTranscript) == 0;
+            transcript.size() >= oldTranscriptLength &&
+            transcript.compare(0, oldTranscriptLength, transcript_) == 0;
         const int oldCursor = GetCursorPosition();
         const int oldSelectionStart = GetSelectionStart();
         const int oldSelectionEnd = GetSelectionEnd();
         const bool wasAtEnd =
             oldCursor ==
-            static_cast<int>(oldTranscript.size() + input_.size());
-        transcript_ = transcript;
+            static_cast<int>(oldTranscriptLength + input_.size());
+        transcript_ = std::move(transcript);
         if (!appended) {
             ApplyCombined(transcript_.size() + input_.size(), true);
             return;
         }
         const TerminalSelectionMap mapping =
             RemapTerminalSelectionAfterAppend(
-                static_cast<int>(oldTranscript.size()),
+                static_cast<int>(oldTranscriptLength),
                 static_cast<int>(transcript_.size()), input_.size(),
                 oldCursor, oldSelectionStart, oldSelectionEnd);
         syncing_ = true;
-        SetText(transcript_ + input_);
+        std::wstring combined = transcript_;
+        combined += input_;
+        SetText(std::move(combined));
         if (mapping.hasSelection) {
             SetSelection(mapping.anchor, mapping.cursor);
         } else {
@@ -257,33 +260,42 @@ private:
     }
 
     void SyncFromControl() {
-        const std::wstring full = GetText();
-        if (full.rfind(transcript_, 0) != 0) {
+        const std::wstring_view full = GetTextView();
+        if (full.size() < transcript_.size()) {
             // Keep the immutable transcript authoritative if a weird edit
             // path touched it.
             ApplyCombined(transcript_.size(), true);
             return;
         }
-        input_ = full.substr(transcript_.size());
-        std::wstring singleLine;
-        singleLine.reserve(input_.size());
-        for (const wchar_t ch : input_) {
-            if (ch != L'\r' && ch != L'\n') singleLine.push_back(ch);
+        const std::wstring_view inputView =
+            full.substr(transcript_.size());
+        bool changed = false;
+        for (const wchar_t ch : inputView) {
+            if (ch == L'\r' || ch == L'\n') {
+                changed = true;
+                break;
+            }
         }
-        const bool changed = singleLine != input_;
         const int cursor = GetCursorPosition();
         if (changed) {
-            input_ = std::move(singleLine);
+            input_.clear();
+            input_.reserve(inputView.size());
+            for (const wchar_t ch : inputView) {
+                if (ch != L'\r' && ch != L'\n') input_.push_back(ch);
+            }
             ApplyCombined(transcript_.size() + input_.size(), true);
             return;
         }
+        input_.assign(inputView.data(), inputView.size());
         const int boundary = static_cast<int>(transcript_.size());
         if (cursor < boundary) SetCursorPosition(boundary);
     }
 
     void ApplyCombined(std::size_t cursorPosition, bool revealCursor) {
         syncing_ = true;
-        SetText(transcript_ + input_);
+        std::wstring combined = transcript_;
+        combined += input_;
+        SetText(std::move(combined));
         SetCursorPosition(static_cast<int>(
             (std::min)(cursorPosition, transcript_.size() + input_.size())));
         if (revealCursor) {

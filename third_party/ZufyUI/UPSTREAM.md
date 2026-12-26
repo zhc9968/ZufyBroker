@@ -1,10 +1,10 @@
 # ZufyUI vendor snapshot
 
 - Upstream: `https://github.com/zhc9968/ZufyUI`
-- Version: `2.3.2`
-- Commit: `8d515cd987a352688dc7c38ac87913fce6b74b1e`
-- Commit date: `2026-12-25 22:44:03 +0800`
-- Copied on: `2026-12-25`
+- Version: `2.3.3`
+- Commit: `1e4f4aa53cc059bc940ecdfaef34375303a32a74`
+- Commit date: `2026-12-26 10:43:01 +0800`
+- Copied on: `2026-12-26`
 
 `include/` is a direct copy of the upstream `src/include/` tree at that
 commit. No vendored header is edited locally. `LICENSE` and `README.md` are
