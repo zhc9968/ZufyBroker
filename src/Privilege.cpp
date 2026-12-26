@@ -4,6 +4,7 @@
 #include "Security.h"
 
 #include <sddl.h>
+#include <shellapi.h>
 #include <tlhelp32.h>
 #include <winsvc.h>
 
@@ -550,7 +551,86 @@ bool AcquireTrustedInstallerToken(HANDLE* primary, std::wstring* error) {
     return true;
 }
 
+bool IsExistingFile(const std::wstring& path) {
+    if (path.empty()) return false;
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+           (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+std::wstring AbsolutePath(const std::wstring& input,
+                          const std::wstring& workingDirectory) {
+    if (input.empty()) return {};
+    std::wstring candidate = input;
+    const bool absolute =
+        (candidate.size() >= 2 && candidate[1] == L':') ||
+        (candidate.size() >= 2 && candidate[0] == L'\\' &&
+         candidate[1] == L'\\') ||
+        (!candidate.empty() && candidate[0] == L'\\');
+    if (!absolute && !workingDirectory.empty()) {
+        candidate = workingDirectory;
+        if (!candidate.empty() && candidate.back() != L'\\' &&
+            candidate.back() != L'/') {
+            candidate.push_back(L'\\');
+        }
+        candidate += input;
+    }
+    const DWORD required =
+        GetFullPathNameW(candidate.c_str(), 0, nullptr, nullptr);
+    if (required == 0) return {};
+    std::vector<wchar_t> buffer(required + 1);
+    const DWORD length = GetFullPathNameW(
+        candidate.c_str(), static_cast<DWORD>(buffer.size()),
+        buffer.data(), nullptr);
+    if (length == 0 || length >= buffer.size()) return {};
+    return std::wstring(buffer.data(), length);
+}
+
+std::wstring ResolvePathCandidate(const std::wstring& input,
+                                  const std::wstring& workingDirectory) {
+    const std::wstring full = AbsolutePath(input, workingDirectory);
+    if (full.empty()) return {};
+    const std::wstring extension = FileNameOf(full);
+    const bool hasExtension =
+        extension.find(L'.') != std::wstring::npos;
+    if (!hasExtension && IsExistingFile(full + L".exe")) {
+        return full + L".exe";
+    }
+    if (IsExistingFile(full)) return full;
+    if (hasExtension && IsExistingFile(full + L".exe")) {
+        return full + L".exe";
+    }
+    return {};
+}
+
+std::wstring ResolveBareExecutable(const std::wstring& token) {
+    const bool hasExtension =
+        FileNameOf(token).find(L'.') != std::wstring::npos;
+    std::vector<wchar_t> buffer(32768);
+    DWORD length = SearchPathW(
+        nullptr, token.c_str(), hasExtension ? nullptr : L".exe",
+        static_cast<DWORD>(buffer.size()), buffer.data(), nullptr);
+    if (length > 0 && length < buffer.size()) {
+        return std::wstring(buffer.data(), length);
+    }
+    return {};
+}
+
+bool ContainsPathSeparator(const std::wstring& value) {
+    return value.find_first_of(L"\\/:") != std::wstring::npos;
+}
+
+void AddUniqueCandidate(std::vector<std::wstring>* candidates,
+                        const std::wstring& candidate) {
+    if (candidate.empty()) return;
+    for (const auto& existing : *candidates) {
+        if (_wcsicmp(existing.c_str(), candidate.c_str()) == 0) return;
+    }
+    candidates->push_back(candidate);
+}
+
 bool LaunchWithToken(HANDLE token, DWORD logonFlags,
+                     const std::wstring& applicationName,
                      const std::wstring& commandLine,
                      const std::wstring& workingDirectory, bool setDesktop,
                      DWORD creationFlags, PROCESS_INFORMATION* process,
@@ -568,7 +648,7 @@ bool LaunchWithToken(HANDLE token, DWORD logonFlags,
     }
     PROCESS_INFORMATION created{};
     if (!CreateProcessWithTokenW(
-            token, logonFlags, nullptr, mutableLine.data(),
+            token, logonFlags, applicationName.c_str(), mutableLine.data(),
             creationFlags | CREATE_UNICODE_ENVIRONMENT, nullptr,
             workingDirectory.c_str(), &startup, &created)) {
         if (error) {
@@ -582,6 +662,83 @@ bool LaunchWithToken(HANDLE token, DWORD logonFlags,
 }
 
 }  // namespace
+
+bool ResolveCommandApplication(const std::wstring& commandLine,
+                               const std::wstring& workingDirectory,
+                               std::wstring* applicationName,
+                               std::wstring* error) {
+    if (!applicationName) return false;
+    applicationName->clear();
+    std::size_t begin = 0;
+    while (begin < commandLine.size() &&
+           (commandLine[begin] == L' ' || commandLine[begin] == L'\t')) {
+        ++begin;
+    }
+    if (begin >= commandLine.size()) {
+        if (error) *error = L"命令行为空，无法确定可执行文件";
+        return false;
+    }
+    const std::wstring trimmed = commandLine.substr(begin);
+    const bool quoted = trimmed.front() == L'"';
+
+    int argumentCount = 0;
+    LPWSTR* parsed =
+        CommandLineToArgvW(trimmed.c_str(), &argumentCount);
+    std::wstring token;
+    if (parsed && argumentCount > 0) {
+        token = parsed[0];
+    }
+    if (parsed) LocalFree(parsed);
+    if (token.empty()) {
+        if (error) *error = L"无法从命令行解析可执行文件";
+        return false;
+    }
+
+    std::wstring resolved;
+    if (!ContainsPathSeparator(token)) {
+        resolved = ResolveBareExecutable(token);
+    } else {
+        resolved = ResolvePathCandidate(token, workingDirectory);
+    }
+    if (!resolved.empty() &&
+        (quoted || !ContainsPathSeparator(token))) {
+        *applicationName = std::move(resolved);
+        return true;
+    }
+    if (quoted) {
+        if (error) {
+            *error = L"带引号的可执行文件不存在：" + token;
+        }
+        return false;
+    }
+
+    std::vector<std::wstring> candidates;
+    AddUniqueCandidate(&candidates, resolved);
+    for (std::size_t index = 0; index < trimmed.size(); ++index) {
+        if (trimmed[index] != L' ' && trimmed[index] != L'\t') continue;
+        if (index == 0) continue;
+        const std::wstring prefix = trimmed.substr(0, index);
+        if (prefix.find(L'"') != std::wstring::npos) break;
+        AddUniqueCandidate(
+            &candidates,
+            ResolvePathCandidate(prefix, workingDirectory));
+    }
+    if (candidates.size() == 1) {
+        *applicationName = std::move(candidates.front());
+        return true;
+    }
+    if (candidates.size() > 1) {
+        if (error) {
+            *error =
+                L"命令行中的可执行文件路径存在歧义；请为带空格的路径加双引号";
+        }
+        return false;
+    }
+    if (error) {
+        *error = L"无法确定或找不到可执行文件：" + token;
+    }
+    return false;
+}
 
 const wchar_t* PrivilegeWireName(PrivilegeLevel level) {
     switch (level) {
@@ -656,6 +813,11 @@ bool LaunchProcessWithPrivilege(PrivilegeLevel level,
                                 DWORD extraCreationFlags) {
     if (!process) return false;
     *process = {};
+    std::wstring applicationName;
+    if (!ResolveCommandApplication(commandLine, workingDirectory,
+                                   &applicationName, error)) {
+        return false;
+    }
     // Natural launch class: inherit the OS decision. Console-subsystem apps
     // normally get a visible console (like Win+R); GUI apps decide their own
     // window; background apps stay background. Hidden mode only suppresses a
@@ -679,7 +841,8 @@ bool LaunchProcessWithPrivilege(PrivilegeLevel level,
             startup.hStdError = stdio->error;
         }
         if (!CreateProcessW(
-                nullptr, mutableLine.data(), nullptr, nullptr,
+                applicationName.c_str(), mutableLine.data(), nullptr,
+                nullptr,
                 stdio != nullptr,
                 creationFlags | CREATE_UNICODE_ENVIRONMENT, nullptr,
                 workingDirectory.c_str(), &startup, process)) {
@@ -710,9 +873,9 @@ bool LaunchProcessWithPrivilege(PrivilegeLevel level,
     }
     if (!rawToken) return false;
     UniqueHandle token(rawToken);
-    return LaunchWithToken(token.get(), logonFlags, commandLine,
-                           workingDirectory, setDesktop, creationFlags,
-                           process, error, stdio);
+    return LaunchWithToken(token.get(), logonFlags, applicationName,
+                           commandLine, workingDirectory, setDesktop,
+                           creationFlags, process, error, stdio);
 }
 
 }  // namespace zb

@@ -55,11 +55,14 @@ MCP Server 本身以普通权限运行，**不会因为 Agent 调用它而获得
 
 ```powershell
 .\dist\ZBroker.exe ensure
-.\dist\ZBroker.exe ping
+.\dist\ZBroker.exe status
 ```
 
 如果服务未运行，Agent 调用 `zbroker_status` 或 `zbroker_run` 会得到
-`MCP_CLIENT_ERROR` 工具错误，而不是在 MCP 进程里偷偷请求 UAC。
+`MCP_CLIENT_ERROR` 工具错误，而不是在 MCP 进程里偷偷请求 UAC。若用户在 UI
+暂停服务：基础响应开启时，agent 可从 `zbroker_status.data.service` 读取
+`paused/pauseReason`，只读工具与终止/挂起仍可用，其它调用返回
+`SERVICE_PAUSED`；基础响应关闭时管道静默断开，MCP 层表现为客户端连接错误。
 
 ### 2. 配置宿主启动 MCP Server
 
@@ -142,7 +145,7 @@ codex mcp add zbroker -- "C:\Tools\ZBroker\ZBroker.exe" mcp --stdio
 大多数宿主会显示 MCP Server 的工具列表，并在第一次调用前要求用户确认。你应确认：
 
 - 服务器显示为 `zbroker`；
-- 工具数量为 9；
+- 工具数量为 12；
 - 工具名称以 `zbroker_` 开头；
 - 权限层参数没有被宿主自动改成 `admin`；
 - 宿主不会把密码或令牌放进 `command_line`。
@@ -153,7 +156,10 @@ ZufyUI 确认框、ZBroker 自身策略、宿主工具确认是三层独立机�
 
 | 工具 | 读写/危险性 | 作用 |
 | --- | --- | --- |
-| `zbroker_status` | 只读 | 检查服务、协议和认证状态 |
+| `zbroker_status` | 只读 | 完整服务/暂停/worker/任务/审计/策略/环境快照 |
+| `zbroker_capabilities` | 只读 | 能力目录、参数 schema、策略与暂停可用性 |
+| `zbroker_environment` | 只读 | Windows 版本、架构、会话、完整性、内存、代码页与 shell |
+| `zbroker_system_operation` | 混合 | 固定结构化操作；只读与变更型共用，需显式权限层 |
 | `zbroker_run` | 写 / 有破坏性 | 用显式权限层运行一条命令；可捕获有界输出、启用自然启动类或真实控制台 |
 | `zbroker_list_tasks` | 只读 | 列出活动与最近完成任务 |
 | `zbroker_task_status` | 只读 | 按任务 ID 查询状态与最终结果 |
@@ -187,6 +193,23 @@ ZufyUI 确认框、ZBroker 自身策略、宿主工具确认是三层独立机�
 - 调用可能阻塞最多 120 秒；超时返回 `STILL_RUNNING` 和 `task_id`，之后用
   `zbroker_task_status`、`zbroker_wait_task` 或终止工具继续管理。
 
+### `zbroker_system_operation` 参数
+
+```json
+{
+  "operation": "process.list",
+  "privilege": "standard",
+  "parameters": {"nameContains": "cmd", "limit": 20}
+}
+```
+
+`operation` 与 `privilege` 必填，`parameters` 是对应 schema 的对象。当前固定
+操作：`environment.get`、`process.list`、`process.get`、`service.query`、
+`filesystem.stat`（只读）与 `filesystem.create_directory`（变更）。参数由 MCP
+进程序列化后走 Broker 管道与 STDIN helper，不经过 shell。变更型操作遵守
+`ConfirmRun` 并写 `Operation` 审计；暂停期间只读操作在基础响应开启时可用，
+变更操作返回 `SERVICE_PAUSED`。
+
 ## 协议兼容
 
 `ZBroker.exe mcp --stdio` 是 dual-era（双代兼容）服务端：
@@ -210,8 +233,8 @@ stdio 规则：
 ## 安全建议
 
 - 不要把 ZBroker MCP 同时配置给不可信的 Agent 或共享给未知用户。
-- 在 ZBroker 安全设置中保持 `ConfirmRun`、`ConfirmTrustedInstaller`、
-  `ConfirmKill` 和调用者黑白名单；MCP 进程也会走这些策略。
+- 新安装默认 `ConfirmRun=true`、`ConfirmTrustedInstaller=true`、
+  `ConfirmKill=true`，并保留调用者黑白名单；MCP 进程也会走这些策略。
 - 优先使用 `guest` 或 `standard`；`admin` 只用于确有必要且用户明确确认的操作。
 - 不要把密码、访问令牌、私钥放在 `command_line`、`working_directory` 或工具
   描述中。需要 stdin 秘密输入的长期会话不在本版本 MCP 工具中暴露。
@@ -222,7 +245,7 @@ stdio 规则：
 
 ## 当前版本边界与后续
 
-当前 2.7.0 的 MCP 首版聚焦工具调用，尚未实现：
+当前 2.8.0 聚焦工具调用与系统感知，尚未实现：
 
 - MCP resources / prompts；
 - `progressToken` 对应的 `notifications/progress` 实时进度通知；

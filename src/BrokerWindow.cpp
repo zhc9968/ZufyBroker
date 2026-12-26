@@ -1016,6 +1016,16 @@ private:
         refresh->Clicked.connect([this] { Refresh(); });
         actions->AddChild(refresh);
 
+        servicePauseButton_ = std::make_shared<Button>(L"暂停服务");
+        servicePauseButton_->SetWidth(112.0f);
+        servicePauseButton_->SetHeight(34.0f);
+        servicePauseButton_->SetHorizontalStretchWeight(0.0f);
+        servicePauseButton_->SetToolTip(
+            L"暂停服务请求闸门并填写暂停原因；可在同页恢复");
+        servicePauseButton_->Clicked.connect(
+            [this] { OnServicePauseButtonClicked(); });
+        actions->AddChild(servicePauseButton_);
+
         auto exit = std::make_shared<Button>(L"退出服务");
         exit->SetWidth(104.0f);
         exit->SetHeight(34.0f);
@@ -2647,6 +2657,10 @@ private:
                      L"允许通过 ntdll 的 NtSuspendProcess / NtResumeProcess "
                      L"操作任务及进程树",
                      &policyAllowSuspend_);
+        AddPolicyRow(behaviorColumn, L"暂停后允许基础响应",
+                     L"开启时暂停期间允许状态/能力/环境/任务查询及终止/挂起；"
+                     L"关闭后暂停期间所有管道请求均静默断开，UI 进程内操作仍可用",
+                     &policyAllowBasicWhenPaused_);
         behavior->SetContent(behaviorColumn);
         content->AddChild(behavior);
 
@@ -2734,6 +2748,8 @@ private:
         policyAllowWindow_->SetOn(policy.allowWindow);
         policyAllowConsole_->SetOn(policy.allowConsole);
         policyAllowSuspend_->SetOn(policy.allowSuspend);
+        policyAllowBasicWhenPaused_->SetOn(
+            policy.allowBasicResponsesWhilePaused);
         policyCallerMode_->SetSelectedIndex(
             static_cast<int>(policy.callerMode));
         std::wstring list;
@@ -2769,6 +2785,8 @@ private:
         policy.allowWindow = policyAllowWindow_->IsOn();
         policy.allowConsole = policyAllowConsole_->IsOn();
         policy.allowSuspend = policyAllowSuspend_->IsOn();
+        policy.allowBasicResponsesWhilePaused =
+            policyAllowBasicWhenPaused_->IsOn();
         policy.callerMode = static_cast<CallerListMode>(
             std::clamp(policyCallerMode_->GetSelectedIndex(), 0, 2));
         std::wstringstream lines(policyCallerList_->GetText());
@@ -2819,6 +2837,38 @@ private:
         ShellExecuteW(window_.GetHwnd(), L"open",
                       service_.Audit().Path().c_str(), nullptr, nullptr,
                       SW_SHOWNORMAL);
+    }
+
+    void OnServicePauseButtonClicked() {
+        const ServicePauseSnapshot pause = service_.PauseState();
+        if (pause.paused) {
+            std::wstring error;
+            if (service_.ResumeService(&error)) {
+                ShowTransientNotice(L"服务已恢复，新的创建与恢复任务请求已放行");
+            } else {
+                ShowTransientNotice(L"恢复服务失败：" + error);
+            }
+            return;
+        }
+        ConfirmationRequest request;
+        request.title = L"暂停服务确认";
+        request.message =
+            L"暂停后，外部与窗口内的新建任务、恢复任务及变更型结构化操作都会被"
+            L"服务端拒绝；基础查询、终止任务、挂起任务和管理 UI 操作仍可使用。"
+            L"\n现有任务不会自动挂起，也不会因暂停而终止。";
+        request.reasonLabel = L"暂停原因（会显示在服务状态并写入审计）";
+        request.reasonPlaceholder = L"例如：维护、只读观察、防止新增自动化任务";
+        const ConfirmationDecision decision =
+            ShowZufyConfirmation(request);
+        if (!decision.confirmed) return;
+        std::wstring error;
+        if (!service_.PauseService(decision.reason, &error)) {
+            ShowTransientNotice(L"暂停服务失败：" + error);
+            return;
+        }
+        const std::wstring reason =
+            decision.reason.empty() ? L"未填写" : decision.reason;
+        ShowTransientNotice(L"服务已暂停｜原因：" + reason);
     }
 
     void RequestStop() {
@@ -2912,15 +2962,51 @@ private:
         SetLabelTextIfChanged(problemsValue_,
                               std::to_wstring(denied) + L" / " +
                                   std::to_wstring(failure));
+        const ServicePauseSnapshot pause = service_.PauseState();
+        if (statusBadge_) {
+            if (pause.paused) {
+                SetLabelTextIfChanged(statusBadge_, L"● 服务已暂停");
+                statusBadge_->SetBackgroundColor(Argb(38, 202, 138, 4));
+                statusBadge_->SetTextColor(Argb(255, 154, 103, 0));
+                const std::wstring reason =
+                    pause.reason.empty() ? L"未填写" : pause.reason;
+                statusBadge_->SetToolTip(
+                    L"暂停原因：" + reason + L"\r\n暂停时间：" +
+                    pause.pausedAt + L"\r\n已暂停 " +
+                    std::to_wstring(pause.durationSeconds) + L" 秒");
+            } else {
+                SetLabelTextIfChanged(statusBadge_, L"● 服务运行中");
+                statusBadge_->SetBackgroundColor(Argb(36, 25, 135, 84));
+                statusBadge_->SetTextColor(Argb(255, 24, 125, 75));
+                statusBadge_->SetToolTip(L"服务请求闸门正常开放");
+            }
+        }
+        if (servicePauseButton_) {
+            servicePauseButton_->SetText(
+                pause.paused ? L"恢复服务" : L"暂停服务");
+            servicePauseButton_->SetToolTip(
+                pause.paused
+                    ? L"恢复服务请求闸门；原暂停原因：" +
+                          (pause.reason.empty() ? std::wstring(L"未填写")
+                                                : pause.reason)
+                    : L"暂停服务请求闸门并填写暂停原因；可在同页恢复");
+        }
         const bool noticeVisible =
             !transientNotice_.empty() &&
             GetTickCount64() < transientNoticeUntil_;
         if (!noticeVisible) transientNotice_.clear();
         if (overviewNoticeLabel_) {
+            const std::wstring pausedNotice =
+                L"服务已暂停｜原因：" +
+                (pause.reason.empty() ? std::wstring(L"未填写")
+                                      : pause.reason) +
+                L"｜基础查询、终止与挂起可用；新建和恢复任务被服务端拒绝";
             const std::wstring overviewNotice =
                 noticeVisible
                     ? transientNotice_
-                    : L"提示：点击“服务进程”卡片可复制 PID；代理任务与客户端请求已在“任务管理”页合并展示。";
+                    : (pause.paused
+                           ? pausedNotice
+                           : L"提示：点击“服务进程”卡片可复制 PID；可暂停服务闸门或管理统一任务与请求。");
             SetLabelTextIfChanged(overviewNoticeLabel_, overviewNotice);
             overviewNoticeLabel_->SetToolTip(overviewNotice);
         }
@@ -2933,6 +3019,7 @@ private:
     std::shared_ptr<Label> auditPathLabel_;
     std::shared_ptr<Label> summaryLabel_;
     std::shared_ptr<Label> overviewNoticeLabel_;
+    std::shared_ptr<Button> servicePauseButton_;
     std::wstring transientNotice_;
     ULONGLONG transientNoticeUntil_ = 0;
     std::shared_ptr<Label> pidValue_;
@@ -2989,6 +3076,7 @@ private:
     std::shared_ptr<ToggleSwitch> policyAllowWindow_;
     std::shared_ptr<ToggleSwitch> policyAllowConsole_;
     std::shared_ptr<ToggleSwitch> policyAllowSuspend_;
+    std::shared_ptr<ToggleSwitch> policyAllowBasicWhenPaused_;
     std::shared_ptr<ComboBox> policyCallerMode_;
     std::shared_ptr<SteadyCaretTextEdit> policyCallerList_;
     std::shared_ptr<Label> policyStatusLabel_;

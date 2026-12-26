@@ -4,6 +4,7 @@
 #include "Common.h"
 #include "Privilege.h"
 #include "Protocol.h"
+#include "SystemOperations.h"
 
 #include <windows.h>
 
@@ -22,7 +23,6 @@ constexpr wchar_t kModernVersion[] = L"2026-07-28";
 constexpr wchar_t kLegacyLatestVersion[] = L"2025-11-25";
 constexpr wchar_t kServerName[] = L"zbroker";
 constexpr wchar_t kServerTitle[] = L"ZBroker";
-constexpr wchar_t kServerVersion[] = L"2.7.2";
 constexpr wchar_t kServerInstructions[] =
     L"ZBroker executes commands on this local Windows machine through an "
     L"authenticated, policy-controlled provider. Choose the least privilege "
@@ -32,14 +32,18 @@ constexpr wchar_t kServerInstructions[] =
     L"Never put passwords, tokens, or other secrets in command_line. Broker "
     L"policy, caller lists, audit logging, and user confirmation prompts "
     L"still apply to every tool call. Long commands may return STILL_RUNNING "
-    L"with a task_id; use task status or wait tools rather than guessing.";
+    L"with a task_id; use task status or wait tools rather than guessing. "
+    L"Call zbroker_status and zbroker_capabilities first when unsure about "
+    L"Windows environment, current pause state, policy, or structured "
+    L"operations. While the user has paused the service, only basic queries "
+    L"and workload-reducing actions such as terminate/suspend are accepted.";
 constexpr std::size_t kMaxMcpLineBytes = 4u * 1024u * 1024u;
 
 json::Value MakeServerInfo() {
     json::Value info = json::Value::MakeObject();
     info.Set(L"name", json::Value::MakeString(kServerName));
     info.Set(L"title", json::Value::MakeString(kServerTitle));
-    info.Set(L"version", json::Value::MakeString(kServerVersion));
+    info.Set(L"version", json::Value::MakeString(kBrokerVersion));
     return info;
 }
 
@@ -100,7 +104,7 @@ json::Value BuildTools() {
       {
         "name": "zbroker_status",
         "title": "ZBroker service status",
-        "description": "Check whether the local ZBroker service is running and authenticated. Read-only.",
+        "description": "Return a comprehensive structured snapshot of the local ZBroker service: pause state and reason, workers, tasks, audit counters, policy, Windows environment, and capability summary. Read-only.",
         "inputSchema": {
           "type": "object",
           "properties": {},
@@ -111,6 +115,74 @@ json::Value BuildTools() {
           "readOnlyHint": true,
           "destructiveHint": false,
           "idempotentHint": true,
+          "openWorldHint": false
+        }
+      },
+      {
+        "name": "zbroker_capabilities",
+        "title": "Discover ZBroker capabilities",
+        "description": "Return the fixed capability catalog with parameter schemas, policy gates, surfaces, and whether each capability is currently enabled under the service pause state. Read-only.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "annotations": {
+          "title": "Discover ZBroker capabilities",
+          "readOnlyHint": true,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        }
+      },
+      {
+        "name": "zbroker_environment",
+        "title": "Get Windows environment awareness",
+        "description": "Return Windows version/build, architecture, session, elevation, integrity level, memory, code pages, paths, and available shell executables. Read-only.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "annotations": {
+          "title": "Get Windows environment awareness",
+          "readOnlyHint": true,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        }
+      },
+      {
+        "name": "zbroker_system_operation",
+        "title": "Run structured Windows system operation",
+        "description": "Execute one fixed structured operation without shell parsing, using an explicit privilege tier. Read-only operations are environment.get, process.list, process.get, service.query, and filesystem.stat. filesystem.create_directory is mutating, requires confirmation policy, and is rejected while the service is paused.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "operation": {
+              "type": "string",
+              "enum": ["environment.get", "process.list", "process.get", "service.query", "filesystem.stat", "filesystem.create_directory"],
+              "description": "Fixed operation ID from zbroker_capabilities."
+            },
+            "privilege": {
+              "type": "string",
+              "enum": ["admin", "standard", "guest", "trustedinstaller"],
+              "description": "Explicit token tier used to run the same-EXE operation helper."
+            },
+            "parameters": {
+              "type": "object",
+              "default": {},
+              "description": "Operation-specific object matching the schema returned by zbroker_capabilities."
+            }
+          },
+          "required": ["operation", "privilege"],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "title": "Run structured Windows system operation",
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": false,
           "openWorldHint": false
         }
       },
@@ -580,6 +652,39 @@ McpToolOutcome HandleRunTool(const json::Value& arguments) {
     return BrokerOutcome(invoked, reply, error);
 }
 
+McpToolOutcome HandleSystemOperationTool(const json::Value& arguments) {
+    const json::Value* operation = RequiredString(arguments, L"operation");
+    if (!operation || operation->scalar.empty()) {
+        return ToolError(L"operation 必须是结构化操作 ID");
+    }
+    if (!FindSystemOperation(operation->scalar)) {
+        return ToolError(L"未知结构化操作：" + operation->scalar);
+    }
+    const json::Value* privilegeValue =
+        RequiredString(arguments, L"privilege");
+    if (!privilegeValue) {
+        return ToolError(
+            L"privilege 必须是 admin、standard、guest 或 trustedinstaller");
+    }
+    PrivilegeLevel privilege = PrivilegeLevel::Admin;
+    if (!ParsePrivilege(privilegeValue->scalar, &privilege)) {
+        return ToolError(L"privilege 无效：" + privilegeValue->scalar);
+    }
+    json::Value parameters = json::Value::MakeObject();
+    if (const json::Value* value = arguments.Find(L"parameters")) {
+        if (!value->IsObject()) {
+            return ToolError(L"parameters 必须是 JSON 对象");
+        }
+        parameters = *value;
+    }
+    Reply reply;
+    std::wstring error;
+    const bool invoked = RunSystemOperationViaBroker(
+        operation->scalar, privilege, json::Stringify(parameters), &reply,
+        &error);
+    return BrokerOutcome(invoked, reply, error);
+}
+
 McpToolOutcome HandleTaskTool(const std::wstring& name,
                               const json::Value& arguments) {
     std::uint64_t taskId = 0;
@@ -924,8 +1029,23 @@ McpToolOutcome HandleBrokerMcpTool(const std::wstring& name,
     if (name == L"zbroker_status") {
         Reply reply;
         std::wstring error;
-        const bool invoked = PingBroker(&reply, &error);
+        const bool invoked = StatusViaBroker(&reply, &error);
         return BrokerOutcome(invoked, reply, error);
+    }
+    if (name == L"zbroker_capabilities") {
+        Reply reply;
+        std::wstring error;
+        const bool invoked = ListCapabilitiesViaBroker(&reply, &error);
+        return BrokerOutcome(invoked, reply, error);
+    }
+    if (name == L"zbroker_environment") {
+        Reply reply;
+        std::wstring error;
+        const bool invoked = GetEnvironmentViaBroker(&reply, &error);
+        return BrokerOutcome(invoked, reply, error);
+    }
+    if (name == L"zbroker_system_operation") {
+        return HandleSystemOperationTool(arguments);
     }
     if (name == L"zbroker_run") return HandleRunTool(arguments);
     if (name == L"zbroker_list_tasks") {

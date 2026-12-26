@@ -19,8 +19,8 @@ requests over a local named pipe with structured auditing.
 
 | Item | Value |
 | --- | --- |
-| Current version | 2.7.2 |
-| Protocol | protocol 8 |
+| Current version | 2.8.0 |
+| Protocol | protocol 9 |
 | Platform | Windows 10 / 11 x64 |
 | Distribution | Single `ZBroker.exe` |
 | Language | C++20 / MSVC |
@@ -32,8 +32,8 @@ requests over a local named pipe with structured auditing.
 ## What ZBroker Does
 
 - **One binary, two roles**: without arguments (or with `serve`) it starts the
-  administrator tray service. With `ensure`, `ping`, `run`, `kill`, or `tasks`
-  it acts as the client.
+  administrator tray service. With `ensure`, `status`, `capabilities`,
+  `environment`, `system`, `run`, `kill`, or `tasks` it acts as the client.
 - **One UAC, long-lived service**: `ensure` elevates once. Subsequent
   standard-user calls use an authenticated local named pipe.
 - **Four real token tiers**: `admin`, `standard`, `guest`, and
@@ -46,12 +46,22 @@ requests over a local named pipe with structured auditing.
   redirection of an already-running task to a new console.
 - **Policy and audit**: per-instance HKLM policy, caller whitelist/blacklist,
   confirmation policy, bounded capture, structured JSON Lines audit.
+- **Service pause gate**: the UI can pause the service, record/display a reason,
+  keep basic queries and workload-reducing actions available, and block new or
+  resumed tasks server-side. Disabling basic responses makes paused pipes go
+  completely silent.
+- **Agent system awareness**: `status`, `environment`, and `capabilities`
+  return structured OS/runtime state, policy/pause/task health, and parameter
+  schemas.
+- **Structured system operations**: a fixed catalog runs through a same-EXE
+  helper using stdin JSON instead of a shell, still under explicit privilege,
+  policy, confirmation, pause gate, and audit.
 - **Isolated instances**: `--instance=<id>` creates independent pipes,
   singleton, token store, and audit path for side-by-side validation.
 - **Rich local UI**: service metrics, command runner, a unified task-and-request
   table, and security settings with live filters, semantic colors, tooltips,
   and context menus.
-- **MCP server for agents**: `ZBroker.exe mcp --stdio` exposes nine
+- **MCP server for agents**: `ZBroker.exe mcp --stdio` exposes twelve
   policy-controlled and audited tools to MCP hosts. It supports both modern
   `2026-07-28` and legacy `2025-11-25` protocol eras.
 
@@ -96,11 +106,23 @@ The result is written under `tmp_fast\no-kill-<timestamp>\ZBroker.exe`.
 
 ```powershell
 .\dist\ZBroker.exe ensure
-.\dist\ZBroker.exe ping
+.\dist\ZBroker.exe status
+.\dist\ZBroker.exe capabilities
+.\dist\ZBroker.exe environment
 ```
 
 `ensure` starts the same executable through `runas` and requests one UAC
-approval. You can also double-click `ZBroker.exe`.
+approval. You can also double-click `ZBroker.exe`. `status` returns one JSON
+line whose `data` contains service/worker/pause state, task and audit counters,
+policy, a Windows environment snapshot, and a capability summary.
+
+Structured operations require an explicit tier and accept sensitive parameters
+from a file or stdin:
+
+```powershell
+.\dist\ZBroker.exe system process.list --as=standard --params='{"limit":20}'
+'{"path":"C:\\Windows"}' | .\dist\ZBroker.exe system filesystem.stat --as=standard --params-stdin
+```
 
 ### Run commands
 
@@ -139,11 +161,13 @@ the authenticated local named pipe to the already-running ZBroker service;
 that service still enforces policy, user confirmations, same-path/token
 authentication, and audit logging.
 
-Initial tools: `zbroker_status`, `zbroker_run`, `zbroker_list_tasks`,
+Current tools: `zbroker_status`, `zbroker_capabilities`, `zbroker_environment`,
+`zbroker_system_operation`, `zbroker_run`, `zbroker_list_tasks`,
 `zbroker_task_status`, `zbroker_wait_task`, `zbroker_terminate_task`,
 `zbroker_suspend_task`, `zbroker_resume_task`, and `zbroker_kill_process`.
-`zbroker_run` requires an explicit privilege tier, adds no implicit shell, and
-does not default to `admin`.
+`zbroker_run` and `zbroker_system_operation` require an explicit privilege tier,
+add no implicit shell, and do not default to `admin`. While paused, mutation
+tools fail with `SERVICE_PAUSED` and include the pause reason.
 
 See [MCP.md](MCP.md) for terminology, client configuration examples, tool
 schemas, and security notes. MCP progress notifications, event subscriptions,
@@ -211,7 +235,10 @@ governed by `AllowSuspend`.
 ## Management UI
 
 - **Service overview**: service PID, audit counters, copy-PID feedback, and
-  basic actions. Clicking the service-process card copies its PID.
+  basic actions. Clicking the service-process card copies its PID. A
+  Pause/Resume button opens a ZufyUI reason dialog; the badge, tooltip, and
+  notice display the active pause reason. In-process UI controls remain usable
+  while paused for policy, log, terminate, and suspend work.
 - **Run command**: privilege, command line and working directory selection;
   structured application execution log on the left and a single editable
   interactive terminal on the right.
@@ -222,8 +249,18 @@ governed by `AllowSuspend`.
   colors, full-cell tooltips, context-menu copy, task actions, log opening,
   and refresh are all available in the same table.
 - **Security settings**: privilege-tier switches, confirmation policy,
-  capture/window/console/suspend capabilities, and caller lists. Changes are
-  written to the current instance's HKLM policy immediately.
+  capture/window/console/suspend capabilities, "allow basic responses while
+  paused" (default on), and caller lists. Changes are written to the current
+  instance's HKLM policy immediately.
+
+New installations default `ConfirmRun=true`, `ConfirmTrustedInstaller=true`,
+and `ConfirmKill=true`; explicitly saved existing policy is not overwritten.
+With basic responses enabled, a paused service allows `status`, capabilities,
+environment, task list/status, read-only operations, terminate, suspend, kill,
+and instance shutdown. It rejects run/create, wait, resume, and mutating
+operations with `SERVICE_PAUSED` plus the pause reason. With basic responses
+disabled, every paused pipe connection is disconnected before reading a frame,
+including `status`; only in-process UI controls continue to work.
 
 The main window and ZufyUI confirmation dialogs explicitly disable UI
 Automation. Use the CLI, named pipe, and audit log for automation.
@@ -239,7 +276,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1 -NoKill
 New-Item -ItemType Directory -Force .\standby
 Copy-Item .\tmp_fast\no-kill-<timestamp>\ZBroker.exe .\standby\ZBroker.exe
 .\standby\ZBroker.exe --instance=standby ensure
-.\standby\ZBroker.exe --instance=standby ping
+.\standby\ZBroker.exe --instance=standby status
 .\standby\ZBroker.exe --instance=standby run --as=guest -- 'cmd.exe /d /c exit 0'
 ```
 
@@ -251,7 +288,9 @@ default executable to a new version.
 
 The public C++ client API is in [`src/BrokerClient.h`](src/BrokerClient.h):
 
-- `PingBroker`, `EnsureBroker`, `InvokeBroker`
+- `StatusViaBroker` (`PingBroker` compatibility alias), `EnsureBroker`,
+  `InvokeBroker`, `ListCapabilitiesViaBroker`, `GetEnvironmentViaBroker`,
+  `RunSystemOperationViaBroker`
 - `RunProcessViaBroker`, `KillProcessViaBroker`
 - `ListTasksViaBroker`, `GetTaskStatusViaBroker`, `WaitTaskViaBroker`
 - `TerminateTaskViaBroker`, `SuspendTaskViaBroker`, `ResumeTaskViaBroker`
@@ -261,7 +300,7 @@ The public C++ client API is in [`src/BrokerClient.h`](src/BrokerClient.h):
 - CLI MCP entry point: `ZBroker.exe mcp --stdio`
 
 There is no public HTTP/REST/gRPC API. Clients use local named pipes with
-protocol 8. The server accepts only clients at the same full executable path
+protocol 9. The server accepts only clients at the same full executable path
 that possess the per-instance shared token. Frames are capped at a 64 KiB
 payload and at most 64 command-line arguments.
 
@@ -308,9 +347,13 @@ powershell -ExecutionPolicy Bypass -File tools\run_tests.ps1
 ```
 
 `build.ps1` creates `dist\ZBroker.exe`. `-NoKill` avoids stopping running
-instances and `-SkipTests` builds without running tests. The test script uses
-`/W4 /WX`, C++20, and x64. The latest Release build completed with
-`478 passed, 0 failed`.
+instances and `-SkipTests` builds without running tests. Normal builds only
+check encoding and fail on mismatches; `-FixEncoding` is the explicit repair
+mode. The test script uses `/W4 /WX`, C++20, and x64. The latest 2.8.0 Release
+build completed with `674 passed, 0 failed`.
+`.github/workflows/ci.yml` builds/tests main and pull requests; pushing a `v*`
+tag runs `release.yml` to build, test, generate `ZBroker.exe.sha256`, and create
+the GitHub Release.
 
 ## Repository Layout
 

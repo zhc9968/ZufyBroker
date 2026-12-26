@@ -17,6 +17,14 @@ std::wstring PolicyRegistryPath() {
     return ActiveInstance().registryKey + L"\\" + kPolicySubKey;
 }
 
+HKEY PolicyRootKey() {
+#ifdef ZBROKER_TEST_NAMESPACE
+    return HKEY_CURRENT_USER;
+#else
+    return HKEY_LOCAL_MACHINE;
+#endif
+}
+
 bool ReadBool(HKEY key, const wchar_t* name, bool defaultValue) {
     DWORD value = 0;
     DWORD bytes = sizeof(value);
@@ -117,7 +125,7 @@ bool LoadPolicy(SecurityPolicy* policy, std::wstring* error) {
     SecurityPolicy loaded;
     HKEY rawKey = nullptr;
     const LSTATUS open =
-        RegOpenKeyExW(HKEY_LOCAL_MACHINE, PolicyRegistryPath().c_str(), 0,
+        RegOpenKeyExW(PolicyRootKey(), PolicyRegistryPath().c_str(), 0,
                       KEY_QUERY_VALUE, &rawKey);
     if (open == ERROR_FILE_NOT_FOUND) {
         *policy = std::move(loaded);
@@ -135,16 +143,18 @@ bool LoadPolicy(SecurityPolicy* policy, std::wstring* error) {
         ReadBool(key, L"AllowTrustedInstaller", true);
     loaded.allowStandard = ReadBool(key, L"AllowStandard", true);
     loaded.allowGuest = ReadBool(key, L"AllowGuest", true);
-    loaded.confirmRun = ReadBool(key, L"ConfirmRun", false);
+    loaded.confirmRun = ReadBool(key, L"ConfirmRun", true);
     loaded.confirmTrustedInstaller =
         ReadBool(key, L"ConfirmTrustedInstaller", true);
-    loaded.confirmKill = ReadBool(key, L"ConfirmKill", false);
+    loaded.confirmKill = ReadBool(key, L"ConfirmKill", true);
     loaded.allowCapture = ReadBool(key, L"AllowCapture", true);
     loaded.allowWindow = ReadBool(key, L"AllowWindow", false);
     // Older 2.4.x builds stored the single natural-window switch under both
     // names. Preserve that opt-in while keeping the two capabilities separate.
     loaded.allowConsole = ReadBool(key, L"AllowConsole", loaded.allowWindow);
     loaded.allowSuspend = ReadBool(key, L"AllowSuspend", true);
+    loaded.allowBasicResponsesWhilePaused =
+        ReadBool(key, L"AllowBasicResponsesWhilePaused", true);
     loaded.callerMode =
         static_cast<CallerListMode>(ReadMode(key));
     loaded.callerList = ReadMultiString(key, L"CallerList");
@@ -156,7 +166,7 @@ bool LoadPolicy(SecurityPolicy* policy, std::wstring* error) {
 bool SavePolicy(const SecurityPolicy& policy, std::wstring* error) {
     HKEY rawKey = nullptr;
     const LSTATUS created =
-        RegCreateKeyExW(HKEY_LOCAL_MACHINE, PolicyRegistryPath().c_str(), 0,
+        RegCreateKeyExW(PolicyRootKey(), PolicyRegistryPath().c_str(), 0,
                         nullptr, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE,
                         nullptr, &rawKey, nullptr);
     if (created != ERROR_SUCCESS) {
@@ -182,6 +192,9 @@ bool SavePolicy(const SecurityPolicy& policy, std::wstring* error) {
     ok = WriteDword(key, L"AllowWindow", policy.allowWindow, error) && ok;
     ok = WriteDword(key, L"AllowConsole", policy.allowConsole, error) && ok;
     ok = WriteDword(key, L"AllowSuspend", policy.allowSuspend, error) && ok;
+    ok = WriteDword(key, L"AllowBasicResponsesWhilePaused",
+                    policy.allowBasicResponsesWhilePaused, error) &&
+         ok;
     ok = WriteDword(key, L"CallerMode",
                     static_cast<DWORD>(policy.callerMode), error) &&
          ok;

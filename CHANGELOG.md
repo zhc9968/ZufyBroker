@@ -1,5 +1,47 @@
 # Changelog
 
+## 2.8.0
+
+- 协议升为 9，管道与单例命名空间切到 `.v9`。用户侧 `ping` 重命名为 `status`
+  并扩展为整个 Broker 的结构化运行快照：版本/协议/实例/PID/启动时间、8 路
+  worker 的 ready/busy 数、活动/运行中/已挂起/保留完成任务统计、审计计数与
+  写盘错误、当前策略、暂停状态与原因/时长、Windows 环境快照、能力目录摘要；
+  `ping` 仅保留为兼容别名，MCP 的 `zbroker_status` 同步返回完整 `data`。
+- UI 服务概览新增“暂停服务 / 恢复服务”，暂停前用 ZufyUI 确认框填写原因；
+  暂停徽章、tooltip、概览提示与 `status` 都显示原因。暂停是服务端闸门：
+  不停服务进程、不自动挂起现有任务；默认允许 `status/capabilities/environment`、
+  任务查询、只读结构化操作及 terminate/suspend/kill/shutdown，拒绝新任务、
+  wait、resume 与变更型操作并返回带原因的 `SERVICE_PAUSED`。UI 进程内仍可
+  恢复、改策略、终止/挂起任务；`BrokerService::ResumeTask` 自身也拒绝暂停调用。
+- 新增策略 `AllowBasicResponsesWhilePaused`（默认开启）及安全设置实时开关；
+  关闭后暂停期间所有管道连接在读帧前静默断开，连 `status` 也不返回任何帧。
+- 新增 `environment`、`capabilities` 两个只读查询和 C++ API
+  `GetEnvironmentViaBroker`、`ListCapabilitiesViaBroker`、`StatusViaBroker`。
+  环境感知覆盖 OS/build/UBR、原生与进程架构、session、提升/完整性、用户 SID、
+  路径、处理器/内存/系统盘、代码页/区域、cmd/PowerShell 可用路径。
+  能力目录由代码固定生成，包含每项用途、读写性、暴露面、策略门、暂停规则、
+  权限档与 JSON 参数 schema。
+- 新增固定结构化系统操作 `RunSystemOperation` 与 CLI `system`：
+  `environment.get`、`process.list`、`process.get`、`service.query`、
+  `filesystem.stat`（只读）和 `filesystem.create_directory`（变更）。Broker
+  验证操作/参数/工作目录/权限/确认/暂停，再以同一 EXE 的私有 `--system-op`
+  helper 在所选真实令牌下执行；参数经 STDIN UTF-8 JSON 传递，不经过 shell，
+  不进入命令行或审计目标。CLI 支持 `--params`、`--params-file`、`--params-stdin`。
+- MCP 增加 `zbroker_capabilities`、`zbroker_environment`、
+  `zbroker_system_operation`，工具总数从 9 增至 12；MCP 进程仍为普通权限，
+  不改策略、不提权，所有新工具继续经过 Broker 管道认证与暂停闸门。
+- 安全默认值收紧：新安装默认 `ConfirmRun=true`、`ConfirmKill=true`、
+  `ConfirmTrustedInstaller=true`，已有显式策略不被覆盖。`TerminateTask` 与
+  `KillProcess` 一样区分 UI 来源，避免窗口已人工确认后重复弹框。
+- `CreateProcessW` / `CreateProcessWithTokenW` 不再把 `lpApplicationName` 留空：
+  新增安全命令行应用解析，支持带引号路径、唯一无引号带空格路径与 PATH 搜索；
+  存在 `Program.exe` / `Program Files\...` 歧义时明确失败，测试覆盖该分支。
+- 工程维护：`AGENTS.md` 重写为 protocol 9/暂停/能力/结构化操作的真实约束；
+  `build.ps1` 默认只检查 BOM/编码并报错，只有 `-FixEncoding` 才修改源码；
+  新增 GitHub Actions CI 与 tag 自动构建、测试、SHA-256、GitHub Release 流程。
+  测试覆盖暂停矩阵、静默策略、环境/能力/结构化操作、MCP 接线、路径歧义等；
+  测试总数为 `674 passed, 0 failed`。
+
 ## 2.7.2
 
 - 任务管理页完成真正的数据合并：移除上下两个 TableView、双筛选器和 SplitView，

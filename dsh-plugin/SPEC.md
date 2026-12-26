@@ -4,7 +4,7 @@
 
 ## 0. 结论与交付物
 
-**首选路线不是重写工具，而是配置型 MCP bundle。** ZBroker 已经自带 `ZBroker.exe mcp --stdio`，暴露 9 个 `zbroker_*` 工具（见 [MCP.md](C:/project/ZBroker/MCP.md)）。只需把 `@deepseek-ai/dsh-mcp-client` 这一行插入 profile，工具就会以 `mcp__zbroker__<rawName>` 的形式成为 Agent 工具。
+**首选路线不是重写工具，而是配置型 MCP bundle。** ZBroker 已经自带 `ZBroker.exe mcp --stdio`，当前暴露 12 个 `zbroker_*` 工具（见 [MCP.md](../MCP.md)）。只需把 `@deepseek-ai/dsh-mcp-client` 这一行插入 profile，工具就会以 `mcp__zbroker__<rawName>` 的形式成为 Agent 工具。
 
 本目录已包含：
 
@@ -24,7 +24,7 @@
 - Web GUI：`http://127.0.0.1:52667`。
 - ZBroker 可执行文件：[dist/ZBroker.exe](C:/project/ZBroker/dist/ZBroker.exe)。
 - `dsh` CLI 不在本环境 PATH 上；用检查器和读取 profile 文件代替 `dsh --dump-config`。
-- 安装前 `host / Tool / listTools` 没有任何 `mcp__*` 工具；2026-12-26 安装后已出现 9 个 `mcp__zbroker__*`，见 [VERIFICATION.md](C:/project/ZBroker/dsh-plugin/VERIFICATION.md)。
+- 历史安装验证时 `host / Tool / listTools` 从无到有出现 9 个 `mcp__zbroker__*`；2.8.0 起目录扩展到 12 个，见 [VERIFICATION.md](VERIFICATION.md)。
 
 ## 1. 插件作用位置与类型
 
@@ -134,7 +134,7 @@ zbroker-tools/
       name: '@local/zbroker-tools'
 ```
 
-`index.js` 见第 3 节。建议先只注册一个 `zbroker_status`，跑通链路后再扩展到 9 个。
+`index.js` 见第 3 节。建议先只注册一个 `zbroker_status`，跑通链路后再扩展到全部 12 个。
 
 ## 3. 工具注册 API、参数 schema、返回结构、权限声明
 
@@ -283,7 +283,7 @@ npx -y @modelcontextprotocol/inspector --cli --method tools/list -- `
 DSH 侧验证顺序：
 
 1. 安装 bundle，确认 `application` 生效。
-2. `cordis_inspect_query` 的 `host / Tool / listTools` 出现 9 个 `mcp__zbroker__*`。
+2. `cordis_inspect_query` 的 `host / Tool / listTools` 出现 12 个 `mcp__zbroker__*`。
 3. 先调用只读工具：`mcp__zbroker__zbroker_status`、`mcp__zbroker__zbroker_list_tasks`。
 4. `zbroker_run`、`zbroker_terminate_task`、`zbroker_kill_process` 属于高风险操作，按 ZBroker 规则 5 必须先取得用户明确确认，再测试。
 
@@ -322,9 +322,9 @@ ZBroker 自身的回归门禁（不动 C++ 就不必跑）：`tools\run_tests.ps
 - 模型看到的每个工具只有名字、描述和 input schema。ZBroker MCP Server 的 `description` 和参数描述质量很重要；`zbroker_run` 的描述必须明确“必须显式 privilege，不隐式加 shell，不默认 admin”。
 - **原生 Host 路线**：同样，`ctx.tools.register()` 后自动可见；注册是 scope 感知的，默认全局。只有用 `ctx.tools.restrict()` 或 Agent preset 才能从某个 Agent 隐藏。
 - 验证“AI 真的能调用”的唯一标准是 `host / Tool / listTools` 返回该工具，然后发起一次真实调用看结果；安装成功或 row 出现都不算。
-- 9 个工具：`zbroker_status`、`zbroker_run`、`zbroker_list_tasks`、`zbroker_task_status`、`zbroker_wait_task`、`zbroker_terminate_task`、`zbroker_suspend_task`、`zbroker_resume_task`、`zbroker_kill_process`。
+- 12 个工具：`zbroker_status`、`zbroker_capabilities`、`zbroker_environment`、`zbroker_system_operation`、`zbroker_run`、`zbroker_list_tasks`、`zbroker_task_status`、`zbroker_wait_task`、`zbroker_terminate_task`、`zbroker_suspend_task`、`zbroker_resume_task`、`zbroker_kill_process`。
 - 如果 MCP 工具没出现，按顺序查：`application` / `warnings` → `Config.listConfigs` 的 row 是否 active → `failOnStartupError` 是否导致激活失败 → `serverName` 是否冲突 → `ZBroker.exe mcp --stdio` 单独能否 `tools/list` → 当前 Agent 是否被 `restrict`。
-- 安装前 `Tool.listTools` 没有任何 `mcp__*`；2026-12-26 安装后已出现 9 个 `mcp__zbroker__*`（见 [VERIFICATION.md](C:/project/ZBroker/dsh-plugin/VERIFICATION.md)）。
+- 历史安装前 `Tool.listTools` 没有任何 `mcp__*`；当时的 2.7.x bundle 出现 9 个 `mcp__zbroker__*`，2.8.0 扩展到 12 个（见 [VERIFICATION.md](VERIFICATION.md)）。
 - 验收提示词示例：“调用 zbroker 的状态工具检查服务，再列出当前任务，只做只读操作，不要运行任何命令。”观察它是否选 `mcp__zbroker__zbroker_status` / `mcp__zbroker__zbroker_list_tasks`。
 - 当前会话审批提示是关闭的；如果某个工具调用因审批策略被自动拒绝，由用户调整策略或显式确认；不要靠把 `privilege` 改成 `admin` 或绕过 Broker 确认来“让它跑通”。
 - 如果确实要加偏置提示，只能在 Host 插件里用 `ctx.systemPrompt.section()` 增加文字；不要监听 `system-prompt/assemble` 偷改工具集合。ZBroker 走 MCP 时不需要这一步。
@@ -333,8 +333,8 @@ ZBroker 自身的回归门禁（不动 C++ 就不必跑）：`tools\run_tests.ps
 
 1. 使用 `C:\project\ZBroker\dsh-plugin\zbroker-mcp` 作为 `install_bundle` 的 target。
 2. 安装前先 `ZBroker.exe ensure` 和 `ping`。
-3. 安装后确认 9 个 `mcp__zbroker__*` 工具，只读调用通过后再考虑高风险调用。
-4. 如需原生 UI、工具卡片、流式结果或自定义 guard，再按需要增加 Host/Client 插件；不要在 MCP 路线跑通前先写重复的 9 个原生工具。
+3. 安装后确认 12 个 `mcp__zbroker__*` 工具，只读调用通过后再考虑高风险调用。
+4. 如需原生 UI、工具卡片、流式结果或自定义 guard，再按需要增加 Host/Client 插件；不要在 MCP 路线跑通前先写重复的 12 个原生工具。
 
 ## 8. 官方参考
 

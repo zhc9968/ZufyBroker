@@ -47,6 +47,13 @@ struct TaskSnapshot {
     std::wstring message;
 };
 
+struct ServicePauseSnapshot {
+    bool paused = false;
+    std::wstring reason;
+    std::wstring pausedAt;
+    std::uint64_t durationSeconds = 0;
+};
+
 class BrokerService {
 public:
     explicit BrokerService(std::wstring auditPath = {});
@@ -60,6 +67,11 @@ public:
     bool WaitForStop(unsigned long timeoutMs) const;
     bool IsStopping() const;
     bool IsStopped() const;
+    bool PauseService(const std::wstring& reason = {},
+                      std::wstring* error = nullptr);
+    bool ResumeService(std::wstring* error = nullptr);
+    ServicePauseSnapshot PauseState() const;
+    bool IsPaused() const;
 
     AuditLog& Audit();
     const AuditLog& Audit() const;

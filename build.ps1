@@ -2,15 +2,20 @@
 param(
     [ValidateSet('Release', 'Debug')][string]$Configuration = 'Release',
     [switch]$NoKill,
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [switch]$FixEncoding
 )
 
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $project = Join-Path $root 'ZBroker.vcxproj'
 
-function Fix-Bom {
+function Check-SourceEncoding([bool]$fix) {
     $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $missing = @()
+    $fixed = @()
+    $invalid = @()
     Get-ChildItem -Path (Join-Path $root 'src'), (Join-Path $root 'tests') -Recurse -File |
         Where-Object { $_.Extension -in '.h', '.cpp' } |
         ForEach-Object {
@@ -18,13 +23,55 @@ function Fix-Bom {
             $hasBom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and
                 $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
             if ($hasBom) { return }
-            $text = [Text.Encoding]::UTF8.GetString($bytes)
-            [IO.File]::WriteAllText($_.FullName, $text, $utf8Bom)
+            if ($fix) {
+                $text = [Text.Encoding]::UTF8.GetString($bytes)
+                [IO.File]::WriteAllText($_.FullName, $text, $utf8Bom)
+                $fixed += $_.FullName
+            } else {
+                $missing += $_.FullName
+            }
         }
+
+    $docRoots = @($root, (Join-Path $root 'tools'), (Join-Path $root 'dsh-plugin'))
+    foreach ($docRoot in $docRoots) {
+        if (-not (Test-Path -LiteralPath $docRoot)) { continue }
+        Get-ChildItem -Path $docRoot -File |
+            Where-Object { $_.Extension -in '.md', '.ps1' } |
+            ForEach-Object {
+                $bytes = [IO.File]::ReadAllBytes($_.FullName)
+                $hasBom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and
+                    $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
+                if (-not $hasBom) { return }
+                if ($fix) {
+                    $text = [Text.Encoding]::UTF8.GetString($bytes, 3, $bytes.Length - 3)
+                    [IO.File]::WriteAllText($_.FullName, $text, $utf8NoBom)
+                    $fixed += $_.FullName
+                } else {
+                    $invalid += $_.FullName
+                }
+            }
+    }
+    if ($fix) {
+        foreach ($path in $fixed) {
+            Write-Host "fixed encoding: $path"
+        }
+    }
+    if ($missing.Count -gt 0 -or $invalid.Count -gt 0) {
+        $details = @()
+        foreach ($path in $missing) {
+            $details += "missing UTF-8 BOM: $path"
+        }
+        foreach ($path in $invalid) {
+            $details += "unexpected BOM: $path"
+        }
+        throw ($details -join [Environment]::NewLine) +
+            [Environment]::NewLine +
+            'Run build.ps1 -FixEncoding to repair encoding metadata.'
+    }
 }
 
 Write-Host '=== 1/4 source encoding ==='
-Fix-Bom
+Check-SourceEncoding ([bool]$FixEncoding.IsPresent)
 
 $outDir = if ($Configuration -eq 'Release') {
     Join-Path $root 'dist'

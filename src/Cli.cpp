@@ -1,5 +1,6 @@
 ﻿#include "Cli.h"
 
+#include "Common.h"
 #include "ConsoleHost.h"
 #include "Protocol.h"
 
@@ -202,13 +203,134 @@ bool ParseCommandLine(const std::vector<std::wstring>& arguments,
         parsed->action = Action::Version;
         return true;
     }
-    if (EqualsIgnoreCase(verb, L"ping") ||
-        EqualsIgnoreCase(verb, L"status")) {
+    if (EqualsIgnoreCase(verb, L"status") ||
+        EqualsIgnoreCase(verb, L"ping")) {
         if (tokens.size() != 1) {
-            if (error) *error = L"ping 不接受参数";
+            if (error) *error = L"status 不接受参数";
             return false;
         }
-        parsed->action = Action::Ping;
+        parsed->action = Action::Status;
+        return true;
+    }
+    if (EqualsIgnoreCase(verb, L"capabilities")) {
+        if (tokens.size() != 1) {
+            if (error) *error = L"capabilities 不接受参数";
+            return false;
+        }
+        parsed->action = Action::Capabilities;
+        return true;
+    }
+    if (EqualsIgnoreCase(verb, L"environment")) {
+        if (tokens.size() != 1) {
+            if (error) *error = L"environment 不接受参数";
+            return false;
+        }
+        parsed->action = Action::Environment;
+        return true;
+    }
+    if (EqualsIgnoreCase(verb, L"system")) {
+        if (tokens.size() < 2 || tokens[1].empty() ||
+            tokens[1].rfind(L"--", 0) == 0) {
+            if (error) {
+                *error =
+                    L"用法：ZBroker.exe system <操作ID> --as=<权限层> "
+                    L"[--params=<JSON> | --params-file=<路径> | --params-stdin]";
+            }
+            return false;
+        }
+        parsed->action = Action::System;
+        parsed->operationId = tokens[1];
+        bool privilegeSpecified = false;
+        bool paramsSpecified = false;
+        for (std::size_t i = 2; i < tokens.size(); ++i) {
+            const std::wstring& token = tokens[i];
+            std::wstring privilegeText;
+            if (StartsWithIgnoreCase(token, L"--as=")) {
+                privilegeText = token.substr(5);
+            } else if (StartsWithIgnoreCase(token, L"--privilege=")) {
+                privilegeText = token.substr(12);
+            } else if (EqualsIgnoreCase(token, L"--as") ||
+                       EqualsIgnoreCase(token, L"--privilege")) {
+                if (i + 1 >= tokens.size()) {
+                    if (error) *error = L"--as 后缺少权限层";
+                    return false;
+                }
+                privilegeText = tokens[++i];
+            }
+            if (!privilegeText.empty()) {
+                if (!ParsePrivilege(privilegeText, &parsed->privilege)) {
+                    if (error) {
+                        *error = L"未知权限层：" + privilegeText;
+                    }
+                    return false;
+                }
+                privilegeSpecified = true;
+                continue;
+            }
+            if (EqualsIgnoreCase(token, L"--params-stdin")) {
+                if (paramsSpecified) {
+                    if (error) *error = L"参数来源只能指定一次";
+                    return false;
+                }
+                parsed->operationParamsStdin = true;
+                paramsSpecified = true;
+                continue;
+            }
+            if (StartsWithIgnoreCase(token, L"--params-file=")) {
+                if (paramsSpecified) {
+                    if (error) *error = L"参数来源只能指定一次";
+                    return false;
+                }
+                parsed->operationParamsFile = token.substr(14);
+                if (parsed->operationParamsFile.empty()) {
+                    if (error) *error = L"--params-file 后缺少路径";
+                    return false;
+                }
+                paramsSpecified = true;
+                continue;
+            }
+            if (EqualsIgnoreCase(token, L"--params-file")) {
+                if (paramsSpecified || i + 1 >= tokens.size()) {
+                    if (error) {
+                        *error = paramsSpecified
+                                     ? L"参数来源只能指定一次"
+                                     : L"--params-file 后缺少路径";
+                    }
+                    return false;
+                }
+                parsed->operationParamsFile = tokens[++i];
+                paramsSpecified = true;
+                continue;
+            }
+            if (StartsWithIgnoreCase(token, L"--params=")) {
+                if (paramsSpecified) {
+                    if (error) *error = L"参数来源只能指定一次";
+                    return false;
+                }
+                parsed->operationParams = token.substr(9);
+                paramsSpecified = true;
+                continue;
+            }
+            if (EqualsIgnoreCase(token, L"--params")) {
+                if (paramsSpecified || i + 1 >= tokens.size()) {
+                    if (error) {
+                        *error = paramsSpecified
+                                     ? L"参数来源只能指定一次"
+                                     : L"--params 后缺少 JSON";
+                    }
+                    return false;
+                }
+                parsed->operationParams = tokens[++i];
+                paramsSpecified = true;
+                continue;
+            }
+            if (error) *error = L"未知的 system 选项：" + token;
+            return false;
+        }
+        if (!privilegeSpecified) {
+            if (error) *error = L"system 必须显式指定 --as=<权限层>";
+            return false;
+        }
         return true;
     }
     if (EqualsIgnoreCase(verb, L"ensure")) {
@@ -533,7 +655,11 @@ std::wstring UsageText() {
         L"一、基础命令\n"
         L"  ZBroker.exe                              启动服务与托盘界面\n"
         L"  ZBroker.exe ensure                       确保服务运行（必要时 UAC）\n"
-        L"  ZBroker.exe ping | status                检查服务、协议和认证\n"
+        L"  ZBroker.exe status                       完整服务、任务、审计、策略与环境快照\n"
+        L"  ZBroker.exe capabilities                 发现固定能力目录、参数 schema 与当前可用性\n"
+        L"  ZBroker.exe environment                  获取 Windows 环境感知快照\n"
+        L"  ZBroker.exe system <操作ID> --as=<级别> [--params=<JSON>|--params-file=<路径>|--params-stdin]\n"
+        L"      执行固定的结构化系统操作；先运行 capabilities 查看操作与参数 schema\n"
         L"  ZBroker.exe version                      显示版本与协议版本\n"
         L"  ZBroker.exe help | /help | /? | -help | /h | -h | --help\n"
         L"  ZBroker.exe shutdown-instance            停止当前实例\n"
@@ -605,7 +731,8 @@ std::wstring UsageText() {
 }
 
 std::wstring VersionText() {
-    return L"ZBroker 2.7.2 (protocol 8, unified task and request table)";
+    return std::wstring(L"ZBroker ") + kBrokerVersion +
+           L" (protocol 9, pause gate, environment, capabilities, system operations)";
 }
 
 }  // namespace zb

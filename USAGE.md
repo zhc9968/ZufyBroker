@@ -18,8 +18,8 @@ ZBroker.exe
 
 | 资源 | 默认实例 | standby 实例 |
 | --- | --- | --- |
-| 管道 | `\\.\pipe\ZBroker.Service.v8` | `\\.\pipe\ZBroker.Service.standby.v8` |
-| 单例 | `Local\ZBroker.Service.Singleton.v8` | `Local\ZBroker.Service.Singleton.standby.v8` |
+| 管道 | `\\.\pipe\ZBroker.Service.v9` | `\\.\pipe\ZBroker.Service.standby.v9` |
+| 单例 | `Local\ZBroker.Service.Singleton.v9` | `Local\ZBroker.Service.Singleton.standby.v9` |
 | 令牌 | `HKCU\Software\ZBroker\Token` | `HKCU\Software\ZBroker\Instances\standby\Token` |
 | 审计 | `%LOCALAPPDATA%\ZBroker\broker-audit.log` | `%LOCALAPPDATA%\ZBroker\instances\standby\broker-audit.log` |
 
@@ -36,7 +36,7 @@ Copy-Item .\tmp_fast\no-kill-时间戳\ZBroker.exe .\standby\ZBroker.exe
 
 # 用独立路径、独立实例验证
 .\standby\ZBroker.exe --instance=standby ensure
-.\standby\ZBroker.exe --instance=standby ping
+.\standby\ZBroker.exe --instance=standby status
 .\standby\ZBroker.exe --instance=standby run --as=guest -- 'cmd.exe /d /c exit 0'
 ```
 
@@ -50,30 +50,75 @@ Copy-Item .\tmp_fast\no-kill-时间戳\ZBroker.exe .\standby\ZBroker.exe
 .\ZBroker.exe ensure
 ```
 
-- 服务已运行：直接执行认证 `Ping` 并返回状态。
+- 服务已运行：直接执行认证 `Status` 并返回完整快照。
 - 服务未运行：以 `runas` 重新启动同一个 EXE，请求一次 UAC。
 - 用户取消 UAC 或 30 秒内未就绪：返回 `ok:false` 和退出码 1。
 
 成功示例：
 
-```json
-{"ok":true,"code":"OK","message":"管理员服务运行中 · PID 1234 · 已运行 35 秒","pid":1234}
-```
+响应外层保留 `ok/code/message/pid`，`data.service` 包含版本、protocol 9、
+实例、worker、暂停状态与原因；`data.tasks/audit/policy/environment/capabilities`
+分别提供运行统计、策略、Windows 环境与能力摘要。
 
 也可以直接双击 `ZBroker.exe`。服务启动后会脱离控制台并显示托盘窗口；短时间
 保留控制台应用入口是为了让同一 EXE 的脚本调用、管道和退出码可靠。
 
 ## 命令
 
-### `ping` / `status`
+### `status`（旧 `ping` 为兼容别名）
 
 ```powershell
-.\ZBroker.exe ping
 .\ZBroker.exe status
+.\ZBroker.exe ping
 ```
 
-验证管道、protocol 8、客户端同路径认证和共享令牌。`pid` 字段是管理员服务
-进程 ID，不是调用方 PID。
+验证管道、protocol 9、客户端同路径认证和共享令牌，并返回整个运行情况：
+服务版本/PID/启动时间/运行秒数、8 路 worker 的 ready/busy 数、活动/运行中/
+已挂起/保留完成任务数、审计总数与各类计数、当前持久策略、暂停状态/原因/时长、
+Windows 环境快照和能力目录摘要。`pid` 是管理员服务进程 ID，不是调用方 PID。
+暂停期间只要 `AllowBasicResponsesWhilePaused=1`，仍可执行 `status`。
+
+### `capabilities`
+
+```powershell
+.\ZBroker.exe capabilities
+```
+
+返回固定能力目录（不是调用方可写入的定义）：每项包含 `id/kind/readOnly`、
+CLI/API/MCP/UI 暴露面、`allowedWhilePaused`、`enabledNow`、策略门，以及任务
+权限档或结构化操作的参数 JSON Schema。Agent 在不确定当前环境、暂停状态或可
+调用操作时应先查询本命令。
+
+### `environment`
+
+```powershell
+.\ZBroker.exe environment
+```
+
+返回受控的 Windows 环境快照：版本/build/UBR、架构、会话 ID、是否提升及完整性
+级别、用户 SID、Windows/System/Temp 路径、逻辑处理器、内存、系统盘可用空间、
+ANSI/OEM 代码页、区域 ID，以及 `cmd.exe`、Windows PowerShell、PowerShell 7
+是否存在及路径。不会倾倒全部环境变量或凭据。
+
+### `system` 结构化系统操作
+
+```powershell
+.\ZBroker.exe system process.list --as=standard --params='{"limit":20}'
+.\ZBroker.exe system filesystem.stat --as=guest --params='{"path":"C:\\Windows"}'
+'{"path":"C:\\Temp\\demo","recursive":true}' | .\ZBroker.exe system filesystem.create_directory --as=standard --params-stdin
+```
+
+格式：`system <操作ID> --as=<级别> [--params=<JSON> | --params-file=<路径> |
+--params-stdin]`，`--as` 必须显式给出。固定操作由
+`capabilities` 返回：
+
+- 只读：`environment.get`、`process.list`、`process.get`、`service.query`
+  （仅 SCM 查询，不停止或重配服务）、`filesystem.stat`
+- 变更：`filesystem.create_directory`（单层或 `recursive=true`，不覆盖文件）
+
+参数通过 STDIN/管道传给同一 EXE 的 `--system-op` 私有 helper，不拼 shell，
+不把参数放进命令行。helper 以所选权限层运行，因此访问检查符合该令牌；
+Broker 在启动前执行权限策略、暂停闸门、变更操作确认和审计。
 
 ### `kill`
 
@@ -262,10 +307,11 @@ $env:APP_SECRET | .\ZBroker.exe run --interactive --as=standard `
 服务完成。
 
 支持 modern `2026-07-28`（`server/discover` + 每请求 `_meta`）与 legacy
-`2025-11-25`（`initialize` 握手）两代协议。首版提供 `zbroker_status`、
+`2025-11-25`（`initialize` 握手）两代协议。当前提供 `zbroker_status`、
+`zbroker_capabilities`、`zbroker_environment`、`zbroker_system_operation`、
 `zbroker_run`、`zbroker_list_tasks`、`zbroker_task_status`、
 `zbroker_wait_task`、`zbroker_terminate_task`、`zbroker_suspend_task`、
-`zbroker_resume_task`、`zbroker_kill_process` 九个工具。
+`zbroker_resume_task`、`zbroker_kill_process` 十二个工具。
 
 `zbroker_run` 强制显式指定 `admin/standard/guest/trustedinstaller`，不隐式添加
 shell，也不默认使用管理员。完整术语、Claude Desktop / Cursor / VS Code /
@@ -299,7 +345,7 @@ Codex 配置和工具参数见 [MCP.md](MCP.md)。
 下列形式仍可解析，等价于直接写子命令：
 
 ```powershell
-.\ZBroker.exe --client ping
+.\ZBroker.exe --client status
 .\ZBroker.exe --client=ensure
 ```
 
@@ -308,8 +354,9 @@ Codex 配置和工具参数见 [MCP.md](MCP.md)。
 窗口有四页：
 
 - **服务概览**：服务 PID、审计统计卡片与基础操作。点击“服务进程”卡片会复制
-  当前服务 PID；统计卡片提供完整内容 tooltip。最近请求/审计表已迁移到任务
-  管理页，首页不再重复展示。
+  当前服务 PID；统计卡片提供完整内容 tooltip。操作区新增“暂停服务 / 恢复服务”：
+  暂停前使用 ZufyUI 确认框填写原因，状态徽章、tooltip 和提示行持续显示原因与
+  暂停时长。暂停后 UI 进程内仍可恢复、改策略、看日志、终止或挂起任务。
 - **运行命令**：选择四档权限之一、输入原始命令行与工作目录，在后台提交给
   同一个客户端管道。默认选中“标准用户”，避免窗口里无意以管理员执行。
   页面整体可滚动，运行区使用可拖动 SplitView，左右最小宽度 330/380 DIP。
@@ -336,7 +383,8 @@ Codex 配置和工具参数见 [MCP.md](MCP.md)。
   终止/挂起/恢复；右键请求行可复制对应内容与完整审计详情；右键空白处可刷新。
   全部 8 列每个单元格都有完整 tooltip。挂起/恢复使用 ntdll 的
   `NtSuspendProcess` / `NtResumeProcess`，受 `AllowSuspend` 策略约束。
-- **安全设置**：修改持久策略、调用者名单。策略保存在当前实例独立的 HKLM 键；
+- **安全设置**：修改持久策略、调用者名单和“暂停后允许基础响应”（默认开启）。
+  策略保存在当前实例独立的 HKLM 键；
   开关、名单模式和名单内容修改后实时写回并立即对后续请求生效，页面不提供重复的
   “刷新/立即写回”按钮，只显示实时保存结果。窗口自身不受调用者名单限制。
 
@@ -369,12 +417,34 @@ Ctrl+C 复制，拖入输入区时按 COPY 插入当前草稿，不会 MOVE、�
 - `AllowAdmin/AllowStandard/AllowGuest/AllowTrustedInstaller`
 - `ConfirmRun/ConfirmTrustedInstaller/ConfirmKill`
 - `AllowCapture/AllowWindow/AllowConsole/AllowSuspend`
+- `AllowBasicResponsesWhilePaused`（默认开启）
 - `CallerMode=off|whitelist|blacklist` 与 `CallerList`
+
+新安装默认 `ConfirmRun=true`、`ConfirmTrustedInstaller=true`、
+`ConfirmKill=true`。已有实例已经明确写入的持久值不会被自动覆盖。
 
 外部高权限请求需要确认时会弹出 ZufyUI 模态框；拒绝时可在弹窗填写原因，
 原因会进入回复与审计。窗口运行页的 Run 点击本身视为人工确认。调用者名单按
 父进程 EXE 名（不含分隔符）或完整路径匹配。它只是来源策略，不会替代共享令牌
 与同路径客户端认证。
+
+### 服务暂停闸门
+
+暂停由 UI 调用服务进程内接口完成，不开放 CLI/MCP 暂停命令，也不能由普通客户端
+伪造。暂停不会停止服务进程，也不会自动挂起现有任务。服务端在管道入口统一判断：
+
+- `AllowBasicResponsesWhilePaused=1`：
+  - 放行 `Status`、`ListCapabilities`、`GetEnvironment`、`ListTasks`、
+    `GetTaskStatus`、只读 `RunSystemOperation`；
+  - 放行减少工作量的 `TerminateTask`、`SuspendTask`、`KillProcess`、
+    `ShutdownService`；
+  - 拒绝 `RunProcess`、`RunInteractive`、`WaitTask`、`ResumeTask` 和变更型
+    `RunSystemOperation`，返回 `SERVICE_PAUSED`，消息含暂停原因。
+- `AllowBasicResponsesWhilePaused=0`：暂停期间所有管道连接在读取请求帧前直接
+  断开，不发送任何响应，连 `Status` 也表现为连接失败；UI 的进程内操作仍有效。
+- UI 直接调用 `BrokerService::ResumeTask` 也会检查暂停状态并写拒绝审计，不能
+  绕过管道闸门恢复任务。
+- 已经接受的交互会话继续处理其既有生命周期；新的创建/恢复请求不会接受。
 
 统一任务与请求表为“时间 / 对象 / 状态 / 权限 / 命令或目标 / PID或客户端 /
 调用者或来源 / 结果或详情”八列。拒绝原因、终止原因和失败详情直接保留在结果列
@@ -442,14 +512,17 @@ PID 与审计日志确认状态。
 - `PROTECTED_PID`、`OPEN_PROCESS_FAILED`、`TERMINATE_FAILED`
 - `INVALID_COMMAND`、`INVALID_WORKING_DIRECTORY`
 - `INVALID_PRIVILEGE`
+- `SERVICE_PAUSED`（附用户暂停原因）
 - `CREATE_PROCESS_FAILED`、`WAIT_FAILED`、`SERVICE_STOPPING`
+- `UNKNOWN_OPERATION`、`INVALID_OPERATION_PARAMETERS`、`OPERATION_TIMEOUT`
 
 ## 故障排查
 
 ### 管理员服务未运行
 
 先运行 `ZBroker.exe ensure`。若已有旧版托盘服务，请先从旧托盘退出；
-2.7.2 使用独立管道与 protocol 8，并会轮换当前实例自己的 HKCU 令牌。
+2.8.0 使用 `.v9` 独立管道与 protocol 9，并会轮换当前实例自己的 HKCU 令牌；
+旧 protocol 8 服务不会与新客户端混用。
 
 ### 认证失败 / 客户端未获授权
 

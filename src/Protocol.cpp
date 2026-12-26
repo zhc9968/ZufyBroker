@@ -32,8 +32,8 @@ std::uint32_t GetU32(const std::uint8_t* source) {
 }
 
 bool IsKnownCommand(std::uint32_t value) {
-    return value >= static_cast<std::uint32_t>(Command::Ping) &&
-           value <= static_cast<std::uint32_t>(Command::ShutdownService);
+    return value >= static_cast<std::uint32_t>(Command::Status) &&
+           value <= static_cast<std::uint32_t>(Command::GetEnvironment);
 }
 
 bool EncodeFields(std::uint32_t command,
@@ -97,7 +97,7 @@ InstanceConfig BuildInstanceConfig(const std::wstring& id) {
     const std::wstring baseRegistry = L"Software\\ZBroker";
     const std::wstring baseSingleton = L"ZBroker.Service.Singleton";
 #endif
-    const std::wstring suffix = id.empty() ? L"v8" : id + L".v8";
+    const std::wstring suffix = id.empty() ? L"v9" : id + L".v9";
     config.pipeName = L"\\\\.\\pipe\\" + basePipe + L"." + suffix;
     config.registryKey = id.empty()
                              ? baseRegistry
@@ -156,7 +156,7 @@ const InstanceConfig& ActiveInstance() {
 
 const wchar_t* CommandName(Command command) {
     switch (command) {
-        case Command::Ping: return L"Ping";
+        case Command::Status: return L"Status";
         case Command::KillProcess: return L"KillProcess";
         case Command::RunProcess: return L"RunProcess";
         case Command::RunInteractive: return L"RunInteractive";
@@ -174,6 +174,9 @@ const wchar_t* CommandName(Command command) {
         case Command::SuspendTask: return L"SuspendTask";
         case Command::ResumeTask: return L"ResumeTask";
         case Command::ShutdownService: return L"ShutdownService";
+        case Command::RunSystemOperation: return L"RunSystemOperation";
+        case Command::ListCapabilities: return L"ListCapabilities";
+        case Command::GetEnvironment: return L"GetEnvironment";
         default: return L"Unknown";
     }
 }

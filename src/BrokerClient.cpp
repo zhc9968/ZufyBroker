@@ -159,20 +159,45 @@ bool InvokeBroker(Command command, const std::vector<std::wstring>& arguments,
     return true;
 }
 
+bool StatusViaBroker(Reply* reply, std::wstring* error) {
+    return InvokeBroker(Command::Status, {}, reply, error);
+}
+
 bool PingBroker(Reply* reply, std::wstring* error) {
-    return InvokeBroker(Command::Ping, {}, reply, error);
+    return StatusViaBroker(reply, error);
+}
+
+bool ListCapabilitiesViaBroker(Reply* reply, std::wstring* error) {
+    return InvokeBroker(Command::ListCapabilities, {}, reply, error);
+}
+
+bool GetEnvironmentViaBroker(Reply* reply, std::wstring* error) {
+    return InvokeBroker(Command::GetEnvironment, {}, reply, error);
+}
+
+bool RunSystemOperationViaBroker(const std::wstring& operationId,
+                                 PrivilegeLevel privilege,
+                                 const std::wstring& parametersJson,
+                                 Reply* reply, std::wstring* error) {
+    std::wstring directory;
+    if (!QueryCurrentDirectory(&directory, error)) return false;
+    return InvokeBroker(
+        Command::RunSystemOperation,
+        {operationId, PrivilegeWireName(privilege), parametersJson,
+         directory},
+        reply, error);
 }
 
 bool EnsureBroker(Reply* reply, std::wstring* error) {
     std::wstring lastError;
-    if (PingBroker(reply, &lastError) && reply->ok) return true;
+    if (StatusViaBroker(reply, &lastError) && reply->ok) return true;
 
     HANDLE existing = OpenMutexW(SYNCHRONIZE, FALSE,
                                  ActiveInstance().singletonName.c_str());
     if (existing) {
         CloseHandle(existing);
         for (int attempt = 0; attempt < 100; ++attempt) {
-            if (PingBroker(reply, &lastError) && reply->ok) return true;
+            if (StatusViaBroker(reply, &lastError) && reply->ok) return true;
             Sleep(100);
         }
         if (error) {
@@ -211,7 +236,7 @@ bool EnsureBroker(Reply* reply, std::wstring* error) {
     if (execute.hProcess) CloseHandle(execute.hProcess);
 
     for (int attempt = 0; attempt < 300; ++attempt) {
-        if (PingBroker(reply, &lastError) && reply->ok) return true;
+            if (StatusViaBroker(reply, &lastError) && reply->ok) return true;
         Sleep(100);
     }
     if (error) {

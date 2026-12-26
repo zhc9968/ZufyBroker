@@ -72,6 +72,18 @@ std::string WideToUtf8(const std::wstring& text) {
     return result;
 }
 
+std::wstring Utf8ToWide(const std::string& bytes) {
+    if (bytes.empty()) return {};
+    const int characters = MultiByteToWideChar(
+        CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+    if (characters <= 0) return {};
+    std::wstring result(static_cast<std::size_t>(characters), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, bytes.data(),
+                        static_cast<int>(bytes.size()), result.data(),
+                        characters);
+    return result;
+}
+
 std::wstring JsonEscape(std::wstring_view text) {
     static constexpr wchar_t kHex[] = L"0123456789abcdef";
     std::wstring result;

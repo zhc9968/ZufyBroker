@@ -2,6 +2,7 @@
 #include "src/ActivityModel.h"
 #include "src/BrokerClient.h"
 #include "src/BrokerService.h"
+#include "src/Capabilities.h"
 #include "src/Cli.h"
 #include "src/Common.h"
 #include "src/ConsoleHost.h"
@@ -10,6 +11,8 @@
 #include "src/Policy.h"
 #include "src/Protocol.h"
 #include "src/Security.h"
+#include "src/SystemInfo.h"
+#include "src/SystemOperations.h"
 #include "src/TerminalBuffer.h"
 #include "src/TerminalEditModel.h"
 
@@ -91,7 +94,7 @@ void TestProtocolRoundTrip() {
 void TestProtocolRejectsMalformedFrames() {
     using namespace zb;
     Message message;
-    message.command = Command::Ping;
+    message.command = Command::Status;
     message.arguments = {L"token", L"payload"};
     std::vector<std::uint8_t> frame;
     CHECK(EncodeMessage(message, &frame));
@@ -157,20 +160,26 @@ void TestProtocolRejectsMalformedFrames() {
     CHECK(ConstantTimeEquals(L"abc", L"abc"));
     CHECK(!ConstantTimeEquals(L"abc", L"abd"));
     CHECK(!ConstantTimeEquals(L"abc", L"abcd"));
-    CHECK(std::wstring(CommandName(Command::Ping)) == L"Ping");
+    CHECK(std::wstring(CommandName(Command::Status)) == L"Status");
     CHECK(std::wstring(CommandName(Command::KillProcess)) == L"KillProcess");
     CHECK(std::wstring(CommandName(Command::RunProcess)) == L"RunProcess");
     CHECK(std::wstring(CommandName(Command::SessionRedirect)) ==
           L"SessionRedirect");
     CHECK(std::wstring(CommandName(Command::TerminateTask)) ==
           L"TerminateTask");
+    CHECK(std::wstring(CommandName(Command::RunSystemOperation)) ==
+          L"RunSystemOperation");
+    CHECK(std::wstring(CommandName(Command::ListCapabilities)) ==
+          L"ListCapabilities");
+    CHECK(std::wstring(CommandName(Command::GetEnvironment)) ==
+          L"GetEnvironment");
 }
 
 void TestReplyRejectsMalformedFields() {
     using namespace zb;
     auto frameFor = [](std::vector<std::wstring> fields) {
         Message message;
-        message.command = Command::Ping;
+        message.command = Command::Status;
         message.arguments = std::move(fields);
         std::vector<std::uint8_t> frame;
         EncodeMessage(message, &frame);
@@ -201,9 +210,36 @@ void TestCommandLineParser() {
                            &error));
     CHECK(parsed.action == Action::Serve && parsed.hideServiceConsole);
     CHECK(ParseCommandLine({L"--client", L"ping"}, &parsed, &error));
-    CHECK(parsed.action == Action::Ping);
+    CHECK(parsed.action == Action::Status);
     CHECK(ParseCommandLine({L"--client=status"}, &parsed, &error));
-    CHECK(parsed.action == Action::Ping);
+    CHECK(parsed.action == Action::Status);
+    CHECK(ParseCommandLine({L"capabilities"}, &parsed, &error));
+    CHECK(parsed.action == Action::Capabilities);
+    CHECK(ParseCommandLine({L"environment"}, &parsed, &error));
+    CHECK(parsed.action == Action::Environment);
+    CHECK(ParseCommandLine(
+        {L"system", L"process.list", L"--as=standard",
+         L"--params={\"limit\":5}"},
+        &parsed, &error));
+    CHECK(parsed.action == Action::System);
+    CHECK(parsed.operationId == L"process.list");
+    CHECK(parsed.privilege == PrivilegeLevel::Standard);
+    CHECK(parsed.operationParams == L"{\"limit\":5}");
+    CHECK(ParseCommandLine(
+        {L"system", L"filesystem.stat", L"--privilege", L"guest",
+         L"--params-file", L"C:\\tmp\\params.json"},
+        &parsed, &error));
+    CHECK(parsed.operationId == L"filesystem.stat");
+    CHECK(parsed.operationParamsFile == L"C:\\tmp\\params.json");
+    CHECK(ParseCommandLine(
+        {L"system", L"process.get", L"--as=admin", L"--params-stdin"},
+        &parsed, &error));
+    CHECK(parsed.operationParamsStdin);
+    CHECK(!ParseCommandLine({L"system", L"process.list"}, &parsed, &error));
+    CHECK(!ParseCommandLine(
+        {L"system", L"process.list", L"--as=admin", L"--params={}",
+         L"--params-stdin"},
+        &parsed, &error));
     CHECK(ParseCommandLine({L"ensure"}, &parsed, &error));
     CHECK(parsed.action == Action::Ensure);
     CHECK(ParseCommandLine({L"help"}, &parsed, &error));
@@ -301,7 +337,7 @@ void TestCommandLineParser() {
 
     CHECK(ParseCommandLine({L"--instance=STANDBY", L"ping"}, &parsed,
                            &error));
-    CHECK(parsed.action == Action::Ping);
+    CHECK(parsed.action == Action::Status);
     CHECK(parsed.instanceId == L"standby");
     CHECK(ParseCommandLine({L"ensure", L"--instance", L"Backup-2"}, &parsed,
                            &error));
@@ -388,6 +424,10 @@ void TestCommandLineParser() {
     CHECK(!ParsePrivilege(L"system", &privilege));
 
     SecurityPolicy callerPolicy;
+    CHECK(callerPolicy.confirmRun);
+    CHECK(callerPolicy.confirmKill);
+    CHECK(callerPolicy.confirmTrustedInstaller);
+    CHECK(callerPolicy.allowBasicResponsesWhilePaused);
     callerPolicy.callerMode = CallerListMode::Whitelist;
     callerPolicy.callerList = {L"powershell.exe",
                                L"C:\\Windows\\System32\\cmd.exe"};
@@ -581,7 +621,21 @@ void TestMcpSession() {
     result = response.Find(L"result");
     CHECK(result && result->Find(L"tools") &&
           result->Find(L"tools")->IsArray() &&
-          result->Find(L"tools")->array.size() == 9);
+          result->Find(L"tools")->array.size() == 12);
+    bool sawCapabilitiesTool = false;
+    bool sawEnvironmentTool = false;
+    bool sawSystemOperationTool = false;
+    for (const auto& tool : result->Find(L"tools")->array) {
+        const json::Value* name = tool.Find(L"name");
+        if (!name) continue;
+        sawCapabilitiesTool |= name->scalar == L"zbroker_capabilities";
+        sawEnvironmentTool |= name->scalar == L"zbroker_environment";
+        sawSystemOperationTool |=
+            name->scalar == L"zbroker_system_operation";
+    }
+    CHECK(sawCapabilitiesTool);
+    CHECK(sawEnvironmentTool);
+    CHECK(sawSystemOperationTool);
     CHECK(!result->Find(L"resultType"));
 
     CHECK(parseResponse(
@@ -859,6 +913,200 @@ void TestConsoleHost() {
     }
 }
 
+void TestApplicationResolution() {
+    using namespace zb;
+    std::wstring application;
+    std::wstring error;
+    CHECK(ResolveCommandApplication(L"cmd.exe /d /c echo hi", L"",
+                                    &application, &error));
+    CHECK(_wcsicmp(FileNameOf(application).c_str(), L"cmd.exe") == 0);
+
+    wchar_t tempRoot[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tempRoot);
+    const std::filesystem::path directory =
+        std::filesystem::path(tempRoot) /
+        (L"zbroker_app_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
+         std::to_wstring(GetTickCount64()));
+    const std::filesystem::path spaced = directory / L"Program Files";
+    std::error_code ec;
+    std::filesystem::create_directories(spaced, ec);
+    CHECK(!ec);
+    const std::filesystem::path applicationPath = spaced / L"demo.exe";
+    {
+        std::ofstream marker(applicationPath, std::ios::binary);
+        marker << "MZ";
+    }
+    CHECK(ResolveCommandApplication(
+        L"\"" + applicationPath.wstring() + L"\" /arg", directory.wstring(),
+        &application, &error));
+    CHECK(_wcsicmp(application.c_str(), applicationPath.wstring().c_str()) ==
+          0);
+    CHECK(ResolveCommandApplication(
+        applicationPath.wstring() + L" /arg", directory.wstring(),
+        &application, &error));
+    CHECK(_wcsicmp(application.c_str(), applicationPath.wstring().c_str()) ==
+          0);
+    CHECK(!ResolveCommandApplication(
+        L"\"" + spaced.wstring() + L"\\missing.exe\" /arg",
+        directory.wstring(), &application, &error));
+
+    const std::filesystem::path shorter = directory / L"Program.exe";
+    {
+        std::ofstream marker(shorter, std::ios::binary);
+        marker << "MZ";
+    }
+    CHECK(!ResolveCommandApplication(
+        applicationPath.wstring() + L" /arg", directory.wstring(),
+        &application, &error));
+    CHECK(error.find(L"歧义") != std::wstring::npos);
+    std::filesystem::remove_all(directory, ec);
+}
+
+void TestSystemFeatures() {
+    using namespace zb;
+
+    const SystemSnapshot snapshot = CaptureSystemSnapshot();
+    CHECK(snapshot.majorVersion >= 10);
+    CHECK(snapshot.buildNumber != 0);
+    CHECK(!snapshot.architecture.empty());
+    CHECK(!snapshot.integrityLevel.empty());
+    CHECK(!snapshot.windowsDirectory.empty());
+    CHECK(snapshot.logicalProcessors > 0);
+    CHECK(snapshot.pageSizeBytes > 0);
+    CHECK(snapshot.ansiCodePage != 0);
+    const std::wstring environmentJson = SystemSnapshotJson();
+    json::Value environmentParsed;
+    std::wstring parseError;
+    CHECK(json::Parse(environmentJson, &environmentParsed, &parseError));
+    CHECK(environmentParsed.Find(L"os") &&
+          environmentParsed.Find(L"hardware") &&
+          environmentParsed.Find(L"tools"));
+
+    CHECK(ListSystemOperations().size() >= 6);
+    CHECK(FindSystemOperation(L"process.list") != nullptr);
+    CHECK(FindSystemOperation(L"filesystem.create_directory") != nullptr);
+    CHECK(FindSystemOperation(L"unknown.operation") == nullptr);
+
+    std::wstring resultJson;
+    std::wstring operationCode;
+    std::wstring operationError;
+    CHECK(ExecuteLocalSystemOperation(L"environment.get", L"{}",
+                                      &resultJson, &operationCode,
+                                      &operationError));
+    json::Value operationResult;
+    CHECK(json::Parse(resultJson, &operationResult, &parseError));
+    CHECK(operationResult.Find(L"os") != nullptr);
+
+    CHECK(ExecuteLocalSystemOperation(
+        L"process.list", L"{\"limit\":3}", &resultJson, &operationCode,
+        &operationError));
+    CHECK(json::Parse(resultJson, &operationResult, &parseError));
+    const json::Value* returned = operationResult.Find(L"returned");
+    std::uint64_t returnedCount = 0;
+    CHECK(returned && json::TryUnsignedInteger(*returned, &returnedCount));
+    CHECK(returnedCount >= 1 && returnedCount <= 3);
+
+    const std::wstring selfPid =
+        std::to_wstring(GetCurrentProcessId());
+    CHECK(ExecuteLocalSystemOperation(
+        L"process.get", L"{\"pid\":" + selfPid + L"}", &resultJson,
+        &operationCode, &operationError));
+    CHECK(json::Parse(resultJson, &operationResult, &parseError));
+    const json::Value* alive = operationResult.Find(L"alive");
+    CHECK(alive && alive->IsBool() && alive->boolean);
+
+    CHECK(!ExecuteLocalSystemOperation(
+        L"process.get", L"{\"pid\":0}", &resultJson, &operationCode,
+        &operationError));
+    CHECK(operationCode == L"INVALID_OPERATION_PARAMETERS");
+    CHECK(!ExecuteLocalSystemOperation(
+        L"environment.get", L"{\"extra\":1}", &resultJson,
+        &operationCode, &operationError));
+    CHECK(operationCode == L"INVALID_OPERATION_PARAMETERS");
+
+    wchar_t tempRoot[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tempRoot);
+    const std::filesystem::path testDirectory =
+        std::filesystem::path(tempRoot) /
+        (L"zbroker_op_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
+         std::to_wstring(GetTickCount64()));
+    const std::filesystem::path childDirectory = testDirectory / L"child";
+    std::wstring escapedPath = childDirectory.wstring();
+    for (std::size_t index = 0; index < escapedPath.size(); ++index) {
+        if (escapedPath[index] == L'\\') {
+            escapedPath.insert(index, L"\\");
+            ++index;
+        }
+    }
+    CHECK(ExecuteLocalSystemOperation(
+        L"filesystem.create_directory",
+        L"{\"path\":\"" + escapedPath + L"\",\"recursive\":true}",
+        &resultJson, &operationCode, &operationError));
+    CHECK(std::filesystem::is_directory(childDirectory));
+    std::wstring statParameters = L"{\"path\":\"" + escapedPath + L"\"}";
+    CHECK(ExecuteLocalSystemOperation(
+        L"filesystem.stat", statParameters, &resultJson, &operationCode,
+        &operationError));
+    CHECK(json::Parse(resultJson, &operationResult, &parseError));
+    const json::Value* type = operationResult.Find(L"type");
+    CHECK(type && type->IsString() && type->scalar == L"directory");
+    std::error_code cleanupError;
+    std::filesystem::remove_all(testDirectory, cleanupError);
+
+    CHECK(ExecuteLocalSystemOperation(
+        L"service.query", L"{\"name\":\"Dnscache\"}", &resultJson,
+        &operationCode, &operationError) ||
+          operationCode == L"SERVICE_OPEN_FAILED");
+
+    SecurityPolicy policy;
+    json::Value capabilities =
+        BuildCapabilitiesCatalog(policy, false, true);
+    auto findCapability = [&capabilities](
+                              const wchar_t* id) -> const json::Value* {
+        const json::Value* list = capabilities.Find(L"capabilities");
+        if (!list || !list->IsArray()) return nullptr;
+        for (const auto& item : list->array) {
+            const json::Value* name = item.Find(L"id");
+            if (name && name->scalar == id) return &item;
+        }
+        return nullptr;
+    };
+    const json::Value* statusCapability =
+        findCapability(L"service.status");
+    const json::Value* runCapability = findCapability(L"tasks.run");
+    CHECK(statusCapability && statusCapability->Find(L"enabledNow") &&
+          statusCapability->Find(L"enabledNow")->boolean);
+    CHECK(runCapability && runCapability->Find(L"enabledNow") &&
+          runCapability->Find(L"enabledNow")->boolean);
+
+    capabilities = BuildCapabilitiesCatalog(policy, true, true);
+    statusCapability = findCapability(L"service.status");
+    runCapability = findCapability(L"tasks.run");
+    const json::Value* terminateCapability =
+        findCapability(L"tasks.terminate");
+    const json::Value* createDirectoryCapability =
+        findCapability(L"filesystem.create_directory");
+    const json::Value* statCapability =
+        findCapability(L"filesystem.stat");
+    CHECK(statusCapability && statusCapability->Find(L"enabledNow") &&
+          statusCapability->Find(L"enabledNow")->boolean);
+    CHECK(runCapability && runCapability->Find(L"enabledNow") &&
+          !runCapability->Find(L"enabledNow")->boolean);
+    CHECK(terminateCapability &&
+          terminateCapability->Find(L"enabledNow") &&
+          terminateCapability->Find(L"enabledNow")->boolean);
+    CHECK(createDirectoryCapability &&
+          createDirectoryCapability->Find(L"enabledNow") &&
+          !createDirectoryCapability->Find(L"enabledNow")->boolean);
+    CHECK(statCapability && statCapability->Find(L"enabledNow") &&
+          statCapability->Find(L"enabledNow")->boolean);
+
+    capabilities = BuildCapabilitiesCatalog(policy, true, false);
+    statusCapability = findCapability(L"service.status");
+    CHECK(statusCapability && statusCapability->Find(L"enabledNow") &&
+          !statusCapability->Find(L"enabledNow")->boolean);
+}
+
 void TestActivityModel() {
     using namespace zb;
 
@@ -926,7 +1174,7 @@ void TestActivityModel() {
         makeAudit(9, 11, L"RunInteractive", L"ping.exe example.com",
                   AuditOutcome::Success, L"任务 #11 退出码 0",
                   L"2026-12-26 10:04:00.000"),
-        makeAudit(8, 0, L"Ping", L"", AuditOutcome::Success, L"成功",
+        makeAudit(8, 0, L"Status", L"", AuditOutcome::Success, L"成功",
                   L"2026-12-26 10:04:01.000"),
         makeAudit(7, 0, L"RunProcess", L"notepad.exe",
                   AuditOutcome::Denied, L"用户拒绝 RunProcess｜原因：测试",
@@ -1101,7 +1349,7 @@ bool RawReplyWithToken(const std::wstring& token, zb::Reply* reply,
         return false;
     }
     Message request;
-    request.command = Command::Ping;
+    request.command = Command::Status;
     request.arguments = {token};
     std::vector<std::uint8_t> frame;
     if (!EncodeMessage(request, &frame, error)) {
@@ -1193,10 +1441,90 @@ void TestServiceIntegration() {
         }
 
         Reply reply;
-        CHECK(PingBroker(&reply, &error));
+        CHECK(StatusViaBroker(&reply, &error));
         CHECK(reply.ok);
         CHECK(reply.code == L"OK");
         CHECK(reply.pid && *reply.pid == GetCurrentProcessId());
+        json::Value statusData;
+        CHECK(json::Parse(reply.taskData, &statusData, &error));
+        const json::Value* serviceData = statusData.Find(L"service");
+        const json::Value* environmentData =
+            statusData.Find(L"environment");
+        CHECK(serviceData && serviceData->Find(L"paused") &&
+              !serviceData->Find(L"paused")->boolean);
+        CHECK(serviceData && serviceData->Find(L"workers") &&
+              serviceData->Find(L"version") &&
+              serviceData->Find(L"version")->scalar ==
+                  kBrokerVersion);
+        CHECK(environmentData && environmentData->Find(L"os") &&
+              environmentData->Find(L"hardware"));
+        CHECK(statusData.Find(L"tasks") && statusData.Find(L"audit") &&
+              statusData.Find(L"policy") &&
+              statusData.Find(L"capabilities"));
+
+        Reply capabilitiesReply;
+        std::wstring capabilitiesError;
+        CHECK(ListCapabilitiesViaBroker(&capabilitiesReply,
+                                        &capabilitiesError));
+        CHECK(capabilitiesReply.ok);
+        json::Value capabilitiesData;
+        CHECK(json::Parse(capabilitiesReply.taskData, &capabilitiesData,
+                          &error));
+        CHECK(capabilitiesData.Find(L"capabilities") &&
+              capabilitiesData.Find(L"capabilities")->array.size() >= 15);
+
+        Reply environmentReply;
+        std::wstring environmentError;
+        CHECK(GetEnvironmentViaBroker(&environmentReply,
+                                      &environmentError));
+        CHECK(environmentReply.ok);
+        json::Value environmentOnly;
+        CHECK(json::Parse(environmentReply.taskData, &environmentOnly,
+                          &error));
+        CHECK(environmentOnly.Find(L"os") &&
+              environmentOnly.Find(L"process"));
+
+        Reply operationReply;
+        std::wstring operationTransportError;
+        CHECK(RunSystemOperationViaBroker(
+            L"process.get", PrivilegeLevel::Admin,
+            L"{\"pid\":" + std::to_wstring(GetCurrentProcessId()) + L"}",
+            &operationReply, &operationTransportError));
+        CHECK(operationReply.ok);
+        CHECK(operationReply.code == L"OK");
+        CHECK(operationReply.privilege == L"admin");
+        json::Value operationData;
+        CHECK(json::Parse(operationReply.taskData, &operationData, &error));
+        CHECK(operationData.Find(L"alive") &&
+              operationData.Find(L"alive")->boolean);
+        {
+            const json::Value noArguments = json::Value::MakeObject();
+            const McpToolOutcome capabilityOutcome =
+                HandleBrokerMcpTool(L"zbroker_capabilities", noArguments);
+            CHECK(!capabilityOutcome.isError);
+            const json::Value* structuredData =
+                capabilityOutcome.structured.Find(L"data");
+            CHECK(structuredData &&
+                  structuredData->Find(L"capabilities"));
+
+            json::Value operationArguments = json::Value::MakeObject();
+            operationArguments.Set(
+                L"operation", json::Value::MakeString(L"process.get"));
+            operationArguments.Set(
+                L"privilege", json::Value::MakeString(L"admin"));
+            json::Value parameters = json::Value::MakeObject();
+            parameters.Set(
+                L"pid", json::Value::MakeNumber(
+                            std::to_wstring(GetCurrentProcessId())));
+            operationArguments.Set(L"parameters", std::move(parameters));
+            const McpToolOutcome operationOutcome = HandleBrokerMcpTool(
+                L"zbroker_system_operation", operationArguments);
+            CHECK(!operationOutcome.isError);
+            const json::Value* mcpOperationData =
+                operationOutcome.structured.Find(L"data");
+            CHECK(mcpOperationData &&
+                  mcpOperationData->Find(L"alive"));
+        }
 
         Reply rejected;
         CHECK(RawReplyWithToken(
@@ -1487,7 +1815,12 @@ void TestServiceIntegration() {
                 }
             }
             CHECK(sawDeniedAuditWithReason);
-            service.SetConfirmationHandler({});
+            service.SetConfirmationHandler(
+                [](const ConfirmationRequest&) {
+                    ConfirmationDecision decision;
+                    decision.confirmed = true;
+                    return decision;
+                });
         }
 
         reply = {};
@@ -1644,6 +1977,138 @@ void TestServiceIntegration() {
             CHECK(missingWait.code == L"TASK_NOT_FOUND");
         }
 
+        {
+            BrokerInteractiveSession pausedTask;
+            RunOptions pauseTaskOptions;
+            pauseTaskOptions.interactive = true;
+            CHECK(pausedTask.Start(
+                L"cmd.exe /d /c ping -n 30 127.0.0.1 >nul",
+                PrivilegeLevel::Admin, pauseTaskOptions,
+                [](bool, const std::vector<std::uint8_t>&) {}));
+            for (int attempt = 0;
+                 attempt < 100 && pausedTask.TaskId() == 0; ++attempt) {
+                Sleep(10);
+            }
+            const std::uint64_t pausedTaskId = pausedTask.TaskId();
+            CHECK(pausedTaskId != 0);
+            std::wstring pauseError;
+            CHECK(service.PauseService(L"集成测试暂停", &pauseError));
+            CHECK(service.IsPaused());
+            CHECK(service.PauseState().paused);
+            CHECK(service.PauseState().reason == L"集成测试暂停");
+
+            Reply pausedStatus;
+            std::wstring pausedStatusError;
+            CHECK(StatusViaBroker(&pausedStatus, &pausedStatusError));
+            CHECK(pausedStatus.ok);
+            json::Value pausedStatusData;
+            CHECK(json::Parse(pausedStatus.taskData, &pausedStatusData,
+                              &error));
+            const json::Value* pausedService =
+                pausedStatusData.Find(L"service");
+            CHECK(pausedService && pausedService->Find(L"paused") &&
+                  pausedService->Find(L"paused")->boolean);
+            CHECK(pausedService && pausedService->Find(L"pauseReason") &&
+                  pausedService->Find(L"pauseReason")->scalar ==
+                      L"集成测试暂停");
+
+            Reply deniedRun;
+            std::wstring deniedRunError;
+            CHECK(RunProcessViaBroker(L"cmd.exe /d /c exit 0",
+                                      PrivilegeLevel::Admin, &deniedRun,
+                                      &deniedRunError));
+            CHECK(!deniedRun.ok);
+            CHECK(deniedRun.code == L"SERVICE_PAUSED");
+            CHECK(deniedRun.message.find(L"集成测试暂停") !=
+                  std::wstring::npos);
+
+            Reply deniedWait;
+            std::wstring deniedWaitError;
+            CHECK(WaitTaskViaBroker(pausedTaskId, 100, &deniedWait,
+                                    &deniedWaitError));
+            CHECK(!deniedWait.ok);
+            CHECK(deniedWait.code == L"SERVICE_PAUSED");
+
+            Reply allowedList;
+            std::wstring allowedListError;
+            CHECK(ListTasksViaBroker(&allowedList, &allowedListError));
+            CHECK(allowedList.ok);
+
+            Reply readOnlyOperation;
+            std::wstring readOnlyOperationError;
+            CHECK(RunSystemOperationViaBroker(
+                L"process.get", PrivilegeLevel::Admin,
+                L"{\"pid\":" +
+                    std::to_wstring(GetCurrentProcessId()) + L"}",
+                &readOnlyOperation, &readOnlyOperationError));
+            CHECK(readOnlyOperation.ok);
+
+            Reply deniedOperation;
+            std::wstring deniedOperationError;
+            const std::wstring deniedDirectory =
+                (directory / L"paused-create").wstring();
+            CHECK(RunSystemOperationViaBroker(
+                L"filesystem.create_directory", PrivilegeLevel::Admin,
+                L"{\"path\":\"" + JsonEscape(deniedDirectory) + L"\"}",
+                &deniedOperation, &deniedOperationError));
+            CHECK(!deniedOperation.ok);
+            CHECK(deniedOperation.code == L"SERVICE_PAUSED");
+            CHECK(!std::filesystem::exists(directory / L"paused-create"));
+
+            Reply suspendReply;
+            std::wstring suspendError;
+            CHECK(SuspendTaskViaBroker(pausedTaskId, false, &suspendReply,
+                                       &suspendError));
+            CHECK(suspendReply.ok);
+            Reply resumeReply;
+            std::wstring resumeError;
+            CHECK(ResumeTaskViaBroker(pausedTaskId, false, &resumeReply,
+                                      &resumeError));
+            CHECK(!resumeReply.ok);
+            CHECK(resumeReply.code == L"SERVICE_PAUSED");
+            std::wstring directResumeError;
+            CHECK(!service.ResumeTask(pausedTaskId, false,
+                                      &directResumeError));
+            CHECK(directResumeError.find(L"暂停") != std::wstring::npos);
+
+            Reply pausedTerminate;
+            std::wstring pausedTerminateError;
+            CHECK(TerminateTaskViaBroker(
+                pausedTaskId, true, &pausedTerminate,
+                &pausedTerminateError, L"暂停期间减少任务"));
+            CHECK(pausedTerminate.ok);
+            CHECK(pausedTask.Wait(5000));
+
+            SecurityPolicy pausePolicy;
+            std::wstring policyError;
+            CHECK(LoadPolicy(&pausePolicy, &policyError));
+            pausePolicy.allowBasicResponsesWhilePaused = false;
+            CHECK(SavePolicy(pausePolicy, &policyError));
+            Reply silentReply;
+            std::wstring silentError;
+            CHECK(!StatusViaBroker(&silentReply, &silentError));
+            CHECK(!silentError.empty());
+            pausePolicy.allowBasicResponsesWhilePaused = true;
+            CHECK(SavePolicy(pausePolicy, &policyError));
+            Reply restoredBasic;
+            std::wstring restoredBasicError;
+            CHECK(StatusViaBroker(&restoredBasic, &restoredBasicError));
+            CHECK(restoredBasic.ok);
+
+            std::wstring resumeServiceError;
+            CHECK(service.ResumeService(&resumeServiceError));
+            CHECK(!service.IsPaused());
+            Reply runningAgain;
+            std::wstring runningAgainError;
+            CHECK(StatusViaBroker(&runningAgain, &runningAgainError));
+            CHECK(runningAgain.ok);
+            CHECK(json::Parse(runningAgain.taskData, &pausedStatusData,
+                              &error));
+            pausedService = pausedStatusData.Find(L"service");
+            CHECK(pausedService && pausedService->Find(L"paused") &&
+                  !pausedService->Find(L"paused")->boolean);
+        }
+
         const auto snapshot = service.Audit().Snapshot();
         bool sawRunAudit = false;
         bool sawLinkedRunAudit = false;
@@ -1674,7 +2139,7 @@ void TestServiceIntegration() {
         CHECK(stalled != INVALID_HANDLE_VALUE);
         reply = {};
         const ULONGLONG before = GetTickCount64();
-        CHECK(PingBroker(&reply, &error));
+        CHECK(StatusViaBroker(&reply, &error));
         CHECK(reply.ok);
         CHECK(GetTickCount64() - before < 2000);
 
@@ -1831,6 +2296,9 @@ int wmain(int argc, wchar_t** argv) {
     if (argc >= 2 && std::wstring(argv[1]) == L"--console-bridge") {
         return argc == 3 ? zb::RunConsoleBridge(argv[2]) : 2;
     }
+    if (argc >= 2 && std::wstring(argv[1]) == L"--system-op") {
+        return argc == 3 ? zb::RunSystemOperationHelper(argv[2]) : 2;
+    }
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("ZBroker core tests\n");
     TestProtocolRoundTrip();
@@ -1843,6 +2311,8 @@ int wmain(int argc, wchar_t** argv) {
     TestTerminalBuffer();
     TestTerminalSelectionRemap();
     TestConsoleHost();
+    TestApplicationResolution();
+    TestSystemFeatures();
     TestActivityModel();
     TestAuditLog();
     TestServiceIntegration();

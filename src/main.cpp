@@ -5,7 +5,9 @@
 #include "Common.h"
 #include "ConsoleHost.h"
 #include "McpServer.h"
+#include "MiniJson.h"
 #include "Protocol.h"
+#include "SystemOperations.h"
 
 #include <shellapi.h>
 #include <windows.h>
@@ -73,6 +75,16 @@ std::wstring JsonMessage(bool ok, const std::wstring& message,
         json += L",\"stdout\":\"" + zb::JsonEscape(reply->stdoutText) + L"\"";
         json += L",\"stderr\":\"" + zb::JsonEscape(reply->stderrText) + L"\"";
     }
+    if (reply && !reply->taskData.empty()) {
+        zb::json::Value data;
+        std::wstring parseError;
+        if (zb::json::Parse(reply->taskData, &data, &parseError)) {
+            json += L",\"data\":" + zb::json::Stringify(data);
+        } else {
+            json += L",\"dataText\":\"" +
+                    zb::JsonEscape(reply->taskData) + L"\"";
+        }
+    }
     json += L"}\r\n";
     return json;
 }
@@ -86,6 +98,32 @@ int WriteFailure(const std::wstring& message,
                  const std::wstring& code = L"CLIENT_ERROR") {
     WriteConsoleText(JsonMessage(false, message, code));
     return 1;
+}
+
+bool ReadBoundedStream(HANDLE input, std::size_t limit, std::string* bytes) {
+    bytes->clear();
+    if (!input || input == INVALID_HANDLE_VALUE) return false;
+    char buffer[8192];
+    for (;;) {
+        DWORD read = 0;
+        if (!ReadFile(input, buffer, sizeof(buffer), &read, nullptr)) {
+            return GetLastError() == ERROR_BROKEN_PIPE;
+        }
+        if (read == 0) return true;
+        if (bytes->size() + read > limit) return false;
+        bytes->append(buffer, read);
+    }
+}
+
+bool ReadParamsFile(const std::wstring& path, std::size_t limit,
+                    std::string* bytes) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    const bool ok = ReadBoundedStream(file, limit, bytes);
+    CloseHandle(file);
+    return ok;
 }
 
 bool LaunchElevatedService(bool hideOwnedConsole) {
@@ -185,6 +223,10 @@ int wmain(int argc, wchar_t** argv) {
     for (int index = 1; index < argc; ++index) {
         arguments.emplace_back(argv[index]);
     }
+    if (!arguments.empty() && arguments[0] == L"--system-op") {
+        if (arguments.size() != 2 || arguments[1].empty()) return 2;
+        return RunSystemOperationHelper(arguments[1]);
+    }
     if (!arguments.empty() && arguments[0] == L"--console-helper") {
         if (arguments.size() != 7) {
             WriteFailure(L"控制台 helper 参数数量无效",
@@ -242,15 +284,53 @@ int wmain(int argc, wchar_t** argv) {
                               arguments.empty());
         case Action::Mcp:
             return RunMcpStdioServer();
-        case Action::Ping:
+        case Action::Status:
+        case Action::Capabilities:
+        case Action::Environment:
         case Action::Ensure: {
             Reply reply;
             std::wstring error;
-            const bool invoked =
-                parsed.action == Action::Ping
-                    ? PingBroker(&reply, &error)
-                    : EnsureBroker(&reply, &error);
+            bool invoked = false;
+            if (parsed.action == Action::Status) {
+                invoked = StatusViaBroker(&reply, &error);
+            } else if (parsed.action == Action::Capabilities) {
+                invoked = ListCapabilitiesViaBroker(&reply, &error);
+            } else if (parsed.action == Action::Environment) {
+                invoked = GetEnvironmentViaBroker(&reply, &error);
+            } else {
+                invoked = EnsureBroker(&reply, &error);
+            }
             return invoked ? WriteReply(reply) : WriteFailure(error);
+        }
+        case Action::System: {
+            std::string parameterBytes;
+            if (!parsed.operationParamsFile.empty()) {
+                if (!ReadParamsFile(parsed.operationParamsFile,
+                                    64u * 1024u, &parameterBytes)) {
+                    return WriteFailure(
+                        L"无法读取参数文件或文件超过 64 KiB",
+                        L"INVALID_OPERATION_PARAMETERS");
+                }
+            } else if (parsed.operationParamsStdin) {
+                if (!ReadBoundedStream(GetStdHandle(STD_INPUT_HANDLE),
+                                       64u * 1024u, &parameterBytes)) {
+                    return WriteFailure(
+                        L"无法读取 STDIN 参数或输入超过 64 KiB",
+                        L"INVALID_OPERATION_PARAMETERS");
+                }
+            }
+            const std::wstring paramsJson =
+                parsed.operationParamsFile.empty() &&
+                        !parsed.operationParamsStdin
+                    ? parsed.operationParams
+                    : Utf8ToWide(parameterBytes);
+            Reply reply;
+            std::wstring error;
+            return RunSystemOperationViaBroker(
+                       parsed.operationId, parsed.privilege, paramsJson,
+                       &reply, &error)
+                       ? WriteReply(reply)
+                       : WriteFailure(error);
         }
         case Action::Kill: {
             Reply reply;
@@ -308,7 +388,7 @@ int wmain(int argc, wchar_t** argv) {
         case Action::Restart: {
             Reply pong;
             std::wstring pingError;
-            if (PingBroker(&pong, &pingError) && pong.ok) {
+            if (StatusViaBroker(&pong, &pingError) && pong.ok) {
                 Reply stopped;
                 std::wstring stopError;
                 if (!ShutdownServiceViaBroker(&stopped, &stopError)) {
@@ -317,7 +397,10 @@ int wmain(int argc, wchar_t** argv) {
                 for (int attempt = 0; attempt < 100; ++attempt) {
                     Reply probe;
                     std::wstring probeError;
-                    if (!PingBroker(&probe, &probeError) || !probe.ok) break;
+                    if (!StatusViaBroker(&probe, &probeError) ||
+                        !probe.ok) {
+                        break;
+                    }
                     Sleep(50);
                 }
             }

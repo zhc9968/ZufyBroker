@@ -17,14 +17,15 @@ struct SecurityPolicy {
     bool allowStandard = true;
     bool allowGuest = true;
 
-    bool confirmRun = false;
+    bool confirmRun = true;
     bool confirmTrustedInstaller = true;
-    bool confirmKill = false;
+    bool confirmKill = true;
 
     bool allowCapture = true;
     bool allowWindow = false;
     bool allowConsole = false;
     bool allowSuspend = true;
+    bool allowBasicResponsesWhilePaused = true;
 
     CallerListMode callerMode = CallerListMode::Off;
     std::vector<std::wstring> callerList;

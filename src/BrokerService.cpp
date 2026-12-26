@@ -1,12 +1,16 @@
 ﻿#include "BrokerService.h"
 
+#include "Capabilities.h"
 #include "Cli.h"
 #include "Common.h"
 #include "ConsoleHost.h"
+#include "MiniJson.h"
 #include "Policy.h"
 #include "Privilege.h"
 #include "Protocol.h"
 #include "Security.h"
+#include "SystemInfo.h"
+#include "SystemOperations.h"
 
 #include <windows.h>
 #include <sddl.h>
@@ -39,6 +43,9 @@ constexpr std::size_t kWorkerCount = 8;
 constexpr DWORD kHandshakeTimeoutMs = 5000;
 constexpr DWORD kResponseTimeoutMs = 5000;
 constexpr DWORD kKillWaitMs = 5000;
+constexpr DWORD kSystemOperationTimeoutMs = 30000;
+constexpr std::size_t kMaxOperationParameters = 16000;
+constexpr std::size_t kMaxOperationResult = 24000;
 
 enum class IoOutcome {
     Ok,
@@ -403,6 +410,25 @@ void DiscardCapture(CaptureFiles* files) {
     *files = {};
 }
 
+void ReadPipeBounded(HANDLE pipe, std::string* output, std::size_t limit) {
+    output->clear();
+    if (!pipe || pipe == INVALID_HANDLE_VALUE) return;
+    char buffer[8192];
+    for (;;) {
+        DWORD read = 0;
+        if (!ReadFile(pipe, buffer, sizeof(buffer), &read, nullptr) ||
+            read == 0) {
+            break;
+        }
+        if (output->size() < limit) {
+            const std::size_t remaining = limit - output->size();
+            output->append(buffer,
+                           (std::min)(remaining,
+                                      static_cast<std::size_t>(read)));
+        }
+    }
+}
+
 }  // namespace
 
 class BrokerService::Impl {
@@ -479,6 +505,7 @@ public:
 
         serverImage_ = CanonicalPath(GetModulePath());
         startedTick_ = GetTickCount64();
+        startedAt_ = CurrentTimeText();
         activeWorkers_.store(static_cast<int>(kWorkerCount));
         started_ = true;
         try {
@@ -528,6 +555,76 @@ public:
         return stoppedEvent_ &&
                WaitForSingleObject(stoppedEvent_, 0) == WAIT_OBJECT_0;
     }
+
+    bool PauseService(const std::wstring& reason, std::wstring* error) {
+        if (!started_) {
+            if (error) *error = L"服务尚未启动";
+            return false;
+        }
+        std::wstring normalized = SanitizeOneLine(reason);
+        if (normalized.size() > 300) normalized.resize(300);
+        const std::wstring auditedReason =
+            normalized.empty() ? std::wstring(L"未填写") : normalized;
+        {
+            std::lock_guard<std::mutex> lock(pauseMutex_);
+            if (paused_.load()) {
+                if (error) *error = L"服务已经处于暂停状态";
+                return false;
+            }
+            pauseReason_ = std::move(normalized);
+            pausedAt_ = CurrentTimeText();
+            pausedTick_ = GetTickCount64();
+            paused_.store(true);
+        }
+        const std::wstring detail =
+            L"服务已由用户暂停｜原因：" + auditedReason;
+        audit_.Record(GetCurrentProcessId(), serverImage_, L"ServicePause",
+                      L"paused", AuditOutcome::Info, detail, L"",
+                      L"ZBroker 窗口（本进程）");
+        return true;
+    }
+
+    bool ResumeService(std::wstring* error) {
+        if (!started_) {
+            if (error) *error = L"服务尚未启动";
+            return false;
+        }
+        std::wstring previousReason;
+        {
+            std::lock_guard<std::mutex> lock(pauseMutex_);
+            if (!paused_.load()) {
+                if (error) *error = L"服务当前没有暂停";
+                return false;
+            }
+            previousReason = pauseReason_;
+            pauseReason_.clear();
+            pausedAt_.clear();
+            pausedTick_ = 0;
+            paused_.store(false);
+        }
+        audit_.Record(GetCurrentProcessId(), serverImage_, L"ServiceResume",
+                      L"running", AuditOutcome::Info,
+                      L"服务已恢复｜原暂停原因：" +
+                          (previousReason.empty() ? std::wstring(L"未填写")
+                                                  : previousReason),
+                      L"", L"ZBroker 窗口（本进程）");
+        return true;
+    }
+
+    ServicePauseSnapshot PauseState() const {
+        ServicePauseSnapshot snapshot;
+        std::lock_guard<std::mutex> lock(pauseMutex_);
+        snapshot.paused = paused_.load();
+        snapshot.reason = pauseReason_;
+        snapshot.pausedAt = pausedAt_;
+        if (snapshot.paused && pausedTick_ != 0) {
+            snapshot.durationSeconds =
+                (GetTickCount64() - pausedTick_) / 1000;
+        }
+        return snapshot;
+    }
+
+    bool IsPaused() const { return paused_.load(); }
 
     AuditLog& Audit() { return audit_; }
     const AuditLog& Audit() const { return audit_; }
@@ -829,6 +926,18 @@ private:
         }
         auto task = FindTask(taskId, error);
         if (!task) return false;
+        if (!suspend && IsPaused()) {
+            const ServicePauseSnapshot pause = PauseState();
+            const std::wstring detail =
+                L"服务已由用户暂停，禁止恢复任务｜原因：" +
+                (pause.reason.empty() ? std::wstring(L"未填写")
+                                      : pause.reason);
+            audit_.Record(GetCurrentProcessId(), serverImage_, L"TaskResume",
+                          TaskTarget(*task), AuditOutcome::Denied, detail,
+                          L"", L"ZBroker 窗口（本进程）", task->info.id);
+            if (error) *error = detail;
+            return false;
+        }
 
         using NtProcessFn = LONG(NTAPI*)(HANDLE);
         HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
@@ -923,13 +1032,39 @@ private:
                     continue;
                 }
 
+                busyWorkers_.fetch_add(1);
                 HandleConnection(pipe, event);
+                busyWorkers_.fetch_sub(1);
                 DisconnectNamedPipe(pipe);
             }
             CloseHandle(event);
         }
         CloseHandle(pipe);
         if (activeWorkers_.fetch_sub(1) == 1) SetEvent(stoppedEvent_);
+    }
+
+    static bool CommandAllowedWhilePaused(const Message& message) {
+        switch (message.command) {
+            case Command::Status:
+            case Command::ListCapabilities:
+            case Command::GetEnvironment:
+            case Command::ListTasks:
+            case Command::GetTaskStatus:
+            case Command::TerminateTask:
+            case Command::SuspendTask:
+            case Command::KillProcess:
+            case Command::ShutdownService:
+                return true;
+            case Command::RunSystemOperation: {
+                if (message.arguments.size() < 2) return false;
+                const SystemOperationSpec* operation =
+                    FindSystemOperation(message.arguments[1]);
+                return operation &&
+                       operation->risk == SystemOperationRisk::ReadOnly;
+            }
+            default:
+                return false;
+        }
     }
 
     void HandleConnection(HANDLE pipe, HANDLE event) {
@@ -940,6 +1075,19 @@ private:
         const std::wstring auditImage =
             clientImage.empty() ? L"PID " + std::to_wstring(clientPid)
                                 : clientImage;
+
+        if (IsPaused()) {
+            SecurityPolicy pausePolicy;
+            std::wstring pausePolicyError;
+            if (!LoadPolicy(&pausePolicy, &pausePolicyError) ||
+                !pausePolicy.allowBasicResponsesWhilePaused) {
+                audit_.Record(
+                    clientPid, auditImage, L"ServicePaused", L"",
+                    AuditOutcome::Denied,
+                    L"服务已暂停且基础响应已关闭；连接静默断开");
+                return;
+            }
+        }
 
         std::vector<std::uint8_t> requestFrame;
         const IoOutcome read =
@@ -953,7 +1101,7 @@ private:
                                                     : L"读取请求失败");
             audit_.Record(clientPid, auditImage, L"Protocol", L"",
                           AuditOutcome::Denied, detail);
-            SendReply(pipe, event, Command::Ping,
+            SendReply(pipe, event, Command::Status,
                       ErrorReply(L"INVALID_REQUEST", detail));
             return;
         }
@@ -966,7 +1114,7 @@ private:
             if (decodeError.empty()) decodeError = L"缺少认证字段";
             audit_.Record(clientPid, auditImage, L"Protocol", L"",
                           AuditOutcome::Denied, decodeError);
-            SendReply(pipe, event, Command::Ping,
+            SendReply(pipe, event, Command::Status,
                       ErrorReply(L"INVALID_REQUEST", decodeError));
             return;
         }
@@ -999,6 +1147,30 @@ private:
             return;
         }
         const bool uiOrigin = clientPid == GetCurrentProcessId();
+        if (IsPaused()) {
+            const ServicePauseSnapshot pause = PauseState();
+            if (!policy.allowBasicResponsesWhilePaused) {
+                audit_.Record(
+                    clientPid, auditImage, CommandName(command), L"",
+                    AuditOutcome::Denied,
+                    L"服务已暂停且基础响应已关闭；请求未响应");
+                return;
+            }
+            if (!CommandAllowedWhilePaused(message)) {
+                const std::wstring detail =
+                    L"服务已由用户暂停，禁止执行 " +
+                    std::wstring(CommandName(command)) + L"｜原因：" +
+                    (pause.reason.empty() ? std::wstring(L"未填写")
+                                          : pause.reason);
+                audit_.Record(clientPid, auditImage, CommandName(command),
+                              L"", AuditOutcome::Denied, detail, L"",
+                              CallerImageFor(clientPid));
+                Reply pausedReply =
+                    ErrorReply(L"SERVICE_PAUSED", detail);
+                SendReply(pipe, event, command, pausedReply);
+                return;
+            }
+        }
         const std::wstring callerImage = CallerImageFor(clientPid);
         if (!uiOrigin && !CallerAllowed(policy, callerImage)) {
             const std::wstring detail =
@@ -1013,8 +1185,22 @@ private:
         Reply reply;
         bool stopAfterReply = false;
         switch (command) {
-            case Command::Ping:
-                reply = HandlePing(clientPid, auditImage, message.arguments);
+            case Command::Status:
+                reply = HandleStatus(clientPid, auditImage, policy,
+                                     message.arguments);
+                break;
+            case Command::ListCapabilities:
+                reply = HandleListCapabilities(clientPid, auditImage, policy,
+                                               message.arguments);
+                break;
+            case Command::GetEnvironment:
+                reply = HandleGetEnvironment(clientPid, auditImage,
+                                             message.arguments);
+                break;
+            case Command::RunSystemOperation:
+                reply = HandleSystemOperation(
+                    clientPid, auditImage, policy, callerImage, uiOrigin,
+                    message.arguments);
                 break;
             case Command::KillProcess:
                 reply = HandleKill(clientPid, auditImage, policy,
@@ -1022,7 +1208,8 @@ private:
                 break;
             case Command::TerminateTask:
                 reply = HandleTerminateTask(clientPid, auditImage, policy,
-                                            callerImage, message.arguments);
+                                            callerImage, uiOrigin,
+                                            message.arguments);
                 break;
             case Command::ListTasks:
                 reply = HandleListTasks(message.arguments);
@@ -1240,6 +1427,15 @@ private:
                 *second = nullptr;
             }
         };
+        if (IsPaused()) {
+            const ServicePauseSnapshot pause = PauseState();
+            const std::wstring detail =
+                L"服务已由用户暂停，禁止创建交互任务｜原因：" +
+                (pause.reason.empty() ? std::wstring(L"未填写")
+                                      : pause.reason);
+            reject(L"SERVICE_PAUSED", detail, privilegeName, commandLine);
+            return;
+        }
         if (!CreatePipe(&childInputRead, &childInputWrite, &inherit, 0) ||
             !CreatePipe(&childOutputRead, &childOutputWrite, &inherit, 0) ||
             !CreatePipe(&childErrorRead, &childErrorWrite, &inherit, 0)) {
@@ -1709,24 +1905,555 @@ private:
         sendFinal(finalReply);
     }
 
-    Reply HandlePing(DWORD clientPid, const std::wstring& clientImage,
-                     const std::vector<std::wstring>& arguments) {
-        if (arguments.size() != 1) {
-            audit_.Record(clientPid, clientImage, L"Ping", L"",
-                          AuditOutcome::Denied, L"Ping 参数数量无效");
-            return ErrorReply(L"INVALID_ARGUMENTS", L"Ping 不接受额外参数");
+    json::Value BuildStatusJson(const SecurityPolicy& policy) const {
+        const ServicePauseSnapshot pause = PauseState();
+        const ULONGLONG uptimeSeconds =
+            (GetTickCount64() - startedTick_) / 1000;
+
+        json::Value root = json::Value::MakeObject();
+        json::Value service = json::Value::MakeObject();
+        service.Set(L"name", json::Value::MakeString(L"ZBroker"));
+        service.Set(L"version", json::Value::MakeString(kBrokerVersion));
+        service.Set(
+            L"protocolVersion",
+            json::Value::MakeNumber(std::to_wstring(kProtocolVersion)));
+        service.Set(L"instance",
+                    json::Value::MakeString(
+                        ActiveInstance().IsDefault() ? L"default"
+                                                     : ActiveInstance().id));
+        service.Set(L"pid", json::Value::MakeNumber(
+                                std::to_wstring(GetCurrentProcessId())));
+        service.Set(L"image", json::Value::MakeString(serverImage_));
+        service.Set(L"startedAt", json::Value::MakeString(startedAt_));
+        service.Set(L"uptimeSeconds",
+                    json::Value::MakeNumber(std::to_wstring(uptimeSeconds)));
+        service.Set(L"stopping", json::Value::MakeBool(IsStopping()));
+        service.Set(L"paused", json::Value::MakeBool(pause.paused));
+        service.Set(L"pauseReason", json::Value::MakeString(pause.reason));
+        service.Set(L"pausedAt", json::Value::MakeString(pause.pausedAt));
+        service.Set(
+            L"pauseDurationSeconds",
+            json::Value::MakeNumber(
+                std::to_wstring(pause.durationSeconds)));
+        json::Value workers = json::Value::MakeObject();
+        workers.Set(L"total",
+                    json::Value::MakeNumber(std::to_wstring(kWorkerCount)));
+        workers.Set(
+            L"ready",
+            json::Value::MakeNumber(
+                std::to_wstring(activeWorkers_.load())));
+        workers.Set(
+            L"busy",
+            json::Value::MakeNumber(
+                std::to_wstring(busyWorkers_.load())));
+        service.Set(L"workers", std::move(workers));
+        root.Set(L"service", std::move(service));
+
+        const std::vector<TaskSnapshot> tasks = ListTaskSnapshots();
+        std::size_t active = 0;
+        std::size_t running = 0;
+        std::size_t suspended = 0;
+        std::size_t completed = 0;
+        for (const auto& task : tasks) {
+            if (task.completed) {
+                ++completed;
+            } else {
+                ++active;
+                if (task.suspended) ++suspended;
+                else ++running;
+            }
         }
+        json::Value taskCounts = json::Value::MakeObject();
+        taskCounts.Set(L"active", json::Value::MakeNumber(
+                                      std::to_wstring(active)));
+        taskCounts.Set(L"running", json::Value::MakeNumber(
+                                       std::to_wstring(running)));
+        taskCounts.Set(L"suspended", json::Value::MakeNumber(
+                                         std::to_wstring(suspended)));
+        taskCounts.Set(L"completedRetained",
+                       json::Value::MakeNumber(
+                           std::to_wstring(completed)));
+        root.Set(L"tasks", std::move(taskCounts));
+
+        json::Value audit = json::Value::MakeObject();
+        audit.Set(L"total",
+                  json::Value::MakeNumber(
+                      std::to_wstring(audit_.TotalCount())));
+        audit.Set(L"success",
+                  json::Value::MakeNumber(
+                      std::to_wstring(audit_.SuccessCount())));
+        audit.Set(L"denied",
+                  json::Value::MakeNumber(
+                      std::to_wstring(audit_.DeniedCount())));
+        audit.Set(L"failure",
+                  json::Value::MakeNumber(
+                      std::to_wstring(audit_.FailureCount())));
+        audit.Set(
+            L"retained",
+            json::Value::MakeNumber(
+                std::to_wstring(audit_.Snapshot().size())));
+        audit.Set(L"lastFileError",
+                  json::Value::MakeString(audit_.LastFileError()));
+        root.Set(L"audit", std::move(audit));
+
+        json::Value policyJson = json::Value::MakeObject();
+        policyJson.Set(L"allowAdmin",
+                       json::Value::MakeBool(policy.allowAdmin));
+        policyJson.Set(L"allowTrustedInstaller",
+                       json::Value::MakeBool(
+                           policy.allowTrustedInstaller));
+        policyJson.Set(L"allowStandard",
+                       json::Value::MakeBool(policy.allowStandard));
+        policyJson.Set(L"allowGuest",
+                       json::Value::MakeBool(policy.allowGuest));
+        policyJson.Set(L"confirmRun",
+                       json::Value::MakeBool(policy.confirmRun));
+        policyJson.Set(
+            L"confirmTrustedInstaller",
+            json::Value::MakeBool(policy.confirmTrustedInstaller));
+        policyJson.Set(L"confirmKill",
+                       json::Value::MakeBool(policy.confirmKill));
+        policyJson.Set(L"allowCapture",
+                       json::Value::MakeBool(policy.allowCapture));
+        policyJson.Set(L"allowWindow",
+                       json::Value::MakeBool(policy.allowWindow));
+        policyJson.Set(L"allowConsole",
+                       json::Value::MakeBool(policy.allowConsole));
+        policyJson.Set(L"allowSuspend",
+                       json::Value::MakeBool(policy.allowSuspend));
+        policyJson.Set(
+            L"allowBasicResponsesWhilePaused",
+            json::Value::MakeBool(
+                policy.allowBasicResponsesWhilePaused));
+        policyJson.Set(
+            L"callerMode",
+            json::Value::MakeString(
+                CallerListModeWireName(policy.callerMode)));
+        policyJson.Set(
+            L"callerCount",
+            json::Value::MakeNumber(
+                std::to_wstring(policy.callerList.size())));
+        root.Set(L"policy", std::move(policyJson));
+
+        root.Set(L"environment",
+                 SystemSnapshotToJson(CaptureSystemSnapshot()));
+
+        const json::Value capabilities = BuildCapabilitiesCatalog(
+            policy, pause.paused, policy.allowBasicResponsesWhilePaused);
+        json::Value capabilitySummary = json::Value::MakeObject();
+        capabilitySummary.Set(
+            L"catalogVersion",
+            json::Value::MakeNumber(L"1"));
+        const json::Value* count = capabilities.Find(L"count");
+        capabilitySummary.Set(
+            L"count", count ? *count : json::Value::MakeNumber(L"0"));
+        capabilitySummary.Set(
+            L"command", json::Value::MakeString(L"capabilities"));
+        root.Set(L"capabilities", std::move(capabilitySummary));
+        return root;
+    }
+
+    Reply HandleStatus(DWORD clientPid, const std::wstring& clientImage,
+                       const SecurityPolicy& policy,
+                       const std::vector<std::wstring>& arguments) {
+        if (arguments.size() != 1) {
+            audit_.Record(clientPid, clientImage, L"Status", L"",
+                          AuditOutcome::Denied, L"Status 参数数量无效");
+            return ErrorReply(L"INVALID_ARGUMENTS",
+                              L"Status 不接受额外参数");
+        }
+        const ServicePauseSnapshot pause = PauseState();
         const ULONGLONG seconds = (GetTickCount64() - startedTick_) / 1000;
         Reply reply;
         reply.ok = true;
         reply.code = L"OK";
-        reply.message = L"管理员服务运行中 · PID " +
-                        std::to_wstring(GetCurrentProcessId()) + L" · 已运行 " +
-                        std::to_wstring(seconds) + L" 秒";
         reply.pid = GetCurrentProcessId();
-        audit_.Record(clientPid, clientImage, L"Ping", L"",
+        reply.taskData = json::Stringify(BuildStatusJson(policy));
+        reply.message =
+            pause.paused
+                ? L"服务已由用户暂停｜原因：" +
+                      (pause.reason.empty() ? std::wstring(L"未填写")
+                                            : pause.reason)
+                : L"管理员服务运行中 · PID " +
+                      std::to_wstring(GetCurrentProcessId()) +
+                      L" · 已运行 " + std::to_wstring(seconds) + L" 秒";
+        audit_.Record(clientPid, clientImage, L"Status", L"",
+                      AuditOutcome::Success,
+                      pause.paused ? L"成功（服务暂停）" : L"成功");
+        return reply;
+    }
+
+    Reply HandleListCapabilities(
+        DWORD clientPid, const std::wstring& clientImage,
+        const SecurityPolicy& policy,
+        const std::vector<std::wstring>& arguments) {
+        if (arguments.size() != 1) {
+            audit_.Record(clientPid, clientImage, L"ListCapabilities", L"",
+                          AuditOutcome::Denied,
+                          L"ListCapabilities 参数数量无效");
+            return ErrorReply(L"INVALID_ARGUMENTS",
+                              L"ListCapabilities 不接受额外参数");
+        }
+        const ServicePauseSnapshot pause = PauseState();
+        const json::Value catalog = BuildCapabilitiesCatalog(
+            policy, pause.paused, policy.allowBasicResponsesWhilePaused);
+        Reply reply;
+        reply.ok = true;
+        reply.code = L"OK";
+        reply.message = L"能力目录已返回";
+        reply.taskData = json::Stringify(catalog);
+        audit_.Record(clientPid, clientImage, L"ListCapabilities", L"",
                       AuditOutcome::Success, L"成功");
         return reply;
+    }
+
+    Reply HandleGetEnvironment(
+        DWORD clientPid, const std::wstring& clientImage,
+        const std::vector<std::wstring>& arguments) {
+        if (arguments.size() != 1) {
+            audit_.Record(clientPid, clientImage, L"GetEnvironment", L"",
+                          AuditOutcome::Denied,
+                          L"GetEnvironment 参数数量无效");
+            return ErrorReply(L"INVALID_ARGUMENTS",
+                              L"GetEnvironment 不接受额外参数");
+        }
+        Reply reply;
+        reply.ok = true;
+        reply.code = L"OK";
+        reply.message = L"系统环境快照已返回";
+        reply.taskData = SystemSnapshotJson();
+        audit_.Record(clientPid, clientImage, L"GetEnvironment", L"",
+                      AuditOutcome::Success, L"成功");
+        return reply;
+    }
+
+    Reply HandleSystemOperation(
+        DWORD clientPid, const std::wstring& clientImage,
+        const SecurityPolicy& policy, const std::wstring& callerImage,
+        bool uiOrigin, const std::vector<std::wstring>& arguments) {
+        auto denied = [&](const std::wstring& code,
+                          const std::wstring& detail,
+                          const std::wstring& privilege,
+                          const std::wstring& target) {
+            audit_.Record(clientPid, clientImage, L"Operation", target,
+                          AuditOutcome::Denied, detail, privilege,
+                          callerImage);
+            Reply reply = ErrorReply(code, detail);
+            if (!privilege.empty()) reply.privilege = privilege;
+            return reply;
+        };
+        if (arguments.size() != 5) {
+            return denied(L"INVALID_ARGUMENTS",
+                          L"RunSystemOperation 需要操作 ID、权限层、参数与工作目录",
+                          L"", L"invalid-arguments");
+        }
+        const std::wstring& operationId = arguments[1];
+        PrivilegeLevel privilege{};
+        if (!ParsePrivilege(arguments[2], &privilege)) {
+            return denied(L"INVALID_PRIVILEGE",
+                          L"未知权限层：" + arguments[2], L"",
+                          operationId);
+        }
+        const std::wstring privilegeName = PrivilegeWireName(privilege);
+        const bool tierAllowed =
+            privilege == PrivilegeLevel::Admin
+                ? policy.allowAdmin
+                : privilege == PrivilegeLevel::TrustedInstaller
+                      ? policy.allowTrustedInstaller
+                      : privilege == PrivilegeLevel::Standard
+                            ? policy.allowStandard
+                            : policy.allowGuest;
+        if (!tierAllowed) {
+            return denied(L"PRIVILEGE_DENIED",
+                          L"持久策略禁止权限层：" + privilegeName,
+                          privilegeName, operationId);
+        }
+        const SystemOperationSpec* spec = FindSystemOperation(operationId);
+        if (!spec) {
+            return denied(L"UNKNOWN_OPERATION",
+                          L"未知结构化操作：" + operationId,
+                          privilegeName, operationId);
+        }
+        if (arguments[3].size() > kMaxOperationParameters) {
+            return denied(L"INVALID_OPERATION_PARAMETERS",
+                          L"结构化操作参数超过大小限制",
+                          privilegeName, operationId);
+        }
+        json::Value parameters;
+        std::wstring parameterCode;
+        std::wstring parameterError;
+        if (!ValidateSystemOperation(operationId, arguments[3], &parameters,
+                                     &parameterCode, &parameterError)) {
+            return denied(parameterCode.empty()
+                              ? L"INVALID_OPERATION_PARAMETERS"
+                              : parameterCode,
+                          parameterError, privilegeName, operationId);
+        }
+        const std::wstring& workingDirectory = arguments[4];
+        const DWORD directoryAttributes =
+            GetFileAttributesW(workingDirectory.c_str());
+        if (workingDirectory.empty() ||
+            directoryAttributes == INVALID_FILE_ATTRIBUTES ||
+            (directoryAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            return denied(L"INVALID_WORKING_DIRECTORY",
+                          L"结构化操作工作目录不可用", privilegeName,
+                          operationId);
+        }
+
+        if (spec->risk == SystemOperationRisk::Mutating && !uiOrigin) {
+            const bool needsConfirmation =
+                policy.confirmRun ||
+                (privilege == PrivilegeLevel::TrustedInstaller &&
+                 policy.confirmTrustedInstaller);
+            if (needsConfirmation) {
+                const std::wstring parameterPreview =
+                    SanitizeOneLine(arguments[3]).substr(0, 1000);
+                const std::wstring prompt =
+                    L"调用者：" + callerImage + L"\n权限：" +
+                    privilegeName + L"\n操作：" + spec->title + L" (" +
+                    operationId + L")\n工作目录：" + workingDirectory +
+                    L"\n参数：" + parameterPreview +
+                    L"\n\n确认允许执行该结构化系统操作吗？";
+                const ConfirmationDecision decision = RequestConfirmation(
+                    L"ZBroker 结构化操作确认", prompt,
+                    L"拒绝原因（可填写，会写入回复和审计）",
+                    L"例如：目标不明、参数不对、来源不可信");
+                if (!decision.confirmed) {
+                    const std::wstring detail =
+                        L"用户拒绝结构化操作｜原因：" +
+                        (decision.reason.empty()
+                             ? std::wstring(L"未填写")
+                             : decision.reason);
+                    return denied(L"USER_DENIED", detail, privilegeName,
+                                  operationId);
+                }
+            }
+        }
+
+        SECURITY_ATTRIBUTES inherit{sizeof(inherit)};
+        inherit.bInheritHandle = TRUE;
+        HANDLE childStdinRead = nullptr;
+        HANDLE parentStdinWrite = nullptr;
+        HANDLE parentStdoutRead = nullptr;
+        HANDLE childStdoutWrite = nullptr;
+        HANDLE parentStderrRead = nullptr;
+        HANDLE childStderrWrite = nullptr;
+        auto closeHandles = [&] {
+            if (childStdinRead) CloseHandle(childStdinRead);
+            if (parentStdinWrite) CloseHandle(parentStdinWrite);
+            if (parentStdoutRead) CloseHandle(parentStdoutRead);
+            if (childStdoutWrite) CloseHandle(childStdoutWrite);
+            if (parentStderrRead) CloseHandle(parentStderrRead);
+            if (childStderrWrite) CloseHandle(childStderrWrite);
+            childStdinRead = parentStdinWrite = nullptr;
+            parentStdoutRead = childStdoutWrite = nullptr;
+            parentStderrRead = childStderrWrite = nullptr;
+        };
+        if (!CreatePipe(&childStdinRead, &parentStdinWrite, &inherit, 0) ||
+            !CreatePipe(&parentStdoutRead, &childStdoutWrite, &inherit, 0) ||
+            !CreatePipe(&parentStderrRead, &childStderrWrite, &inherit, 0) ||
+            !SetHandleInformation(parentStdinWrite, HANDLE_FLAG_INHERIT, 0) ||
+            !SetHandleInformation(parentStdoutRead, HANDLE_FLAG_INHERIT, 0) ||
+            !SetHandleInformation(parentStderrRead, HANDLE_FLAG_INHERIT, 0)) {
+            const DWORD pipeError = GetLastError();
+            closeHandles();
+            return denied(L"OPERATION_PIPE_FAILED",
+                          L"创建结构化操作管道失败：" +
+                              FormatWin32Error(pipeError),
+                          privilegeName, operationId);
+        }
+
+        if (spec->risk == SystemOperationRisk::Mutating && IsPaused()) {
+            const ServicePauseSnapshot pause = PauseState();
+            const std::wstring detail =
+                L"服务已由用户暂停，禁止执行变更型结构化操作｜原因：" +
+                (pause.reason.empty() ? std::wstring(L"未填写")
+                                      : pause.reason);
+            closeHandles();
+            return denied(L"SERVICE_PAUSED", detail, privilegeName,
+                          operationId);
+        }
+
+        const std::wstring self = GetModulePath();
+        const std::wstring helperLine =
+            QuoteArgument(self) + L" --system-op " +
+            QuoteArgument(operationId);
+        ProcessStdio stdio{childStdinRead, childStdoutWrite,
+                           childStderrWrite};
+        PROCESS_INFORMATION process{};
+        std::wstring launchError;
+        if (!LaunchProcessWithPrivilege(privilege, helperLine,
+                                        workingDirectory, &process,
+                                        &launchError, false, &stdio)) {
+            closeHandles();
+            const std::wstring detail =
+                L"启动结构化操作 helper 失败：" + launchError;
+            audit_.Record(clientPid, clientImage, L"Operation", operationId,
+                          AuditOutcome::Failure, detail, privilegeName,
+                          callerImage);
+            Reply failed = ErrorReply(L"OPERATION_LAUNCH_FAILED", detail);
+            failed.privilege = privilegeName;
+            return failed;
+        }
+        if (process.hThread) CloseHandle(process.hThread);
+        CloseHandle(childStdinRead);
+        childStdinRead = nullptr;
+        CloseHandle(childStdoutWrite);
+        childStdoutWrite = nullptr;
+        CloseHandle(childStderrWrite);
+        childStderrWrite = nullptr;
+
+        std::string stdoutBytes;
+        std::string stderrBytes;
+        std::thread stdoutReader(ReadPipeBounded, parentStdoutRead,
+                                 &stdoutBytes, 64u * 1024u);
+        std::thread stderrReader(ReadPipeBounded, parentStderrRead,
+                                 &stderrBytes, 64u * 1024u);
+        const std::string parameterBytes = WideToUtf8(arguments[3]);
+        std::size_t offset = 0;
+        bool writeOk = true;
+        while (offset < parameterBytes.size()) {
+            DWORD written = 0;
+            const DWORD chunk = static_cast<DWORD>(
+                (std::min<std::size_t>)(parameterBytes.size() - offset,
+                                        8192));
+            if (!WriteFile(parentStdinWrite,
+                           parameterBytes.data() + offset, chunk, &written,
+                           nullptr) ||
+                written == 0) {
+                writeOk = false;
+                break;
+            }
+            offset += written;
+        }
+        CloseHandle(parentStdinWrite);
+        parentStdinWrite = nullptr;
+
+        DWORD wait = WAIT_FAILED;
+        if (writeOk) {
+            const HANDLE waits[] = {process.hProcess, stopEvent_};
+            wait = WaitForMultipleObjects(
+                2, waits, FALSE, kSystemOperationTimeoutMs);
+        }
+        bool timedOut = false;
+        const bool stopping = wait == WAIT_OBJECT_0 + 1;
+        if (wait == WAIT_TIMEOUT || stopping) {
+            timedOut = wait == WAIT_TIMEOUT;
+            TerminateProcess(process.hProcess, 1);
+            WaitForSingleObject(process.hProcess, 2000);
+        }
+        DWORD exitCode = 1;
+        if (wait != WAIT_TIMEOUT && !stopping) {
+            GetExitCodeProcess(process.hProcess, &exitCode);
+        }
+        CloseHandle(process.hProcess);
+        stdoutReader.join();
+        stderrReader.join();
+        CloseHandle(parentStdoutRead);
+        parentStdoutRead = nullptr;
+        CloseHandle(parentStderrRead);
+        parentStderrRead = nullptr;
+
+        if (!writeOk) {
+            const std::wstring detail =
+                L"向结构化操作 helper 写入参数失败";
+            audit_.Record(clientPid, clientImage, L"Operation", operationId,
+                          AuditOutcome::Failure, detail, privilegeName,
+                          callerImage);
+            Reply failed = ErrorReply(L"OPERATION_PARAMETER_WRITE_FAILED",
+                                      detail);
+            failed.privilege = privilegeName;
+            return failed;
+        }
+        if (timedOut) {
+            const std::wstring detail = L"结构化操作执行超时";
+            audit_.Record(clientPid, clientImage, L"Operation", operationId,
+                          AuditOutcome::Failure, detail, privilegeName,
+                          callerImage);
+            Reply failed = ErrorReply(L"OPERATION_TIMEOUT", detail);
+            failed.privilege = privilegeName;
+            return failed;
+        }
+        if (stopping) {
+            const std::wstring detail =
+                L"服务正在停止，结构化操作 helper 已终止";
+            audit_.Record(clientPid, clientImage, L"Operation", operationId,
+                          AuditOutcome::Failure, detail, privilegeName,
+                          callerImage);
+            Reply failed = ErrorReply(L"SERVICE_STOPPING", detail);
+            failed.privilege = privilegeName;
+            return failed;
+        }
+
+        const std::wstring output = Utf8ToWide(stdoutBytes);
+        json::Value envelope;
+        std::wstring parseError;
+        const bool parsedEnvelope =
+            json::Parse(output, &envelope, &parseError) &&
+            envelope.IsObject();
+        const json::Value* envelopeOk =
+            parsedEnvelope ? envelope.Find(L"ok") : nullptr;
+        const bool helperOk =
+            exitCode == 0 && envelopeOk && envelopeOk->IsBool() &&
+            envelopeOk->boolean;
+        if (helperOk) {
+            const json::Value* data = envelope.Find(L"data");
+            std::wstring dataText =
+                data ? json::Stringify(*data) : std::wstring(L"{}");
+            if (dataText.size() > kMaxOperationResult) {
+                const std::wstring detail =
+                    L"结构化操作结果超过响应大小限制";
+                audit_.Record(clientPid, clientImage, L"Operation",
+                              operationId, AuditOutcome::Failure, detail,
+                              privilegeName, callerImage);
+                Reply failed =
+                    ErrorReply(L"OPERATION_RESULT_TOO_LARGE", detail);
+                failed.privilege = privilegeName;
+                return failed;
+            }
+            Reply reply;
+            reply.ok = true;
+            reply.code = L"OK";
+            reply.privilege = privilegeName;
+            reply.taskData = std::move(dataText);
+            const json::Value* message = envelope.Find(L"message");
+            reply.message =
+                message && message->IsString() && !message->scalar.empty()
+                    ? message->scalar
+                    : spec->title + L"完成";
+            audit_.Record(clientPid, clientImage, L"Operation", operationId,
+                          AuditOutcome::Success, reply.message,
+                          privilegeName, callerImage);
+            return reply;
+        }
+
+        std::wstring failureCode = L"OPERATION_FAILED";
+        std::wstring failureMessage;
+        if (parsedEnvelope) {
+            const json::Value* codeValue = envelope.Find(L"code");
+            const json::Value* messageValue = envelope.Find(L"message");
+            if (codeValue && codeValue->IsString() &&
+                !codeValue->scalar.empty()) {
+                failureCode = codeValue->scalar;
+            }
+            if (messageValue && messageValue->IsString()) {
+                failureMessage = messageValue->scalar;
+            }
+        }
+        if (failureMessage.empty()) {
+            failureMessage = Utf8ToWide(stderrBytes);
+        }
+        if (failureMessage.empty()) {
+            failureMessage =
+                L"结构化操作 helper 退出码 " +
+                std::to_wstring(exitCode);
+        }
+        audit_.Record(clientPid, clientImage, L"Operation", operationId,
+                      AuditOutcome::Failure, failureMessage, privilegeName,
+                      callerImage);
+        Reply failed = ErrorReply(failureCode, failureMessage);
+        failed.privilege = privilegeName;
+        return failed;
     }
 
     Reply HandleKill(DWORD clientPid, const std::wstring& clientImage,
@@ -2052,6 +2779,7 @@ private:
                               const std::wstring& clientImage,
                               const SecurityPolicy& policy,
                               const std::wstring& callerImage,
+                              bool uiOrigin,
                               const std::vector<std::wstring>& arguments) {
         if (arguments.size() != 4) {
             const std::wstring detail =
@@ -2106,7 +2834,7 @@ private:
                           taskId);
             return ErrorReply(L"TASK_NOT_FOUND", detail);
         }
-        if (policy.confirmKill) {
+        if (!uiOrigin && policy.confirmKill) {
             const std::wstring prompt =
                 L"调用者：" + callerImage + L"\n任务：#" +
                 std::to_wstring(taskId) + L" · PID " +
@@ -2353,6 +3081,21 @@ private:
             }
         }
 
+        if (IsPaused()) {
+            const ServicePauseSnapshot pause = PauseState();
+            const std::wstring detail =
+                L"服务已由用户暂停，禁止创建任务｜原因：" +
+                (pause.reason.empty() ? std::wstring(L"未填写")
+                                      : pause.reason);
+            audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
+                          AuditOutcome::Denied, detail, privilegeName,
+                          callerImage);
+            Reply denied = ErrorReply(L"SERVICE_PAUSED", detail);
+            denied.privilege = privilegeName;
+            denied.captureRequested = options.capture;
+            return denied;
+        }
+
         CaptureFiles capture;
         std::wstring launchCommand = commandLine;
         if (options.capture) {
@@ -2557,6 +3300,7 @@ private:
     std::vector<HANDLE> pipes_;
     std::vector<std::thread> workers_;
     std::atomic<int> activeWorkers_{0};
+    std::atomic<int> busyWorkers_{0};
     mutable std::mutex tasksMutex_;
     mutable std::unordered_map<std::uint64_t, std::shared_ptr<ManagedTask>>
         tasks_;
@@ -2567,6 +3311,12 @@ private:
     std::mutex confirmationMutex_;
     ConfirmationHandler confirmationHandler_;
     ULONGLONG startedTick_ = 0;
+    std::wstring startedAt_;
+    mutable std::mutex pauseMutex_;
+    std::atomic<bool> paused_{false};
+    std::wstring pauseReason_;
+    std::wstring pausedAt_;
+    ULONGLONG pausedTick_ = 0;
     bool started_ = false;
 };
 
@@ -2593,6 +3343,23 @@ bool BrokerService::IsStopping() const {
 
 bool BrokerService::IsStopped() const {
     return impl_->IsStopped();
+}
+
+bool BrokerService::PauseService(const std::wstring& reason,
+                                 std::wstring* error) {
+    return impl_->PauseService(reason, error);
+}
+
+bool BrokerService::ResumeService(std::wstring* error) {
+    return impl_->ResumeService(error);
+}
+
+ServicePauseSnapshot BrokerService::PauseState() const {
+    return impl_->PauseState();
+}
+
+bool BrokerService::IsPaused() const {
+    return impl_->IsPaused();
 }
 
 AuditLog& BrokerService::Audit() {

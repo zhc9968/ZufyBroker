@@ -14,7 +14,10 @@ enum class Action {
     Serve,
     Help,
     Version,
-    Ping,
+    Status,
+    Capabilities,
+    Environment,
+    System,
     Ensure,
     Kill,
     TerminateTask,
@@ -34,6 +37,10 @@ struct ParsedCommand {
     std::wstring taskOperation;
     std::uint64_t taskTimeoutMs = 0;
     std::wstring processCommandLine;
+    std::wstring operationId;
+    std::wstring operationParams = L"{}";
+    std::wstring operationParamsFile;
+    bool operationParamsStdin = false;
     PrivilegeLevel privilege = PrivilegeLevel::Admin;
     std::wstring instanceId;
     bool captureOutput = false;

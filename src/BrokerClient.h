@@ -12,7 +12,17 @@ namespace zb {
 
 bool InvokeBroker(Command command, const std::vector<std::wstring>& arguments,
                   Reply* reply, std::wstring* error = nullptr);
+bool StatusViaBroker(Reply* reply, std::wstring* error = nullptr);
 bool PingBroker(Reply* reply, std::wstring* error = nullptr);
+bool ListCapabilitiesViaBroker(Reply* reply,
+                               std::wstring* error = nullptr);
+bool GetEnvironmentViaBroker(Reply* reply,
+                             std::wstring* error = nullptr);
+bool RunSystemOperationViaBroker(const std::wstring& operationId,
+                                 PrivilegeLevel privilege,
+                                 const std::wstring& parametersJson,
+                                 Reply* reply,
+                                 std::wstring* error = nullptr);
 bool EnsureBroker(Reply* reply, std::wstring* error = nullptr);
 bool KillProcessViaBroker(std::uint32_t pid, Reply* reply,
                           std::wstring* error = nullptr);

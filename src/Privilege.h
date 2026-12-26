@@ -19,6 +19,11 @@ const wchar_t* PrivilegeDisplayName(PrivilegeLevel level);
 const wchar_t* PrivilegeDescription(PrivilegeLevel level);
 bool ParsePrivilege(std::wstring_view text, PrivilegeLevel* level);
 
+bool ResolveCommandApplication(const std::wstring& commandLine,
+                               const std::wstring& workingDirectory,
+                               std::wstring* applicationName,
+                               std::wstring* error = nullptr);
+
 struct ProcessStdio {
     HANDLE input = nullptr;
     HANDLE output = nullptr;
