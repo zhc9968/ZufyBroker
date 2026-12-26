@@ -4,6 +4,7 @@
 #include "Common.h"
 
 #include <algorithm>
+#include <deque>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -864,10 +865,9 @@ bool WriteAllConsoleWide(HANDLE output, const std::wstring& text) {
     return true;
 }
 
-void FlushConsoleBridgeOutput(HANDLE consoleOutput, TextEncoding encoding,
-                              std::vector<std::uint8_t>* pending,
-                              bool force) {
-    if (pending->empty()) return;
+std::wstring DecodeConsoleBridgeOutput(
+    TextEncoding encoding, std::vector<std::uint8_t>* pending, bool force) {
+    if (pending->empty()) return {};
     const std::size_t originalSize = pending->size();
     std::size_t usable = originalSize;
     if (!force) {
@@ -899,15 +899,14 @@ void FlushConsoleBridgeOutput(HANDLE consoleOutput, TextEncoding encoding,
             if (IsDBCSLeadByteEx(codePage, pending->back())) usable -= 1;
         }
     }
-    if (usable == 0) return;
+    if (usable == 0) return {};
     std::vector<std::uint8_t> chunk(pending->begin(),
                                     pending->begin() +
                                         static_cast<std::ptrdiff_t>(usable));
     pending->erase(
         pending->begin(),
         pending->begin() + static_cast<std::ptrdiff_t>(usable));
-    const std::wstring text = DecodeTextBytes(chunk, encoding);
-    if (!text.empty()) WriteAllConsoleWide(consoleOutput, text);
+    return DecodeTextBytes(chunk, encoding);
 }
 
 }  // namespace
@@ -975,8 +974,8 @@ int RunConsoleBridge(const std::wstring& encodingText) {
     }
     DWORD inputMode = 0;
     if (GetConsoleMode(consoleInput, &inputMode)) {
-        inputMode |= ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT;
-        inputMode &= ~ENABLE_ECHO_INPUT;
+        inputMode |= ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT |
+                     ENABLE_ECHO_INPUT;
         SetConsoleMode(consoleInput, inputMode);
     }
 
@@ -985,7 +984,10 @@ int RunConsoleBridge(const std::wstring& encodingText) {
         return 5;
     }
 
-    std::thread consoleInputThread([consoleInput, bridgeOutput, encoding] {
+    std::mutex echoMutex;
+    std::deque<std::wstring> expectedEchoes;
+    std::thread consoleInputThread([consoleInput, bridgeOutput, encoding,
+                                    &echoMutex, &expectedEchoes] {
         std::vector<wchar_t> buffer(4096);
         for (;;) {
             DWORD read = 0;
@@ -995,8 +997,19 @@ int RunConsoleBridge(const std::wstring& encodingText) {
                 read == 0) {
                 break;
             }
-            const std::vector<std::uint8_t> bytes = EncodeText(
-                std::wstring(buffer.data(), read), encoding);
+            const std::wstring line(buffer.data(), read);
+            std::wstring echoSignature = line;
+            while (!echoSignature.empty() &&
+                   (echoSignature.back() == L'\r' ||
+                    echoSignature.back() == L'\n')) {
+                echoSignature.pop_back();
+            }
+            {
+                std::lock_guard<std::mutex> lock(echoMutex);
+                expectedEchoes.push_back(std::move(echoSignature));
+            }
+            const std::vector<std::uint8_t> bytes =
+                EncodeText(line, encoding);
             if (!bytes.empty() &&
                 !WriteConsoleBridgeFrame(bridgeOutput,
                                          ConsoleBridgeFrame::Input,
@@ -1006,6 +1019,70 @@ int RunConsoleBridge(const std::wstring& encodingText) {
         }
     });
     consoleInputThread.detach();
+
+    std::wstring echoCandidate;
+    auto emitStdout = [&](const std::wstring& text) {
+        std::size_t position = 0;
+        while (position < text.size()) {
+            std::wstring expected;
+            bool hasExpected = false;
+            {
+                std::lock_guard<std::mutex> lock(echoMutex);
+                if (!expectedEchoes.empty()) {
+                    expected = expectedEchoes.front();
+                    hasExpected = true;
+                }
+            }
+            if (!hasExpected) {
+                if (!echoCandidate.empty()) {
+                    WriteAllConsoleWide(consoleOutput, echoCandidate);
+                    echoCandidate.clear();
+                }
+                WriteAllConsoleWide(consoleOutput,
+                                    text.substr(position));
+                return;
+            }
+
+            const wchar_t ch = text[position++];
+            bool mismatch = false;
+            if (echoCandidate.size() < expected.size()) {
+                if (ch != expected[echoCandidate.size()]) {
+                    mismatch = true;
+                } else {
+                    echoCandidate.push_back(ch);
+                }
+            } else if (echoCandidate == expected) {
+                if (ch == L'\r' || ch == L'\n') {
+                    echoCandidate.push_back(ch);
+                } else {
+                    mismatch = true;
+                }
+            } else if (echoCandidate == expected + L"\r") {
+                if (ch == L'\n') {
+                    echoCandidate.push_back(ch);
+                } else {
+                    mismatch = true;
+                }
+            } else {
+                mismatch = true;
+            }
+
+            if (!mismatch && !echoCandidate.empty() &&
+                echoCandidate.back() == L'\n') {
+                std::lock_guard<std::mutex> lock(echoMutex);
+                if (!expectedEchoes.empty()) expectedEchoes.pop_front();
+                echoCandidate.clear();
+            } else if (mismatch) {
+                echoCandidate.push_back(ch);
+                {
+                    std::lock_guard<std::mutex> lock(echoMutex);
+                    if (!expectedEchoes.empty()) expectedEchoes.pop_front();
+                }
+                WriteAllConsoleWide(consoleOutput, echoCandidate);
+                echoCandidate.clear();
+            }
+        }
+    };
 
     std::vector<std::uint8_t> pendingStdout;
     std::vector<std::uint8_t> pendingStderr;
@@ -1018,17 +1095,28 @@ int RunConsoleBridge(const std::wstring& encodingText) {
         } else if (frame == ConsoleBridgeFrame::Output) {
             pendingStdout.insert(pendingStdout.end(), payload.begin(),
                                  payload.end());
-            FlushConsoleBridgeOutput(consoleOutput, encoding, &pendingStdout,
-                                     false);
+            const std::wstring text =
+                DecodeConsoleBridgeOutput(encoding, &pendingStdout, false);
+            if (!text.empty()) emitStdout(text);
         } else if (frame == ConsoleBridgeFrame::Error) {
             pendingStderr.insert(pendingStderr.end(), payload.begin(),
                                  payload.end());
-            FlushConsoleBridgeOutput(consoleOutput, encoding, &pendingStderr,
-                                     false);
+            const std::wstring text =
+                DecodeConsoleBridgeOutput(encoding, &pendingStderr, false);
+            if (!text.empty()) WriteAllConsoleWide(consoleOutput, text);
         }
     }
-    FlushConsoleBridgeOutput(consoleOutput, encoding, &pendingStdout, true);
-    FlushConsoleBridgeOutput(consoleOutput, encoding, &pendingStderr, true);
+    const std::wstring finalStdout =
+        DecodeConsoleBridgeOutput(encoding, &pendingStdout, true);
+    if (!finalStdout.empty()) emitStdout(finalStdout);
+    if (!echoCandidate.empty()) {
+        WriteAllConsoleWide(consoleOutput, echoCandidate);
+    }
+    const std::wstring finalStderr =
+        DecodeConsoleBridgeOutput(encoding, &pendingStderr, true);
+    if (!finalStderr.empty()) {
+        WriteAllConsoleWide(consoleOutput, finalStderr);
+    }
     return 0;
 }
 

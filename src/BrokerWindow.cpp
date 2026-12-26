@@ -128,6 +128,10 @@ public:
 
 protected:
     void OnKeyDown(WPARAM key, LPARAM lParam) override {
+        if (key == VK_CONTROL || key == VK_SHIFT || key == VK_MENU ||
+            key == VK_LWIN || key == VK_RWIN) {
+            return;
+        }
         const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         if (key == VK_RETURN && !shift) {
@@ -183,6 +187,7 @@ protected:
     }
 
     void OnChar(wchar_t ch) override {
+        if (ch < 0x20 || ch == 0x7F) return;
         EnsureCursorInInput();
         if (HasSelection() &&
             GetSelectionStart() < static_cast<int>(transcript_.size())) {

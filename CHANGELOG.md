@@ -2,11 +2,14 @@
 
 ## 2.4.5
 
-- 修复会话重定向到真实控制台后输入行显示两次：桥接控制台关闭
-  `ENABLE_ECHO_INPUT`，只保留目标程序经 stdout 回传的单一回显。
+- 修复会话重定向到真实控制台后输入行显示两次，同时保持正常行编辑与即时输入可见：
+  桥接控制台保留 `ENABLE_ECHO_INPUT` 本地行编辑，对目标程序经 stdout 回传的
+  同一条命令行做精确去重，只显示一次。
 - 应用执行记录改为纯行为字段日志（`WINDOW_CONSOLE_START/DONE`、
   `NATURAL_CONSOLE_START/DONE`、`REDIRECT_TO_CONSOLE`、PID、任务 ID、
   code、exit、privilege、message），移除解释性说明句。
+- 修复终端历史框选后按 `Ctrl` 即丢失选区：修饰键 KeyDown 与控制字符 WM_CHAR
+  不再触发光标回输入区，`Ctrl+C` 可正常复制框选内容。
 
 ## 2.4.4
 
