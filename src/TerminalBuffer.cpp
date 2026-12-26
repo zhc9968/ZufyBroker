@@ -212,21 +212,8 @@ void TerminalBuffer::Trim() {
             pendingUpdate_.removedPrefix += removeCharacters;
         }
     }
-    bool columnsTrimmed = false;
-    for (auto& line : lines_) {
-        if (line.size() > kMaxColumns) {
-            line.resize(kMaxColumns);
-            columnsTrimmed = true;
-        }
-    }
-    if (columnsTrimmed) {
-        if (updateTracking_) pendingUpdate_.valid = false;
-        text_.clear();
-        for (std::size_t index = 0; index < lines_.size(); ++index) {
-            if (index) text_.push_back(L'\n');
-            text_ += lines_[index];
-        }
-    }
+    // Put()/ExecuteCsi() maintain the column cap incrementally. Scanning and
+    // copying every retained line here made each 16ms output batch O(history).
     if (cursorColumn_ > kMaxColumns) cursorColumn_ = kMaxColumns;
 }
 

@@ -512,6 +512,18 @@ void TestTerminalBuffer() {
     const auto overwriteUpdate = terminal.EndTextViewUpdate();
     CHECK(!overwriteUpdate.valid);
 
+    // Column limits are enforced incrementally; Trim() must not need an
+    // O(history) rescan to keep a single oversized line in check.
+    terminal.Reset();
+    terminal.BeginTextViewUpdate();
+    terminal.Feed(std::wstring(50000, L'x'));
+    const auto cappedUpdate = terminal.EndTextViewUpdate();
+    CHECK(cappedUpdate.valid && !cappedUpdate.reset);
+    CHECK(terminal.Text().size() == 32768);
+    terminal.Reset();
+    terminal.Feed(L"\x1b[1G\x1b[50000Cz");
+    CHECK(terminal.Text().size() == 32768);
+
     terminal.Reset();
     std::wstring longScrollback;
     for (int line = 0; line < 110000; ++line) {

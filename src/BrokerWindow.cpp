@@ -40,7 +40,7 @@ namespace {
 constexpr int kAppIconResource = 101;
 constexpr std::size_t kQueuedOutputLimit = 4u * 1024u * 1024u;
 constexpr std::size_t kRawHistoryLimit = 64u * 1024u * 1024u;
-constexpr std::size_t kRenderBudgetPerTick = 32u * 1024u;
+constexpr std::size_t kRenderBudgetPerRefresh = 32u * 1024u;
 constexpr ULONGLONG kTranscriptRefreshIntervalMs = 50;
 
 HICON LoadAppIcon(int width, int height) {
@@ -62,6 +62,48 @@ std::wstring Trim(std::wstring text) {
     return text;
 }
 
+void SetLabelTextIfChanged(const std::shared_ptr<Label>& label,
+                           const std::wstring& text) {
+    if (label && label->GetText() != text) label->SetText(text);
+}
+
+bool SameAuditEvents(const std::vector<AuditEvent>& left,
+                     const std::vector<AuditEvent>& right) {
+    if (left.size() != right.size()) return false;
+    for (std::size_t index = 0; index < left.size(); ++index) {
+        if (left[index].sequence != right[index].sequence ||
+            left[index].outcome != right[index].outcome ||
+            left[index].result != right[index].result) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool SameTaskSnapshots(const std::vector<TaskSnapshot>& left,
+                       const std::vector<TaskSnapshot>& right) {
+    if (left.size() != right.size()) return false;
+    for (std::size_t index = 0; index < left.size(); ++index) {
+        const TaskSnapshot& a = left[index];
+        const TaskSnapshot& b = right[index];
+        if (a.info.id != b.info.id || a.info.pid != b.info.pid ||
+            a.info.privilege != b.info.privilege ||
+            a.info.command != b.info.command ||
+            a.info.workingDirectory != b.info.workingDirectory ||
+            a.info.callerImage != b.info.callerImage ||
+            a.info.startedAt != b.info.startedAt ||
+            a.info.suspended != b.info.suspended ||
+            a.info.uiOrigin != b.info.uiOrigin ||
+            a.completed != b.completed || a.suspended != b.suspended ||
+            a.success != b.success || a.exitCode != b.exitCode ||
+            a.finishedAt != b.finishedAt || a.code != b.code ||
+            a.message != b.message) {
+            return false;
+        }
+    }
+    return true;
+}
+
 std::wstring CurrentDirectory() {
     std::vector<wchar_t> buffer(512);
     for (;;) {
@@ -73,7 +115,104 @@ std::wstring CurrentDirectory() {
     }
 }
 
-class TerminalEdit final : public TextEdit {
+// ZufyUI 2.3.4 treats a blinking caret as an active animation for as long as
+// a TextEdit is focused, so its host window re-renders at vblank forever.
+// Steering the caret from BrokerWindow's existing timer keeps the caret
+// blinking while letting the window settle to zero redraws when idle.
+class SteadyCaretTextEdit : public TextEdit {
+public:
+    SteadyCaretTextEdit() { SetCursorBlinkInterval(0.0f); }
+
+    void TickManualCaret() {
+        if (!manualCaretFocused_) return;
+        const ULONGLONG now = GetTickCount64();
+        if (now < manualCaretNextToggle_) return;
+        manualCaretVisible_ = !manualCaretVisible_;
+        manualCaretNextToggle_ = now + kManualCaretPeriodMs;
+        RequestRepaint();
+    }
+
+protected:
+    void ResetManualCaret() {
+        manualCaretVisible_ = true;
+        manualCaretNextToggle_ =
+            GetTickCount64() + kManualCaretPeriodMs;
+    }
+
+    void OnKeyDown(WPARAM key, LPARAM lParam) override {
+        ResetManualCaret();
+        TextEdit::OnKeyDown(key, lParam);
+    }
+
+    void OnChar(wchar_t ch) override {
+        ResetManualCaret();
+        TextEdit::OnChar(ch);
+    }
+
+    void OnMouseDown(float x, float y) override {
+        ResetManualCaret();
+        TextEdit::OnMouseDown(x, y);
+    }
+
+    void OnFocus() override {
+        TextEdit::OnFocus();
+        manualCaretFocused_ = !IsReadOnly();
+        if (manualCaretFocused_) {
+            ResetManualCaret();
+            RequestRepaint();
+        }
+    }
+
+    void OnBlur() override {
+        manualCaretFocused_ = false;
+        TextEdit::OnBlur();
+    }
+
+    void Draw(ID2D1RenderTarget* rt) override {
+        TextEdit::Draw(rt);
+        if (IsReadOnly() || !manualCaretFocused_ ||
+            !manualCaretVisible_ || HasSelection()) {
+            return;
+        }
+        const Rect caret = GetImeCandidateRect();
+        const Rect bounds = GetArrangedRect();
+        if (!bounds.Contains(caret.x, caret.y)) return;
+        Color color = Color::FromArgb(255, 230, 230, 230);
+        if (Window* window = GetWindow()) {
+            color = window->GetTheme().Get(ThemeRole::Text);
+        }
+        if (!manualCaretBrush_) {
+            rt->CreateSolidColorBrush(color.ToD2D(),
+                                      manualCaretBrush_.GetAddressOf());
+        } else {
+            manualCaretBrush_->SetColor(color.ToD2D());
+        }
+        if (!manualCaretBrush_) return;
+        const float x = floorf(caret.x) + 0.5f;
+        const float y = floorf(caret.y);
+        const float height = (std::max)(1.0f, caret.height);
+        rt->PushAxisAlignedClip(bounds.ToD2D(),
+                                D2D1_ANTIALIAS_MODE_ALIASED);
+        rt->DrawLine(D2D1::Point2F(x, y),
+                     D2D1::Point2F(x, y + height),
+                     manualCaretBrush_.Get(), 1.0f);
+        rt->PopAxisAlignedClip();
+    }
+
+    void ReleaseDeviceResources() override {
+        manualCaretBrush_.Reset();
+        TextEdit::ReleaseDeviceResources();
+    }
+
+private:
+    static constexpr ULONGLONG kManualCaretPeriodMs = 530;
+    bool manualCaretFocused_ = false;
+    bool manualCaretVisible_ = true;
+    ULONGLONG manualCaretNextToggle_ = 0;
+    ComPtr<ID2D1SolidColorBrush> manualCaretBrush_;
+};
+
+class TerminalEdit final : public SteadyCaretTextEdit {
 public:
     TerminalEdit() {
         SetShowLineNumbers(false);
@@ -273,6 +412,7 @@ public:
 
 protected:
     void OnKeyDown(WPARAM key, LPARAM lParam) override {
+        ResetManualCaret();
         if (IsReadOnly()) {
             TextEdit::OnKeyDown(key, lParam);
             return;
@@ -336,6 +476,7 @@ protected:
     }
 
     void OnChar(wchar_t ch) override {
+        ResetManualCaret();
         if (ch < 0x20 || ch == 0x7F) return;
         EnsureCursorInInput();
         if (HasSelection() &&
@@ -359,6 +500,7 @@ protected:
     }
 
     DWORD OnDrop(DragEventArgs& e) override {
+        ResetManualCaret();
         if (IsHistorySelfDrag(e)) {
             if (!(e.allowed & DROPEFFECT_COPY) || !e.data.HasText()) {
                 return DROPEFFECT_NONE;
@@ -565,7 +707,11 @@ public:
         refreshTimer_->Tick.connect([this] { Refresh(); });
         runTimer_ = window_.CreateTimer(16);
         runTimer_->Tick.connect([this] {
-            if (!exiting_) PollRunFromWindow();
+            if (exiting_) return;
+            PollRunFromWindow();
+            if (runIoOutput_) runIoOutput_->TickManualCaret();
+            if (runOutput_) runOutput_->TickManualCaret();
+            if (policyCallerList_) policyCallerList_->TickManualCaret();
         });
         Refresh();
         window_.Show();
@@ -594,6 +740,7 @@ private:
         reason->SetFillWidth(true);
         reason->SetHeight(34.0f);
         reason->SetMaxLength(300);
+        reason->SetCursorBlinkInterval(0.0f);
         reason->SetPlaceholder(
             request.reasonPlaceholder.empty()
                 ? L"例如：目标不明、来源不可信、当前正在更新"
@@ -881,6 +1028,9 @@ private:
         runCommand_->SetFillWidth(true);
         runCommand_->SetHeight(36.0f);
         runCommand_->SetMaxLength(30000);
+        // TextBox keeps its caret visible when blink is disabled and stops
+        // requesting a continuous vblank animation while focused.
+        runCommand_->SetCursorBlinkInterval(0.0f);
         runCommand_->SetPlaceholder(
             L"例如：cmd.exe /d /c whoami /groups > work\\whoami.txt");
         commandRow->AddChild(runCommand_);
@@ -897,6 +1047,7 @@ private:
         runDirectory_->SetFillWidth(true);
         runDirectory_->SetHeight(36.0f);
         runDirectory_->SetMaxLength(30000);
+        runDirectory_->SetCursorBlinkInterval(0.0f);
         runDirectory_->SetPlaceholder(L"C:\\Windows\\System32");
         runDirectory_->SetText(CurrentDirectory());
         directoryRow->AddChild(runDirectory_);
@@ -983,7 +1134,7 @@ private:
         outputHint->SetFontSize(11.5f);
         outputTitle->AddChild(outputHint);
         leftColumn->AddChild(outputTitle);
-        runOutput_ = std::make_shared<TextEdit>();
+        runOutput_ = std::make_shared<SteadyCaretTextEdit>();
         runOutput_->SetFillWidth(true);
         runOutput_->SetFillHeight(true);
         runOutput_->SetReadOnly(true);
@@ -1668,12 +1819,19 @@ private:
 
     bool RenderInteractiveOutput(const RunUiState& state) {
         if (!runIoOutput_) return true;
+        const ULONGLONG now = GetTickCount64();
+        if (lastTranscriptRefreshTick_ != 0 &&
+            now - lastTranscriptRefreshTick_ <
+                kTranscriptRefreshIntervalMs) {
+            return false;
+        }
+        lastTranscriptRefreshTick_ = now;
         std::deque<OutputChunk> pending;
         bool moreQueued = false;
         {
             RunUiState& mutableState = const_cast<RunUiState&>(state);
             std::lock_guard<std::mutex> lock(mutableState.ioMutex);
-            std::size_t budget = kRenderBudgetPerTick;
+            std::size_t budget = kRenderBudgetPerRefresh;
             while (budget > 0 && !mutableState.output.empty()) {
                 OutputChunk chunk = std::move(mutableState.output.front());
                 mutableState.output.pop_front();
@@ -1726,15 +1884,8 @@ private:
         const TerminalBuffer::TextUpdate textUpdate =
             terminalBuffer_.EndTextViewUpdate();
         if (!terminalRenderDirty_) return !moreQueued;
-        const ULONGLONG now = GetTickCount64();
-        if (moreQueued && lastTranscriptRefreshTick_ != 0 &&
-            now - lastTranscriptRefreshTick_ <
-                kTranscriptRefreshIntervalMs) {
-            return false;
-        }
         runIoOutput_->SetTranscript(terminalBuffer_.TextView(), &textUpdate);
         terminalRenderDirty_ = false;
-        lastTranscriptRefreshTick_ = now;
         return !moreQueued;
     }
 
@@ -1888,68 +2039,74 @@ private:
                                }),
                 tasks.end());
         }
-        taskSnapshot_ =
+        const auto nextSnapshot =
             std::make_shared<const std::vector<TaskSnapshot>>(tasks);
-        taskTable_->SetCellLabelProvider(
-            static_cast<int>(taskSnapshot_->size()), 7,
-            [snapshot = taskSnapshot_](int row, int column, Label& label) {
-                if (row < 0 ||
-                    row >= static_cast<int>(snapshot->size())) {
-                    return;
+        const bool snapshotChanged =
+            !taskSnapshot_ ||
+            !SameTaskSnapshots(*taskSnapshot_, *nextSnapshot);
+        if (snapshotChanged) {
+            taskSnapshot_ = nextSnapshot;
+            taskTable_->SetCellLabelProvider(
+                static_cast<int>(taskSnapshot_->size()), 7,
+                [snapshot = taskSnapshot_](int row, int column, Label& label) {
+                    if (row < 0 ||
+                        row >= static_cast<int>(snapshot->size())) {
+                        return;
+                    }
+                    const TaskSnapshot& snapshotTask =
+                        (*snapshot)[static_cast<std::size_t>(row)];
+                    const TaskInfo& task = snapshotTask.info;
+                    label.SetTextOverflow(Label::TextOverflow::Ellipsis);
+                    label.SetToolTip(L"");
+                    switch (column) {
+                        case 0: label.SetTextFast(L"#" + std::to_wstring(task.id)); break;
+                        case 1: label.SetTextFast(std::to_wstring(task.pid)); break;
+                        case 2:
+                            label.SetTextFast(
+                                snapshotTask.completed
+                                    ? (snapshotTask.success ? L"已完成"
+                                                            : L"失败")
+                                    : (snapshotTask.suspended ? L"已挂起"
+                                                              : L"运行中"));
+                            label.SetToolTip(snapshotTask.message);
+                            break;
+                        case 3: label.SetTextFast(task.privilege); break;
+                        case 4:
+                            label.SetTextFast(SanitizeOneLine(task.command));
+                            label.SetToolTip(task.command);
+                            break;
+                        case 5:
+                            label.SetTextFast(SanitizeOneLine(task.callerImage));
+                            label.SetToolTip(task.callerImage);
+                            break;
+                        case 6:
+                            label.SetTextFast(
+                                snapshotTask.completed
+                                    ? snapshotTask.finishedAt
+                                    : task.startedAt);
+                            label.SetToolTip(
+                                L"start=" + task.startedAt +
+                                (snapshotTask.completed
+                                     ? L" finish=" + snapshotTask.finishedAt
+                                     : L""));
+                            break;
+                        default: break;
+                    }
+                });
+            if (selectedTaskId_ != 0) {
+                int row = -1;
+                for (int i = 0; i < static_cast<int>(tasks.size()); ++i) {
+                    if (tasks[static_cast<std::size_t>(i)].info.id ==
+                        selectedTaskId_) {
+                        row = i;
+                        break;
+                    }
                 }
-                const TaskSnapshot& snapshotTask =
-                    (*snapshot)[static_cast<std::size_t>(row)];
-                const TaskInfo& task = snapshotTask.info;
-                label.SetTextOverflow(Label::TextOverflow::Ellipsis);
-                label.SetToolTip(L"");
-                switch (column) {
-                    case 0: label.SetTextFast(L"#" + std::to_wstring(task.id)); break;
-                    case 1: label.SetTextFast(std::to_wstring(task.pid)); break;
-                    case 2:
-                        label.SetTextFast(
-                            snapshotTask.completed
-                                ? (snapshotTask.success ? L"已完成"
-                                                        : L"失败")
-                                : (snapshotTask.suspended ? L"已挂起"
-                                                          : L"运行中"));
-                        label.SetToolTip(snapshotTask.message);
-                        break;
-                    case 3: label.SetTextFast(task.privilege); break;
-                    case 4:
-                        label.SetTextFast(SanitizeOneLine(task.command));
-                        label.SetToolTip(task.command);
-                        break;
-                    case 5:
-                        label.SetTextFast(SanitizeOneLine(task.callerImage));
-                        label.SetToolTip(task.callerImage);
-                        break;
-                    case 6:
-                        label.SetTextFast(
-                            snapshotTask.completed
-                                ? snapshotTask.finishedAt
-                                : task.startedAt);
-                        label.SetToolTip(
-                            L"start=" + task.startedAt +
-                            (snapshotTask.completed
-                                 ? L" finish=" + snapshotTask.finishedAt
-                                 : L""));
-                        break;
-                    default: break;
+                if (row < 0) {
+                    selectedTaskId_ = 0;
+                } else {
+                    taskTable_->SelectRow(row);
                 }
-            });
-        if (selectedTaskId_ != 0) {
-            int row = -1;
-            for (int i = 0; i < static_cast<int>(tasks.size()); ++i) {
-                if (tasks[static_cast<std::size_t>(i)].info.id ==
-                    selectedTaskId_) {
-                    row = i;
-                    break;
-                }
-            }
-            if (row < 0) {
-                selectedTaskId_ = 0;
-            } else {
-                taskTable_->SelectRow(row);
             }
         }
         if (taskSummaryLabel_) {
@@ -1959,9 +2116,10 @@ private:
                 if (task.completed) ++completed;
                 else ++active;
             }
-            taskSummaryLabel_->SetText(
+            SetLabelTextIfChanged(
+                taskSummaryLabel_,
                 L"活动 " + std::to_wstring(active) + L" · 已完成 " +
-                std::to_wstring(completed) + L" · 每 400ms 刷新");
+                    std::to_wstring(completed) + L" · 每 400ms 刷新");
         }
     }
 
@@ -2212,7 +2370,7 @@ private:
             [this](int) { OnPolicyEdited(); });
         callerModeRow->AddChild(policyCallerMode_);
         callerColumn->AddChild(callerModeRow);
-        policyCallerList_ = std::make_shared<TextEdit>();
+        policyCallerList_ = std::make_shared<SteadyCaretTextEdit>();
         policyCallerList_->SetFillWidth(true);
         policyCallerList_->SetHeight(130.0f);
         policyCallerList_->SetPlaceholder(
@@ -2440,7 +2598,8 @@ private:
     void Refresh() {
         if (exiting_) {
             if (!service_.IsStopped()) {
-                if (summaryLabel_) summaryLabel_->SetText(L"正在停止管道工作线程…");
+                SetLabelTextIfChanged(summaryLabel_,
+                                      L"正在停止管道工作线程…");
                 return;
             }
             if (refreshTimer_) refreshTimer_->Stop();
@@ -2453,23 +2612,35 @@ private:
 
         PollNaturalConsoleTasks();
 
-        const auto events = service_.Audit().Snapshot();
-        PollDetachedWindowTasks(events);
         const std::uint64_t total = service_.Audit().TotalCount();
         const std::uint64_t success = service_.Audit().SuccessCount();
         const std::uint64_t denied = service_.Audit().DeniedCount();
         const std::uint64_t failure = service_.Audit().FailureCount();
         const std::wstring fileError = service_.Audit().LastFileError();
-
-        if (pidValue_) pidValue_->SetText(std::to_wstring(GetCurrentProcessId()));
-        if (totalValue_) totalValue_->SetText(std::to_wstring(total));
-        if (successValue_) successValue_->SetText(std::to_wstring(success));
-        if (problemsValue_) {
-            problemsValue_->SetText(std::to_wstring(denied) + L" / " +
-                                    std::to_wstring(failure));
+        bool auditChanged = !auditSnapshot_ || total != auditSnapshotTotal_;
+        if (auditChanged) {
+            const auto events = service_.Audit().Snapshot();
+            auditChanged =
+                !auditSnapshot_ || !SameAuditEvents(*auditSnapshot_, events);
+            if (auditChanged) {
+                auditSnapshot_ = std::make_shared<
+                    const std::vector<AuditEvent>>(events);
+            }
+            auditSnapshotTotal_ = total;
         }
+        const std::vector<AuditEvent>& events = *auditSnapshot_;
+        PollDetachedWindowTasks(events);
+
+        SetLabelTextIfChanged(pidValue_,
+                              std::to_wstring(GetCurrentProcessId()));
+        SetLabelTextIfChanged(totalValue_, std::to_wstring(total));
+        SetLabelTextIfChanged(successValue_, std::to_wstring(success));
+        SetLabelTextIfChanged(problemsValue_,
+                              std::to_wstring(denied) + L" / " +
+                                  std::to_wstring(failure));
         if (summaryLabel_) {
-            summaryLabel_->SetText(
+            SetLabelTextIfChanged(
+                summaryLabel_,
                 fileError.empty()
                     ? L"显示最近 " + std::to_wstring(events.size()) +
                           L" 条 · 新请求自动置顶"
@@ -2477,69 +2648,70 @@ private:
             summaryLabel_->SetToolTip(fileError);
         }
 
-        auto snapshot =
-            std::make_shared<const std::vector<AuditEvent>>(events);
-        UpdateAuditTableLastColumnWidth(snapshot->size());
-        table_->SetCellLabelProvider(
-            static_cast<int>(snapshot->size()), 5,
-            [snapshot](int row, int column, Label& label) {
-                if (row < 0 ||
-                    row >= static_cast<int>(snapshot->size())) {
-                    return;
-                }
-                const AuditEvent& event =
-                    (*snapshot)[static_cast<std::size_t>(row)];
-                label.SetTextOverflow(Label::TextOverflow::Ellipsis);
-                std::wstring tooltip;
-                switch (column) {
-                    case 0:
-                        label.SetTextFast(event.time);
-                        tooltip = event.time;
-                        break;
-                    case 1: {
-                        const std::wstring fullImage =
-                            event.clientImage.empty() ? L"未知镜像"
-                                                      : event.clientImage;
-                        const std::wstring image =
-                            FileNameOf(fullImage);
-                        label.SetTextFast(L"PID " +
-                                          std::to_wstring(event.clientPid) +
-                                          L" · " + image);
-                        tooltip = L"PID " +
-                                  std::to_wstring(event.clientPid) +
-                                  L" · " + fullImage;
-                        break;
+        UpdateAuditTableLastColumnWidth(events.size());
+        if (auditChanged) {
+            auto snapshot = auditSnapshot_;
+            table_->SetCellLabelProvider(
+                static_cast<int>(snapshot->size()), 5,
+                [snapshot](int row, int column, Label& label) {
+                    if (row < 0 ||
+                        row >= static_cast<int>(snapshot->size())) {
+                        return;
                     }
-                    case 2: {
-                        const std::wstring command =
-                            event.privilege.empty()
-                                ? event.command
-                                : event.command + L" · " + event.privilege;
-                        label.SetTextFast(command);
-                        tooltip = command;
-                        break;
+                    const AuditEvent& event =
+                        (*snapshot)[static_cast<std::size_t>(row)];
+                    label.SetTextOverflow(Label::TextOverflow::Ellipsis);
+                    std::wstring tooltip;
+                    switch (column) {
+                        case 0:
+                            label.SetTextFast(event.time);
+                            tooltip = event.time;
+                            break;
+                        case 1: {
+                            const std::wstring fullImage =
+                                event.clientImage.empty() ? L"未知镜像"
+                                                          : event.clientImage;
+                            const std::wstring image =
+                                FileNameOf(fullImage);
+                            label.SetTextFast(L"PID " +
+                                              std::to_wstring(event.clientPid) +
+                                              L" · " + image);
+                            tooltip = L"PID " +
+                                      std::to_wstring(event.clientPid) +
+                                      L" · " + fullImage;
+                            break;
+                        }
+                        case 2: {
+                            const std::wstring command =
+                                event.privilege.empty()
+                                    ? event.command
+                                    : event.command + L" · " + event.privilege;
+                            label.SetTextFast(command);
+                            tooltip = command;
+                            break;
+                        }
+                        case 3: {
+                            const std::wstring target =
+                                SanitizeOneLine(event.target);
+                            label.SetTextFast(target.empty() ? L"—" : target);
+                            tooltip = event.target.empty() ? L"—"
+                                                           : event.target;
+                            break;
+                        }
+                        case 4: {
+                            const std::wstring result =
+                                SanitizeOneLine(event.result);
+                            label.SetTextFast(result);
+                            tooltip =
+                                event.result.empty() ? L"—" : event.result;
+                            break;
+                        }
+                        default:
+                            break;
                     }
-                    case 3: {
-                        const std::wstring target =
-                            SanitizeOneLine(event.target);
-                        label.SetTextFast(target.empty() ? L"—" : target);
-                        tooltip = event.target.empty() ? L"—"
-                                                       : event.target;
-                        break;
-                    }
-                    case 4: {
-                        const std::wstring result =
-                            SanitizeOneLine(event.result);
-                        label.SetTextFast(result);
-                        tooltip =
-                            event.result.empty() ? L"—" : event.result;
-                        break;
-                    }
-                    default:
-                        break;
-                }
-                label.SetToolTip(tooltip.empty() ? L"—" : tooltip);
-            });
+                    label.SetToolTip(tooltip.empty() ? L"—" : tooltip);
+                });
+        }
         RefreshTasks();
     }
 
@@ -2554,6 +2726,8 @@ private:
     std::shared_ptr<Label> successValue_;
     std::shared_ptr<Label> problemsValue_;
     std::shared_ptr<TableView> table_;
+    std::shared_ptr<const std::vector<AuditEvent>> auditSnapshot_;
+    std::uint64_t auditSnapshotTotal_ = 0;
     float auditTableWidth_ = -1.0f;
     float auditTableFixedWidth_ = -1.0f;
     bool auditTableVerticalBar_ = false;
@@ -2565,7 +2739,7 @@ private:
     std::shared_ptr<Menu> runTaskMenu_;
     std::shared_ptr<Button> runConsoleButton_;
     std::shared_ptr<Label> runStatusLabel_;
-    std::shared_ptr<TextEdit> runOutput_;
+    std::shared_ptr<SteadyCaretTextEdit> runOutput_;
     std::shared_ptr<ComboBox> runEncoding_;
     std::shared_ptr<TerminalEdit> runIoOutput_;
     std::shared_ptr<Label> runIoStatusLabel_;
@@ -2599,7 +2773,7 @@ private:
     std::shared_ptr<ToggleSwitch> policyAllowConsole_;
     std::shared_ptr<ToggleSwitch> policyAllowSuspend_;
     std::shared_ptr<ComboBox> policyCallerMode_;
-    std::shared_ptr<TextEdit> policyCallerList_;
+    std::shared_ptr<SteadyCaretTextEdit> policyCallerList_;
     std::shared_ptr<Label> policyStatusLabel_;
     bool policyLoading_ = false;
     DWORD uiThreadId_ = 0;
