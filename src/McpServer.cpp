@@ -22,7 +22,7 @@ constexpr wchar_t kModernVersion[] = L"2026-07-28";
 constexpr wchar_t kLegacyLatestVersion[] = L"2025-11-25";
 constexpr wchar_t kServerName[] = L"zbroker";
 constexpr wchar_t kServerTitle[] = L"ZBroker";
-constexpr wchar_t kServerVersion[] = L"2.7.0";
+constexpr wchar_t kServerVersion[] = L"2.7.1";
 constexpr wchar_t kServerInstructions[] =
     L"ZBroker executes commands on this local Windows machine through an "
     L"authenticated, policy-controlled provider. Choose the least privilege "

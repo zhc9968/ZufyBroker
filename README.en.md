@@ -19,7 +19,7 @@ requests over a local named pipe with structured auditing.
 
 | Item | Value |
 | --- | --- |
-| Current version | 2.7.0 |
+| Current version | 2.7.1 |
 | Protocol | protocol 8 |
 | Platform | Windows 10 / 11 x64 |
 | Distribution | Single `ZBroker.exe` |
@@ -48,9 +48,9 @@ requests over a local named pipe with structured auditing.
   confirmation policy, bounded capture, structured JSON Lines audit.
 - **Isolated instances**: `--instance=<id>` creates independent pipes,
   singleton, token store, and audit path for side-by-side validation.
-- **Rich local UI**: service overview, command runner, task manager, and
-  security settings with live filters, semantic colors, tooltips, and context
-  menus.
+- **Rich local UI**: service metrics, command runner, a unified task-and-audit
+  manager with a draggable task/audit split, and security settings with live
+  filters, semantic colors, tooltips, and context menus.
 - **MCP server for agents**: `ZBroker.exe mcp --stdio` exposes nine
   policy-controlled and audited tools to MCP hosts. It supports both modern
   `2026-07-28` and legacy `2025-11-25` protocol eras.

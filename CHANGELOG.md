@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.7.1
+
+- 服务概览移除“最近请求/审计表/筛选”整块，只保留服务状态、统计卡片、PID
+  复制和基础操作；相关块完整迁移到任务管理页，任务页通过可拖动上下 SplitView
+  统一展示代理任务与最近审计请求，避免两个页面重复。
+- 首页增加操作提示与短暂复制反馈，审计复制/筛选/右键菜单/打开日志能力随表
+  一起迁移；任务与审计 API 保持完整：CLI `tasks list|status|wait|terminate|
+  suspend|resume`、C++ `BrokerClient` 对应函数、MCP 9 个 `zbroker_*` 工具。
+- 明确安全边界：持久策略仍只允许提升后的 ZBroker UI 进程写入，刻意不开放
+  CLI/MCP `policy set`，否则同用户任意进程都能修改设置；调用者名单改名为
+  “来源参考名单（非安全边界）”，提示父进程 ID/镜像可通过
+  `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` 等方式伪造。同用户强防误用依赖
+  UI 确认策略，而非父进程名单。
+
 ## 2.7.0
 
 - 新增 `ZBroker.exe mcp [--stdio]`：单 EXE 内置 MCP（Model Context Protocol）

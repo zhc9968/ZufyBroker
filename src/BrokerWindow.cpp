@@ -1306,72 +1306,13 @@ private:
                                          L"认证拒绝、策略拒绝或执行失败"));
         body->AddChild(metrics);
 
-        auto section = std::make_shared<RowBox>();
-        section->SetSpacing(8.0f);
-        auto sectionTitle = std::make_shared<Label>(L"最近请求");
-        sectionTitle->SetFontSize(18.0f);
-        sectionTitle->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD);
-        section->AddChild(sectionTitle);
-        auto spacer = std::make_shared<Label>(L"");
-        spacer->SetFillWidth(true);
-        section->AddChild(spacer);
-        summaryLabel_ = std::make_shared<Label>(L"");
-        summaryLabel_->SetFontSize(12.0f);
-        summaryLabel_->SetTextOverflow(Label::TextOverflow::Ellipsis);
-        section->AddChild(summaryLabel_);
-        body->AddChild(section);
-
-        auto filters = std::make_shared<RowBox>();
-        filters->SetSpacing(10.0f);
-        filters->SetHeight(36.0f);
-        auditQuery_ = std::make_shared<TextBox>();
-        auditQuery_->SetFillWidth(true);
-        auditQuery_->SetHeight(34.0f);
-        auditQuery_->SetCursorBlinkInterval(0.0f);
-        auditQuery_->SetClearButtonEnabled(true);
-        auditQuery_->SetPlaceholder(
-            L"筛选审计：时间 / PID / 镜像 / 命令 / 目标 / 结果");
-        auditQuery_->SetToolTip(
-            L"实时筛选当前审计表；多个关键词用空格分隔，需全部命中");
-        auditQuery_->TextChanged.connect(
-            [this](const std::wstring&) { ApplyAuditView(); });
-        filters->AddChild(auditQuery_);
-        auditOutcomeFilter_ = std::make_shared<ComboBox>();
-        auditOutcomeFilter_->SetWidth(196.0f);
-        auditOutcomeFilter_->SetHeight(34.0f);
-        auditOutcomeFilter_->SetHorizontalStretchWeight(0.0f);
-        auditOutcomeFilter_->AddItem(L"全部结果");
-        auditOutcomeFilter_->AddItem(L"拒绝或失败");
-        auditOutcomeFilter_->AddItem(L"成功");
-        auditOutcomeFilter_->AddItem(L"拒绝");
-        auditOutcomeFilter_->AddItem(L"失败");
-        auditOutcomeFilter_->AddItem(L"信息");
-        auditOutcomeFilter_->SetSelectedIndex(0);
-        auditOutcomeFilter_->SetToolTip(
-            L"实时筛选审计结果分类；拒绝或失败包含策略拒绝和执行失败");
-        auditOutcomeFilter_->SelectionChanged.connect(
-            [this](int) { ApplyAuditView(); });
-        filters->AddChild(auditOutcomeFilter_);
-        body->AddChild(filters);
-
-        table_ = std::make_shared<TableView>();
-        table_->SetFillWidth(true);
-        table_->SetFillHeight(true);
-        table_->SetColumnCount(5);
-        table_->SetHorizontalHeaderLabels(
-            {L"时间", L"客户端进程", L"命令", L"目标", L"结果"});
-        table_->SetColumnWidth(0, 165.0f);
-        table_->SetColumnWidth(1, 205.0f);
-        table_->SetColumnWidth(2, 110.0f);
-        table_->SetColumnWidth(3, 320.0f);
-        table_->SetColumnWidth(4, 250.0f);
-        table_->SetRowHeight(36.0f);
-        table_->SetContextMenuEnabled(true);
-        table_->SetContextMenuFactory([this] {
-            return BuildAuditContextMenu(table_->GetContextRow(),
-                                         table_->GetContextColumn());
-        });
-        body->AddChild(table_);
+        overviewNoticeLabel_ = std::make_shared<Label>(
+            L"提示：点击“服务进程”卡片可复制 PID；任务与最近审计请求已统一到“任务管理”页。");
+        overviewNoticeLabel_->SetFillWidth(true);
+        overviewNoticeLabel_->SetFontSize(13.0f);
+        overviewNoticeLabel_->SetTextOverflow(Label::TextOverflow::Ellipsis);
+        overviewNoticeLabel_->SetToolTip(overviewNoticeLabel_->GetText());
+        body->AddChild(overviewNoticeLabel_);
 
         auto actions = std::make_shared<RowBox>();
         actions->SetSpacing(8.0f);
@@ -2410,13 +2351,28 @@ private:
         title->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD);
         introColumn->AddChild(title);
         auto description = std::make_shared<Label>(
-            L"列出运行中、已挂起和最近完成的任务。挂起与恢复使用 ntdll 的 "
-            L"NtSuspendProcess / NtResumeProcess；树操作会覆盖当前快照中的全部后代进程。");
+            L"统一查看代理任务与最近审计请求：上方管理运行中、已挂起和最近完成的任务，"
+            L"下方筛选和检查每条客户端请求及结果。挂起/恢复使用 ntdll 的 "
+            L"NtSuspendProcess / NtResumeProcess。");
         description->SetFontSize(13.0f);
         description->SetTextOverflow(Label::TextOverflow::Wrap);
         introColumn->AddChild(description);
         intro->SetContent(introColumn);
         body->AddChild(intro);
+
+        auto split = std::make_shared<SplitView>();
+        split->SetOrientation(SplitView::Orientation::Horizontal);
+        split->SetFillWidth(true);
+        split->SetFillHeight(true);
+        split->SetSplitterWidth(8.0f);
+        split->SetSplitRatio(0.48f);
+        split->SetMinFirst(180.0f);
+        split->SetMinSecond(160.0f);
+        split->SetAutoCollapseOnInsufficientSpace(false);
+        auto tasksPane = std::make_shared<ColumnBox>();
+        tasksPane->SetFillWidth(true);
+        tasksPane->SetFillHeight(true);
+        tasksPane->SetSpacing(8.0f);
 
         auto heading = std::make_shared<RowBox>();
         heading->SetSpacing(8.0f);
@@ -2430,7 +2386,7 @@ private:
         taskSummaryLabel_ = std::make_shared<Label>(L"");
         taskSummaryLabel_->SetFontSize(12.0f);
         heading->AddChild(taskSummaryLabel_);
-        body->AddChild(heading);
+        tasksPane->AddChild(heading);
 
         auto filters = std::make_shared<RowBox>();
         filters->SetSpacing(10.0f);
@@ -2463,7 +2419,7 @@ private:
         taskStatusFilter_->SelectionChanged.connect(
             [this](int) { ApplyTaskView(); });
         filters->AddChild(taskStatusFilter_);
-        body->AddChild(filters);
+        tasksPane->AddChild(filters);
 
         taskTable_ = std::make_shared<TableView>();
         taskTable_->SetFillWidth(true);
@@ -2506,7 +2462,7 @@ private:
             return BuildTaskContextMenu(taskContextRow_,
                                         taskContextCol_);
         });
-        body->AddChild(taskTable_);
+        tasksPane->AddChild(taskTable_);
 
         taskStatusLabel_ = std::make_shared<Label>(
             L"右键任务行可复制、执行任务操作，并切换“包含子进程树 / 显示已完成”；右键空白处可刷新。");
@@ -2514,7 +2470,82 @@ private:
         taskStatusLabel_->SetFontSize(12.0f);
         taskStatusLabel_->SetTextOverflow(Label::TextOverflow::Ellipsis);
         taskStatusLabel_->SetToolTip(taskStatusLabel_->GetText());
-        body->AddChild(taskStatusLabel_);
+        tasksPane->AddChild(taskStatusLabel_);
+
+        auto auditPane = std::make_shared<ColumnBox>();
+        auditPane->SetFillWidth(true);
+        auditPane->SetFillHeight(true);
+        auditPane->SetSpacing(8.0f);
+        auto auditHeading = std::make_shared<RowBox>();
+        auditHeading->SetSpacing(8.0f);
+        auto auditTitle = std::make_shared<Label>(L"最近请求与审计");
+        auditTitle->SetFontSize(17.0f);
+        auditTitle->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        auditHeading->AddChild(auditTitle);
+        auto auditSpacer = std::make_shared<Label>(L"");
+        auditSpacer->SetFillWidth(true);
+        auditHeading->AddChild(auditSpacer);
+        summaryLabel_ = std::make_shared<Label>(L"");
+        summaryLabel_->SetFontSize(12.0f);
+        summaryLabel_->SetTextOverflow(Label::TextOverflow::Ellipsis);
+        auditHeading->AddChild(summaryLabel_);
+        auditPane->AddChild(auditHeading);
+
+        auto auditFilters = std::make_shared<RowBox>();
+        auditFilters->SetSpacing(10.0f);
+        auditFilters->SetHeight(36.0f);
+        auditQuery_ = std::make_shared<TextBox>();
+        auditQuery_->SetFillWidth(true);
+        auditQuery_->SetHeight(34.0f);
+        auditQuery_->SetCursorBlinkInterval(0.0f);
+        auditQuery_->SetClearButtonEnabled(true);
+        auditQuery_->SetPlaceholder(
+            L"筛选审计：时间 / PID / 镜像 / 命令 / 目标 / 结果");
+        auditQuery_->SetToolTip(
+            L"实时筛选当前审计表；多个关键词用空格分隔，需全部命中");
+        auditQuery_->TextChanged.connect(
+            [this](const std::wstring&) { ApplyAuditView(); });
+        auditFilters->AddChild(auditQuery_);
+        auditOutcomeFilter_ = std::make_shared<ComboBox>();
+        auditOutcomeFilter_->SetWidth(196.0f);
+        auditOutcomeFilter_->SetHeight(34.0f);
+        auditOutcomeFilter_->SetHorizontalStretchWeight(0.0f);
+        auditOutcomeFilter_->AddItem(L"全部结果");
+        auditOutcomeFilter_->AddItem(L"拒绝或失败");
+        auditOutcomeFilter_->AddItem(L"成功");
+        auditOutcomeFilter_->AddItem(L"拒绝");
+        auditOutcomeFilter_->AddItem(L"失败");
+        auditOutcomeFilter_->AddItem(L"信息");
+        auditOutcomeFilter_->SetSelectedIndex(0);
+        auditOutcomeFilter_->SetToolTip(
+            L"实时筛选审计结果分类；拒绝或失败包含策略拒绝和执行失败");
+        auditOutcomeFilter_->SelectionChanged.connect(
+            [this](int) { ApplyAuditView(); });
+        auditFilters->AddChild(auditOutcomeFilter_);
+        auditPane->AddChild(auditFilters);
+
+        table_ = std::make_shared<TableView>();
+        table_->SetFillWidth(true);
+        table_->SetFillHeight(true);
+        table_->SetColumnCount(5);
+        table_->SetHorizontalHeaderLabels(
+            {L"时间", L"客户端进程", L"命令", L"目标", L"结果"});
+        table_->SetColumnWidth(0, 165.0f);
+        table_->SetColumnWidth(1, 205.0f);
+        table_->SetColumnWidth(2, 110.0f);
+        table_->SetColumnWidth(3, 320.0f);
+        table_->SetColumnWidth(4, 250.0f);
+        table_->SetRowHeight(36.0f);
+        table_->SetContextMenuEnabled(true);
+        table_->SetContextMenuFactory([this] {
+            return BuildAuditContextMenu(table_->GetContextRow(),
+                                         table_->GetContextColumn());
+        });
+        auditPane->AddChild(table_);
+
+        split->SetFirst(tasksPane);
+        split->SetSecond(auditPane);
+        body->AddChild(split);
         RefreshTasks();
         return page;
     }
@@ -3032,13 +3063,16 @@ private:
         callerCard->SetPadding(20.0f);
         auto callerColumn = std::make_shared<ColumnBox>();
         callerColumn->SetSpacing(8.0f);
-        auto callerTitle = std::make_shared<Label>(L"调用者父进程名单");
+        auto callerTitle =
+            std::make_shared<Label>(L"调用者来源参考名单（非安全边界）");
         callerTitle->SetFontSize(17.0f);
         callerTitle->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD);
         callerColumn->AddChild(callerTitle);
         auto callerNote = std::make_shared<Label>(
             L"每行一个条目。只写文件名（如 powershell.exe）按镜像名匹配；"
-            L"含目录分隔符则按完整规范化路径匹配。窗口自身豁免，列表不是替代令牌认证。");
+            L"含目录分隔符则按完整规范化路径匹配。父进程 ID/镜像可被 "
+            L"PROC_THREAD_ATTRIBUTE_PARENT_PROCESS 等伪造，因此本名单只作来源提示，"
+            L"不能替代认证；窗口自身豁免。");
         callerNote->SetFontSize(12.0f);
         callerNote->SetTextOverflow(Label::TextOverflow::Wrap);
         callerColumn->AddChild(callerNote);
@@ -3377,11 +3411,19 @@ private:
         SetLabelTextIfChanged(problemsValue_,
                               std::to_wstring(denied) + L" / " +
                                   std::to_wstring(failure));
+        const bool noticeVisible =
+            !transientNotice_.empty() &&
+            GetTickCount64() < transientNoticeUntil_;
+        if (!noticeVisible) transientNotice_.clear();
+        if (overviewNoticeLabel_) {
+            const std::wstring overviewNotice =
+                noticeVisible
+                    ? transientNotice_
+                    : L"提示：点击“服务进程”卡片可复制 PID；任务与最近审计请求已统一到“任务管理”页。";
+            SetLabelTextIfChanged(overviewNoticeLabel_, overviewNotice);
+            overviewNoticeLabel_->SetToolTip(overviewNotice);
+        }
         if (summaryLabel_) {
-            const bool noticeVisible =
-                !transientNotice_.empty() &&
-                GetTickCount64() < transientNoticeUntil_;
-            if (!noticeVisible) transientNotice_.clear();
             const bool filtered =
                 (auditQuery_ && !auditQuery_->GetText().empty()) ||
                 (auditOutcomeFilter_ &&
@@ -3414,6 +3456,7 @@ private:
     std::shared_ptr<Label> statusBadge_;
     std::shared_ptr<Label> auditPathLabel_;
     std::shared_ptr<Label> summaryLabel_;
+    std::shared_ptr<Label> overviewNoticeLabel_;
     std::wstring transientNotice_;
     ULONGLONG transientNoticeUntil_ = 0;
     std::shared_ptr<Label> pidValue_;

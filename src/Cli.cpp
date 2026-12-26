@@ -605,7 +605,7 @@ std::wstring UsageText() {
 }
 
 std::wstring VersionText() {
-    return L"ZBroker 2.7.0 (protocol 8, MCP 2026-07-28 + 2025-11-25)";
+    return L"ZBroker 2.7.1 (protocol 8, unified task and audit center)";
 }
 
 }  // namespace zb
