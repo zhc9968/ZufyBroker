@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.4.9
+
+- 修复 `cmd -> dir /s` 大输出洪峰仍导致 UI 无响应：ZufyUI TextEdit 即便复用行
+  layout，也会为全部历史行常驻 `IDWriteTextLayout`；100000 行缓冲把私有内存推到
+  约 937 MB。滚动历史调整为 Windows cmd 默认量级 9001 行，单行仍为 32768 列。
+- 运行会话独立使用 100ms UI 轮询，尽快消费并释放输出 chunk；刷新时无新输出则
+  不构造整份 transcript，也不调用 `TextEdit::SetText`。
+- 滑动历史更新改用 `TextEdit::ReplaceRange`：先删除过期行前缀，再在当前输入前
+  插入新增输出，避免“首尾都变化”让前后缀 diff 退化成整文档替换。9001 行压力
+  探针连续处理 120 批输出约 203 ms，行 layout 创建数从 108 万降到约 2.1 万，
+  工作集约 35 MB。
+- 静态 layout 缓存、输入行增量编辑与 2.3.3 的增量行缓存保留；文档明确不再使用
+  128 KiB 截断。
+
 ## 2.4.8
 
 - 更新 ZufyUI 正式快照到 `v2.3.3`（commit

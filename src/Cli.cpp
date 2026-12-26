@@ -445,7 +445,7 @@ std::wstring UsageText() {
 }
 
 std::wstring VersionText() {
-    return L"ZBroker 2.4.8 (protocol 7, incremental terminal TextEdit)";
+    return L"ZBroker 2.4.9 (protocol 7, bounded cmd scrollback)";
 }
 
 }  // namespace zb

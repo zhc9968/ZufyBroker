@@ -7,7 +7,9 @@
 namespace zb {
 namespace {
 
-constexpr std::size_t kMaxLines = 100000;
+// Windows cmd.exe 的默认屏幕缓冲区高度。DWrite TextEdit 会为每一行缓存
+// IDWriteTextLayout，继续放大行数会把常驻内存推到数百 MB。
+constexpr std::size_t kMaxLines = 9001;
 constexpr std::size_t kMaxColumns = 32768;
 
 int FirstParameter(const std::wstring& parameters, int fallback) {

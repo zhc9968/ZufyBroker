@@ -96,35 +96,150 @@ public:
     void SetTranscript(std::wstring transcript) {
         if (transcript == transcript_) return;
         const std::size_t oldTranscriptLength = transcript_.size();
-        const bool appended =
-            transcript.size() >= oldTranscriptLength &&
-            transcript.compare(0, oldTranscriptLength, transcript_) == 0;
+        const std::size_t newTranscriptLength = transcript.size();
         const int oldCursor = GetCursorPosition();
         const int oldSelectionStart = GetSelectionStart();
         const int oldSelectionEnd = GetSelectionEnd();
         const bool wasAtEnd =
             oldCursor ==
             static_cast<int>(oldTranscriptLength + input_.size());
-        transcript_ = std::move(transcript);
-        if (!appended) {
-            ApplyCombined(transcript_.size() + input_.size(), true);
-            return;
-        }
-        const TerminalSelectionMap mapping =
-            RemapTerminalSelectionAfterAppend(
-                static_cast<int>(oldTranscriptLength),
-                static_cast<int>(transcript_.size()), input_.size(),
-                oldCursor, oldSelectionStart, oldSelectionEnd);
-        syncing_ = true;
-        std::wstring combined = transcript_;
-        combined += input_;
-        SetText(std::move(combined));
-        if (mapping.hasSelection) {
-            SetSelection(mapping.anchor, mapping.cursor);
+        enum class TranscriptChange { Append, Slide, ReplaceTail };
+        TranscriptChange change = TranscriptChange::ReplaceTail;
+        std::size_t removedPrefix = 0;
+        std::size_t commonSuffix = 0;
+        std::size_t commonPrefix = 0;
+        if (newTranscriptLength >= oldTranscriptLength &&
+            transcript.compare(0, oldTranscriptLength, transcript_) == 0) {
+            change = TranscriptChange::Append;
         } else {
-            SetCursorPosition(mapping.cursor);
-            if (wasAtEnd) EnsureCursorVisible();
+            const std::size_t probeLength =
+                (std::min)(newTranscriptLength, static_cast<std::size_t>(256));
+            std::size_t searchFrom = 0;
+            while (probeLength > 0 && searchFrom < oldTranscriptLength) {
+                const std::size_t position = transcript_.find(
+                    transcript.data(), searchFrom, probeLength);
+                if (position == std::wstring::npos) break;
+                if (position > 0 && transcript_[position - 1] == L'\n' &&
+                    oldTranscriptLength - position <= newTranscriptLength &&
+                    transcript.compare(
+                        0, oldTranscriptLength - position,
+                        transcript_, position,
+                        oldTranscriptLength - position) == 0) {
+                    change = TranscriptChange::Slide;
+                    removedPrefix = position;
+                    commonSuffix = oldTranscriptLength - position;
+                    break;
+                }
+                searchFrom = position + 1;
+            }
+            if (change != TranscriptChange::Slide) {
+                const std::size_t limit =
+                    (std::min)(oldTranscriptLength, newTranscriptLength);
+                while (commonPrefix < limit &&
+                       transcript_[commonPrefix] ==
+                           transcript[commonPrefix]) {
+                    ++commonPrefix;
+                }
+            }
         }
+
+        syncing_ = true;
+        if (change == TranscriptChange::Append) {
+            if (newTranscriptLength > oldTranscriptLength) {
+                ReplaceRange(
+                    static_cast<int>(oldTranscriptLength), 0,
+                    transcript.substr(oldTranscriptLength));
+            }
+            transcript_.append(transcript.data() + oldTranscriptLength,
+                               newTranscriptLength - oldTranscriptLength);
+            const TerminalSelectionMap mapping =
+                RemapTerminalSelectionAfterAppend(
+                    static_cast<int>(oldTranscriptLength),
+                    static_cast<int>(newTranscriptLength), input_.size(),
+                    oldCursor, oldSelectionStart, oldSelectionEnd);
+            if (mapping.hasSelection) {
+                SetSelection(mapping.anchor, mapping.cursor);
+            } else {
+                SetCursorPosition(mapping.cursor);
+                if (wasAtEnd) EnsureCursorVisible();
+            }
+        } else if (change == TranscriptChange::Slide) {
+            if (removedPrefix > 0) {
+                ReplaceRange(0, static_cast<int>(removedPrefix), L"");
+            }
+            if (newTranscriptLength > commonSuffix) {
+                ReplaceRange(
+                    static_cast<int>(commonSuffix), 0,
+                    transcript.substr(commonSuffix));
+            }
+            transcript_.erase(0, removedPrefix);
+            transcript_.append(transcript.data() + commonSuffix,
+                               newTranscriptLength - commonSuffix);
+            const auto mapPosition = [&](int position) {
+                if (position >= static_cast<int>(oldTranscriptLength)) {
+                    return static_cast<int>(
+                        newTranscriptLength +
+                        static_cast<std::size_t>(
+                            position -
+                            static_cast<int>(oldTranscriptLength)));
+                }
+                if (position <= 0) return 0;
+                const std::size_t shifted =
+                    std::min<std::size_t>(
+                        oldTranscriptLength - removedPrefix,
+                        static_cast<std::size_t>(position) - removedPrefix);
+                return static_cast<int>(shifted);
+            };
+            if (oldSelectionStart != oldSelectionEnd) {
+                const int newStart = mapPosition(oldSelectionStart);
+                const int newEnd = mapPosition(oldSelectionEnd);
+                if (oldCursor == oldSelectionEnd) {
+                    SetSelection(newStart, newEnd);
+                } else {
+                    SetSelection(newEnd, newStart);
+                }
+            } else {
+                SetCursorPosition(mapPosition(oldCursor));
+                if (wasAtEnd) EnsureCursorVisible();
+            }
+        } else {
+            const std::size_t oldTail = oldTranscriptLength - commonPrefix;
+            const std::size_t newTail = newTranscriptLength - commonPrefix;
+            if (oldTail > 0 || newTail > 0) {
+                ReplaceRange(
+                    static_cast<int>(commonPrefix),
+                    static_cast<int>(oldTail),
+                    transcript.substr(commonPrefix));
+            }
+            transcript_.replace(commonPrefix, oldTail, transcript,
+                                commonPrefix, std::wstring::npos);
+            const auto mapPosition = [&](int position) {
+                if (position >= static_cast<int>(oldTranscriptLength)) {
+                    return static_cast<int>(
+                        newTranscriptLength +
+                        static_cast<std::size_t>(
+                            position -
+                            static_cast<int>(oldTranscriptLength)));
+                }
+                if (position <= static_cast<int>(commonPrefix)) {
+                    return position;
+                }
+                return static_cast<int>(newTranscriptLength);
+            };
+            if (oldSelectionStart != oldSelectionEnd) {
+                const int newStart = mapPosition(oldSelectionStart);
+                const int newEnd = mapPosition(oldSelectionEnd);
+                if (oldCursor == oldSelectionEnd) {
+                    SetSelection(newStart, newEnd);
+                } else {
+                    SetSelection(newEnd, newStart);
+                }
+            } else {
+                SetCursorPosition(mapPosition(oldCursor));
+                if (wasAtEnd) EnsureCursorVisible();
+            }
+        }
+        ClearUndoHistory();
         syncing_ = false;
     }
 
@@ -417,6 +532,10 @@ public:
 
         refreshTimer_ = window_.CreateTimer(400);
         refreshTimer_->Tick.connect([this] { Refresh(); });
+        runTimer_ = window_.CreateTimer(100);
+        runTimer_->Tick.connect([this] {
+            if (!exiting_) PollRunFromWindow();
+        });
         Refresh();
         window_.Show();
         return true;
@@ -1456,6 +1575,7 @@ private:
                     const_cast<RunUiState&>(state).output);
             }
         }
+        if (pending.empty()) return;
         for (const auto& chunk : pending) {
             terminalBuffer_.Feed(
                 DecodeTextBytes(chunk.bytes, state.encoding));
@@ -2115,6 +2235,7 @@ private:
                 return;
             }
             if (refreshTimer_) refreshTimer_->Stop();
+            if (runTimer_) runTimer_->Stop();
             tray_.Remove();
             trayAdded_ = false;
             window_.Close();
@@ -2272,6 +2393,7 @@ private:
     std::shared_ptr<Menu> trayMenu_;
     TrayIcon tray_;
     std::shared_ptr<Timer> refreshTimer_;
+    std::shared_ptr<Timer> runTimer_;
     bool trayAdded_ = false;
     bool exiting_ = false;
 };

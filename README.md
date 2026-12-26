@@ -137,7 +137,7 @@ powershell -ExecutionPolicy Bypass -File tools\run_tests.ps1
 
 ## 版本与升级
 
-当前版本为 2.4.8，默认实例使用 `ZBroker.Service.v7` 管道和 protocol 7。
+当前版本为 2.4.9，默认实例使用 `ZBroker.Service.v7` 管道和 protocol 7。
 `--instance=standby` 使用 `ZBroker.Service.standby.v7`、独立单例、独立令牌
 和独立审计目录。
 它与 2.0.x 及更早版本的管道协议不兼容。升级前先从旧托盘菜单退出旧服务；
