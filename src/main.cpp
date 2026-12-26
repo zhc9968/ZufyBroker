@@ -265,6 +265,65 @@ int wmain(int argc, wchar_t** argv) {
                        ? WriteReply(reply)
                        : WriteFailure(error);
         }
+        case Action::Tasks: {
+            Reply reply;
+            std::wstring error;
+            bool invoked = false;
+            if (parsed.taskOperation == L"list") {
+                invoked = ListTasksViaBroker(&reply, &error);
+                if (invoked && reply.ok) {
+                    WriteConsoleText(reply.taskData + L"\r\n");
+                    return 0;
+                }
+            } else if (parsed.taskOperation == L"status") {
+                invoked =
+                    GetTaskStatusViaBroker(parsed.taskId, &reply, &error);
+            } else if (parsed.taskOperation == L"wait") {
+                invoked = WaitTaskViaBroker(parsed.taskId,
+                                            parsed.taskTimeoutMs, &reply,
+                                            &error);
+            } else if (parsed.taskOperation == L"terminate") {
+                invoked = TerminateTaskViaBroker(
+                    parsed.taskId, parsed.taskTree, &reply, &error,
+                    parsed.taskReason);
+            } else if (parsed.taskOperation == L"suspend") {
+                invoked = SuspendTaskViaBroker(
+                    parsed.taskId, parsed.taskTree, &reply, &error);
+            } else {
+                invoked = ResumeTaskViaBroker(
+                    parsed.taskId, parsed.taskTree, &reply, &error);
+            }
+            return invoked ? WriteReply(reply) : WriteFailure(error);
+        }
+        case Action::Shutdown: {
+            Reply reply;
+            std::wstring error;
+            return ShutdownServiceViaBroker(&reply, &error)
+                       ? WriteReply(reply)
+                       : WriteFailure(error);
+        }
+        case Action::Restart: {
+            Reply pong;
+            std::wstring pingError;
+            if (PingBroker(&pong, &pingError) && pong.ok) {
+                Reply stopped;
+                std::wstring stopError;
+                if (!ShutdownServiceViaBroker(&stopped, &stopError)) {
+                    return WriteFailure(stopError);
+                }
+                for (int attempt = 0; attempt < 100; ++attempt) {
+                    Reply probe;
+                    std::wstring probeError;
+                    if (!PingBroker(&probe, &probeError) || !probe.ok) break;
+                    Sleep(50);
+                }
+            }
+            Reply started;
+            std::wstring startError;
+            return EnsureBroker(&started, &startError)
+                       ? WriteReply(started)
+                       : WriteFailure(startError);
+        }
         case Action::Run: {
             Reply reply;
             std::wstring error;

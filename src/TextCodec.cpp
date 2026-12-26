@@ -232,4 +232,114 @@ std::vector<std::uint8_t> EncodeText(const std::wstring& text,
     }
 }
 
+StreamingTextDecoder::StreamingTextDecoder(TextEncoding encoding)
+    : encoding_(encoding) {}
+
+void StreamingTextDecoder::Reset(TextEncoding encoding) {
+    encoding_ = encoding;
+    pending_.clear();
+}
+
+std::wstring StreamingTextDecoder::Decode(
+    const std::vector<std::uint8_t>& bytes) {
+    return Decode(bytes.data(), bytes.size());
+}
+
+std::wstring StreamingTextDecoder::Decode(const std::uint8_t* data,
+                                          std::size_t size) {
+    if ((!data || size == 0) && pending_.empty()) return {};
+    std::vector<std::uint8_t> combined;
+    combined.reserve(pending_.size() + size);
+    combined.insert(combined.end(), pending_.begin(), pending_.end());
+    if (size != 0 && data) combined.insert(combined.end(), data, data + size);
+    pending_.clear();
+    if (combined.empty()) return {};
+
+    std::size_t usable = 0;
+    std::wstring decoded;
+    switch (encoding_) {
+        case TextEncoding::Utf16LE: {
+            usable = combined.size() - (combined.size() % 2);
+            if (usable > 0) {
+                std::vector<std::uint8_t> prefix(
+                    combined.begin(),
+                    combined.begin() + static_cast<std::ptrdiff_t>(usable));
+                decoded = DecodeTextBytes(prefix, encoding_);
+            }
+            break;
+        }
+        case TextEncoding::Utf8: {
+            const std::size_t maxTrim =
+                (std::min)(combined.size(), static_cast<std::size_t>(3));
+            bool found = false;
+            for (std::size_t trim = 0; trim <= maxTrim; ++trim) {
+                const std::size_t candidate = combined.size() - trim;
+                if (candidate == 0) break;
+                std::vector<std::uint8_t> prefix(
+                    combined.begin(),
+                    combined.begin() +
+                        static_cast<std::ptrdiff_t>(candidate));
+                std::wstring text;
+                if (ConvertBytes(CP_UTF8, MB_ERR_INVALID_CHARS, prefix,
+                                 &text)) {
+                    usable = candidate;
+                    decoded = std::move(text);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found && combined.size() > 3) {
+                usable = combined.size() - 3;
+                std::vector<std::uint8_t> prefix(
+                    combined.begin(),
+                    combined.begin() +
+                        static_cast<std::ptrdiff_t>(usable));
+                ConvertBytes(CP_UTF8, 0, prefix, &decoded);
+            }
+            break;
+        }
+        case TextEncoding::Gbk:
+        case TextEncoding::Oem:
+        case TextEncoding::Ansi: {
+            const UINT codePage =
+                encoding_ == TextEncoding::Gbk
+                    ? 936u
+                    : encoding_ == TextEncoding::Oem ? GetOEMCP()
+                                                     : GetACP();
+            std::size_t cursor = 0;
+            while (cursor < combined.size()) {
+                if (IsDBCSLeadByteEx(codePage, combined[cursor])) {
+                    if (cursor + 1 >= combined.size()) break;
+                    cursor += 2;
+                } else {
+                    ++cursor;
+                }
+            }
+            usable = cursor;
+            if (usable > 0) {
+                std::vector<std::uint8_t> prefix(
+                    combined.begin(),
+                    combined.begin() + static_cast<std::ptrdiff_t>(usable));
+                decoded = DecodeTextBytes(prefix, encoding_);
+            }
+            break;
+        }
+        default:
+            usable = combined.size();
+            decoded = DecodeTextBytes(combined, encoding_);
+            break;
+    }
+    pending_.assign(
+        combined.begin() + static_cast<std::ptrdiff_t>(usable),
+        combined.end());
+    return decoded;
+}
+
+std::wstring StreamingTextDecoder::Flush() {
+    if (pending_.empty()) return {};
+    std::wstring decoded = DecodeTextBytes(pending_, encoding_);
+    pending_.clear();
+    return decoded;
+}
+
 }  // namespace zb

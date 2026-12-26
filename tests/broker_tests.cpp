@@ -64,6 +64,7 @@ void TestProtocolRoundTrip() {
     expected.stdoutText = L"hello";
     expected.stderrText = L"warn";
     expected.taskId = 99;
+    expected.taskData = L"[{\"id\":99}]";
     std::vector<std::uint8_t> replyFrame;
     CHECK(EncodeReply(Command::RunProcess, expected, &replyFrame, &error));
     Reply actual;
@@ -81,6 +82,7 @@ void TestProtocolRoundTrip() {
     CHECK(actual.stdoutText == expected.stdoutText);
     CHECK(actual.stderrText == expected.stderrText);
     CHECK(actual.taskId == expected.taskId);
+    CHECK(actual.taskData == expected.taskData);
 }
 
 void TestProtocolRejectsMalformedFrames() {
@@ -240,6 +242,38 @@ void TestCommandLineParser() {
                             &error));
     CHECK(!ParseCommandLine({L"terminate-task", L"--id=abc"}, &parsed,
                             &error));
+    CHECK(ParseCommandLine({L"tasks", L"list"}, &parsed, &error));
+    CHECK(parsed.action == Action::Tasks &&
+          parsed.taskOperation == L"list");
+    CHECK(ParseCommandLine(
+        {L"tasks", L"status", L"--id=77"}, &parsed, &error));
+    CHECK(parsed.taskOperation == L"status" && parsed.taskId == 77);
+    CHECK(ParseCommandLine(
+        {L"tasks", L"wait", L"--id=77", L"--timeout-ms=2500"},
+        &parsed, &error));
+    CHECK(parsed.taskOperation == L"wait" &&
+          parsed.taskTimeoutMs == 2500);
+    CHECK(ParseCommandLine(
+        {L"tasks", L"terminate", L"--id=77", L"--tree",
+         L"--reason", L"维护"},
+        &parsed, &error));
+    CHECK(parsed.taskOperation == L"terminate" && parsed.taskTree &&
+          parsed.taskReason == L"维护");
+    CHECK(ParseCommandLine(
+        {L"tasks", L"suspend", L"--id=77"}, &parsed, &error));
+    CHECK(parsed.taskOperation == L"suspend");
+    CHECK(ParseCommandLine(
+        {L"tasks", L"resume", L"--id=77", L"--tree"}, &parsed, &error));
+    CHECK(parsed.taskOperation == L"resume" && parsed.taskTree);
+    CHECK(!ParseCommandLine({L"tasks"}, &parsed, &error));
+    CHECK(!ParseCommandLine({L"tasks", L"wait"}, &parsed, &error));
+    CHECK(!ParseCommandLine(
+        {L"tasks", L"wait", L"--id=1", L"--timeout-ms=abc"}, &parsed,
+        &error));
+    CHECK(ParseCommandLine({L"shutdown-instance"}, &parsed, &error));
+    CHECK(parsed.action == Action::Shutdown);
+    CHECK(ParseCommandLine({L"restart"}, &parsed, &error));
+    CHECK(parsed.action == Action::Restart);
 
     CHECK(ParseCommandLine(
         {L"run", L"--", L"cmd.exe /d /c echo hello world"}, &parsed, &error));
@@ -406,6 +440,32 @@ void TestTextUtilities() {
           zb::TextEncoding::Utf16LE}) {
         CHECK(zb::DecodeTextBytes(zb::EncodeText(sample, testEncoding),
                                   testEncoding) == sample);
+    }
+    {
+        const std::wstring unicode = L"中文😀结束";
+        for (const zb::TextEncoding decoderEncoding :
+             {zb::TextEncoding::Utf8, zb::TextEncoding::Gbk,
+              zb::TextEncoding::Utf16LE}) {
+            const std::wstring expected =
+                decoderEncoding == zb::TextEncoding::Gbk
+                    ? L"中文结束"
+                    : unicode;
+            const std::vector<std::uint8_t> bytes =
+                zb::EncodeText(expected, decoderEncoding);
+            zb::StreamingTextDecoder decoder(decoderEncoding);
+            std::wstring rebuilt;
+            for (const std::uint8_t byte : bytes) {
+                rebuilt += decoder.Decode(&byte, 1);
+            }
+            rebuilt += decoder.Flush();
+            CHECK(rebuilt == expected);
+        }
+        zb::StreamingTextDecoder decoder(zb::TextEncoding::Utf8);
+        const std::vector<std::uint8_t> first = {0xE4, 0xB8};
+        const std::vector<std::uint8_t> second = {0xAD};
+        CHECK(decoder.Decode(first).empty());
+        CHECK(decoder.Decode(second) == L"中");
+        CHECK(decoder.Flush().empty());
     }
 
     PSECURITY_DESCRIPTOR descriptor = nullptr;
@@ -836,6 +896,28 @@ void TestServiceIntegration() {
         CHECK(reply.privilege == L"admin");
         CHECK(reply.pid && *reply.pid != 0);
         CHECK(reply.exitCode && *reply.exitCode == 0);
+        if (reply.taskId) {
+            Reply statusReply;
+            std::wstring statusError;
+            CHECK(GetTaskStatusViaBroker(*reply.taskId, &statusReply,
+                                         &statusError));
+            CHECK(statusReply.ok);
+            CHECK(statusReply.taskId &&
+                  *statusReply.taskId == *reply.taskId);
+            CHECK(statusReply.exitCode && *statusReply.exitCode == 0);
+            Reply waitedReply;
+            std::wstring waitedError;
+            CHECK(WaitTaskViaBroker(*reply.taskId, 2000, &waitedReply,
+                                    &waitedError));
+            CHECK(waitedReply.ok && waitedReply.code == L"OK");
+            Reply listReply;
+            std::wstring listError;
+            CHECK(ListTasksViaBroker(&listReply, &listError));
+            CHECK(listReply.ok);
+            CHECK(listReply.taskData.find(
+                      L"\"id\":" + std::to_wstring(*reply.taskId)) !=
+                  std::wstring::npos);
+        }
 
         reply = {};
         CHECK(RunProcessViaBroker(L"cmd.exe /d /c exit 7", &reply, &error));
@@ -1208,6 +1290,15 @@ void TestServiceIntegration() {
                   *terminateReply.taskId == trackedTask);
             CHECK(terminateReply.message.find(L"测试终止原因") !=
                   std::wstring::npos);
+            Reply waitedReply;
+            std::wstring waitedError;
+            CHECK(WaitTaskViaBroker(trackedTask, 5000, &waitedReply,
+                                    &waitedError));
+            CHECK(waitedReply.taskId &&
+                  *waitedReply.taskId == trackedTask);
+            CHECK(!waitedReply.ok);
+            CHECK(waitedReply.code == L"PROCESS_EXIT_NONZERO");
+            CHECK(waitedReply.exitCode && *waitedReply.exitCode == 1);
         }
         longRunner.join();
         CHECK(!longReply.ok);
@@ -1221,6 +1312,18 @@ void TestServiceIntegration() {
                 &missingReply, &missingError));
             CHECK(!missingReply.ok);
             CHECK(missingReply.code == L"TASK_NOT_FOUND");
+            Reply missingStatus;
+            std::wstring missingStatusError;
+            CHECK(GetTaskStatusViaBroker(
+                std::numeric_limits<std::uint64_t>::max() - 1,
+                &missingStatus, &missingStatusError));
+            CHECK(missingStatus.code == L"TASK_NOT_FOUND");
+            Reply missingWait;
+            std::wstring missingWaitError;
+            CHECK(WaitTaskViaBroker(
+                std::numeric_limits<std::uint64_t>::max() - 1, 100,
+                &missingWait, &missingWaitError));
+            CHECK(missingWait.code == L"TASK_NOT_FOUND");
         }
 
         const auto snapshot = service.Audit().Snapshot();
@@ -1253,7 +1356,10 @@ void TestServiceIntegration() {
         CHECK(reply.ok);
         CHECK(GetTickCount64() - before < 2000);
 
-        service.RequestStop();
+        Reply shutdownReply;
+        std::wstring shutdownError;
+        CHECK(ShutdownServiceViaBroker(&shutdownReply, &shutdownError));
+        CHECK(shutdownReply.ok && shutdownReply.code == L"OK");
         const ULONGLONG stopStarted = GetTickCount64();
         CHECK(service.WaitForStop(3000));
         CHECK(GetTickCount64() - stopStarted < 3000);

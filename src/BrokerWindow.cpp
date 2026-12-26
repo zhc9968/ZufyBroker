@@ -1246,6 +1246,8 @@ private:
             TextEncoding::Utf8, TextEncoding::Gbk, TextEncoding::Oem,
             TextEncoding::Ansi, TextEncoding::Utf16LE};
         state->encoding = kEncodings[encodingIndex];
+        stdoutDecoder_.Reset(state->encoding);
+        stderrDecoder_.Reset(state->encoding);
         state->session = std::make_shared<BrokerInteractiveSession>();
         runState_ = state;
         runBusy_ = true;
@@ -1623,10 +1625,23 @@ private:
         }
         if (!pending.empty()) {
             for (const auto& chunk : pending) {
-                terminalBuffer_.Feed(
-                    DecodeTextBytes(chunk.bytes, state.encoding));
+                const std::wstring text =
+                    chunk.stderrStream
+                        ? stderrDecoder_.Decode(chunk.bytes)
+                        : stdoutDecoder_.Decode(chunk.bytes);
+                if (!text.empty()) terminalBuffer_.Feed(text);
             }
             terminalRenderDirty_ = true;
+        }
+        if (!moreQueued && state.session &&
+            !state.session->IsActive()) {
+            const std::wstring stdoutTail = stdoutDecoder_.Flush();
+            const std::wstring stderrTail = stderrDecoder_.Flush();
+            if (!stdoutTail.empty()) terminalBuffer_.Feed(stdoutTail);
+            if (!stderrTail.empty()) terminalBuffer_.Feed(stderrTail);
+            if (!stdoutTail.empty() || !stderrTail.empty()) {
+                terminalRenderDirty_ = true;
+            }
         }
         if (!terminalRenderDirty_) return !moreQueued;
         const ULONGLONG now = GetTickCount64();
@@ -1682,7 +1697,7 @@ private:
         title->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD);
         introColumn->AddChild(title);
         auto description = std::make_shared<Label>(
-            L"列出 Broker 启动且仍在运行的任务。挂起与恢复使用 ntdll 的 "
+            L"列出运行中、已挂起和最近完成的任务。挂起与恢复使用 ntdll 的 "
             L"NtSuspendProcess / NtResumeProcess；树操作会覆盖当前快照中的全部后代进程。");
         description->SetFontSize(13.0f);
         description->SetTextOverflow(Label::TextOverflow::Wrap);
@@ -1692,7 +1707,7 @@ private:
 
         auto heading = std::make_shared<RowBox>();
         heading->SetSpacing(8.0f);
-        auto headingTitle = std::make_shared<Label>(L"运行中的任务");
+        auto headingTitle = std::make_shared<Label>(L"代理任务");
         headingTitle->SetFontSize(17.0f);
         headingTitle->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD);
         heading->AddChild(headingTitle);
@@ -1710,7 +1725,8 @@ private:
         taskTable_->SetSelectionMode(TableView::SelectionMode::Row);
         taskTable_->SetColumnCount(7);
         taskTable_->SetHorizontalHeaderLabels(
-            {L"任务", L"PID", L"状态", L"权限", L"命令", L"调用者", L"开始时间"});
+            {L"任务", L"PID", L"状态", L"权限", L"命令", L"调用者",
+             L"开始 / 结束"});
         taskTable_->SetColumnWidth(0, 62.0f);
         taskTable_->SetColumnWidth(1, 82.0f);
         taskTable_->SetColumnWidth(2, 92.0f);
@@ -1722,7 +1738,9 @@ private:
         taskTable_->SelectionChanged.connect([this](int row, int) {
             if (taskSnapshot_ && row >= 0 &&
                 row < static_cast<int>(taskSnapshot_->size())) {
-                selectedTaskId_ = (*taskSnapshot_)[static_cast<std::size_t>(row)].id;
+                selectedTaskId_ =
+                    (*taskSnapshot_)[static_cast<std::size_t>(row)]
+                        .info.id;
             } else {
                 selectedTaskId_ = 0;
             }
@@ -1754,6 +1772,12 @@ private:
                   Argb(255, 143, 28, 18));
         addAction(L"挂起", 82.0f, [this] { TaskAction(1); });
         addAction(L"恢复", 82.0f, [this] { TaskAction(2); });
+        taskShowCompleted_ = std::make_shared<ToggleSwitch>(true);
+        taskShowCompleted_->SetSize(158.0f, 28.0f);
+        taskShowCompleted_->SetLabel(L"显示已完成");
+        taskShowCompleted_->Toggled.connect(
+            [this](bool) { RefreshTasks(); });
+        actions->AddChild(taskShowCompleted_);
         auto refresh = std::make_shared<Button>(L"刷新");
         refresh->SetWidth(82.0f);
         refresh->SetHeight(34.0f);
@@ -1773,9 +1797,17 @@ private:
 
     void RefreshTasks() {
         if (!taskTable_) return;
-        const auto tasks = service_.ListTasks();
+        std::vector<TaskSnapshot> tasks = service_.ListTaskSnapshots();
+        if (!taskShowCompleted_ || !taskShowCompleted_->IsOn()) {
+            tasks.erase(
+                std::remove_if(tasks.begin(), tasks.end(),
+                               [](const TaskSnapshot& task) {
+                                   return task.completed;
+                               }),
+                tasks.end());
+        }
         taskSnapshot_ =
-            std::make_shared<const std::vector<TaskInfo>>(tasks);
+            std::make_shared<const std::vector<TaskSnapshot>>(tasks);
         taskTable_->SetCellLabelProvider(
             static_cast<int>(taskSnapshot_->size()), 7,
             [snapshot = taskSnapshot_](int row, int column, Label& label) {
@@ -1783,14 +1815,23 @@ private:
                     row >= static_cast<int>(snapshot->size())) {
                     return;
                 }
-                const TaskInfo& task =
+                const TaskSnapshot& snapshotTask =
                     (*snapshot)[static_cast<std::size_t>(row)];
+                const TaskInfo& task = snapshotTask.info;
                 label.SetTextOverflow(Label::TextOverflow::Ellipsis);
                 label.SetToolTip(L"");
                 switch (column) {
                     case 0: label.SetTextFast(L"#" + std::to_wstring(task.id)); break;
                     case 1: label.SetTextFast(std::to_wstring(task.pid)); break;
-                    case 2: label.SetTextFast(task.suspended ? L"已挂起" : L"运行中"); break;
+                    case 2:
+                        label.SetTextFast(
+                            snapshotTask.completed
+                                ? (snapshotTask.success ? L"已完成"
+                                                        : L"失败")
+                                : (snapshotTask.suspended ? L"已挂起"
+                                                          : L"运行中"));
+                        label.SetToolTip(snapshotTask.message);
+                        break;
                     case 3: label.SetTextFast(task.privilege); break;
                     case 4:
                         label.SetTextFast(SanitizeOneLine(task.command));
@@ -1801,8 +1842,15 @@ private:
                         label.SetToolTip(task.callerImage);
                         break;
                     case 6:
-                        label.SetTextFast(task.startedAt);
-                        label.SetToolTip(task.startedAt);
+                        label.SetTextFast(
+                            snapshotTask.completed
+                                ? snapshotTask.finishedAt
+                                : task.startedAt);
+                        label.SetToolTip(
+                            L"start=" + task.startedAt +
+                            (snapshotTask.completed
+                                 ? L" finish=" + snapshotTask.finishedAt
+                                 : L""));
                         break;
                     default: break;
                 }
@@ -1810,7 +1858,8 @@ private:
         if (selectedTaskId_ != 0) {
             int row = -1;
             for (int i = 0; i < static_cast<int>(tasks.size()); ++i) {
-                if (tasks[static_cast<std::size_t>(i)].id == selectedTaskId_) {
+                if (tasks[static_cast<std::size_t>(i)].info.id ==
+                    selectedTaskId_) {
                     row = i;
                     break;
                 }
@@ -1822,9 +1871,15 @@ private:
             }
         }
         if (taskSummaryLabel_) {
+            std::size_t active = 0;
+            std::size_t completed = 0;
+            for (const auto& task : tasks) {
+                if (task.completed) ++completed;
+                else ++active;
+            }
             taskSummaryLabel_->SetText(
-                L"运行中 " + std::to_wstring(tasks.size()) +
-                L" 个 · 每 400ms 刷新");
+                L"活动 " + std::to_wstring(active) + L" · 已完成 " +
+                std::to_wstring(completed) + L" · 每 400ms 刷新");
         }
     }
 
@@ -1840,6 +1895,20 @@ private:
         if (selectedTaskId_ == 0) {
             SetTaskStatus(L"请先在任务表中选择一行", false);
             return;
+        }
+        if (taskSnapshot_) {
+            for (const auto& snapshot : *taskSnapshot_) {
+                if (snapshot.info.id != selectedTaskId_) continue;
+                if (snapshot.completed) {
+                    SetTaskStatus(
+                        L"任务 #" + std::to_wstring(selectedTaskId_) +
+                            L" 已经结束：" + snapshot.code +
+                            L"｜" + snapshot.message,
+                        snapshot.success);
+                    return;
+                }
+                break;
+            }
         }
         const bool tree = taskTree_ && taskTree_->IsOn();
         std::wstring terminationReason;
@@ -1865,9 +1934,9 @@ private:
                     L"#" + std::to_wstring(selectedTaskId_);
                 if (taskSnapshot_) {
                     for (const auto& task : *taskSnapshot_) {
-                        if (task.id == selectedTaskId_) {
+                        if (task.info.id == selectedTaskId_) {
                             target += L" PID " +
-                                      std::to_wstring(task.pid);
+                                      std::to_wstring(task.info.pid);
                             break;
                         }
                     }
@@ -2419,6 +2488,8 @@ private:
     std::shared_ptr<TerminalEdit> runIoOutput_;
     std::shared_ptr<Label> runIoStatusLabel_;
     TerminalBuffer terminalBuffer_;
+    StreamingTextDecoder stdoutDecoder_;
+    StreamingTextDecoder stderrDecoder_;
     bool terminalRenderDirty_ = false;
     ULONGLONG lastTranscriptRefreshTick_ = 0;
     std::shared_ptr<RunUiState> runState_;
@@ -2431,7 +2502,8 @@ private:
     std::shared_ptr<Label> taskSummaryLabel_;
     std::shared_ptr<Label> taskStatusLabel_;
     std::shared_ptr<ToggleSwitch> taskTree_;
-    std::shared_ptr<const std::vector<TaskInfo>> taskSnapshot_;
+    std::shared_ptr<ToggleSwitch> taskShowCompleted_;
+    std::shared_ptr<const std::vector<TaskSnapshot>> taskSnapshot_;
     std::uint64_t selectedTaskId_ = 0;
     std::shared_ptr<ToggleSwitch> policyAllowAdmin_;
     std::shared_ptr<ToggleSwitch> policyAllowTi_;

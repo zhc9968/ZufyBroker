@@ -18,6 +18,9 @@ enum class Action {
     Ensure,
     Kill,
     TerminateTask,
+    Tasks,
+    Shutdown,
+    Restart,
     Run,
 };
 
@@ -27,6 +30,8 @@ struct ParsedCommand {
     std::uint64_t taskId = 0;
     bool taskTree = false;
     std::wstring taskReason;
+    std::wstring taskOperation;
+    std::uint64_t taskTimeoutMs = 0;
     std::wstring processCommandLine;
     PrivilegeLevel privilege = PrivilegeLevel::Admin;
     std::wstring instanceId;

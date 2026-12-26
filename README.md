@@ -54,7 +54,7 @@ Copy-Item .\tmp_fast\no-kill-时间戳\ZBroker.exe .\standby\ZBroker.exe
   `kill`、`run` 作为客户端。旧的 `--client <命令>` 形式继续接受。
 - **协议白名单**：消息使用固定枚举，包含 `Ping`、`KillProcess`、`RunProcess`、
   `TerminateTask` 和交互 Session 帧，使用带魔数、版本、精确长度和 64 KiB
-  上限的 protocol 7 帧；
+  上限的 protocol 8 帧；
   响应包含权限、任务 ID
   和可选的有界 stdout/stderr。
 - **四档权限层**：`admin`（旧调用默认）、`trustedinstaller`、`standard`、
@@ -82,10 +82,12 @@ Copy-Item .\tmp_fast\no-kill-时间戳\ZBroker.exe .\standby\ZBroker.exe
 - **持久安全策略**：每个实例独立的 HKLM 策略控制四档权限、run/TI/kill 确认、
   stdout/stderr 捕获、自然窗口类、真实控制台、NT 挂起/恢复及调用者父进程黑/白名单。
   安全设置页的开关、名单模式和名单内容变更后实时写回并立即生效。
-- **任务管理页**：实时列出运行中任务，可选择单进程或子进程树进行终止、挂起、
-  恢复。新增 `terminate-task --id=<任务ID> [--tree] [--reason=<原因>]` 协议/CLI
-  入口，调用者会收到带任务 ID、根 PID 与原因的结果；挂起/恢复调用 ntdll 的
-  `NtSuspendProcess` / `NtResumeProcess`。
+- **任务客户端与页面**：`tasks list|status|wait|terminate|suspend|resume`
+  提供完整的任务 ID 管理，`wait` 阻塞等待最终退出码；服务保留最近 500 条完成
+  记录。UI 任务页同时显示活动与最近完成任务，可切换是否显示历史。挂起/恢复调用
+  ntdll 的 `NtSuspendProcess` / `NtResumeProcess`。
+- **实例控制**：`shutdown-instance` 通过已认证协议优雅停止当前实例，
+  `restart-instance` 在旧实例完全退出后重新 `ensure` 同一实例。
 - **长连接 STDIO 会话**：`run --interactive` 保持客户端进程存活，原始字节经
   Base64 帧双向中转 stdin/stdout/stderr；敏感参数只在 stdin 传输，不进入
   命令行与审计。UI 右栏是单一可编辑终端：输出与当前一行命令在同一输入流，
@@ -94,6 +96,8 @@ Copy-Item .\tmp_fast\no-kill-时间戳\ZBroker.exe .\standby\ZBroker.exe
   `exitCode/taskId/pid` 回复，同时写入 `RunInteractive` 审计并由应用执行记录显示。
   若会话先被 `REDIRECTED` 到真实控制台，原调用者先收到重定向结果，后续退出由
   `RunInteractive` 审计的任务 ID/退出码驱动应用执行记录补报 `WINDOW_CONSOLE_DONE`。
+  输出按 stdio 流使用增量解码器，UTF-8/GBK/OEM/ANSI/UTF-16 多字节字符跨越
+  网络分块时不会拆坏。
 - **真实控制台任务**：API/CLI 独立支持 `--console=create`（新分配控制台）、
   `--console=attach:<PID>`（把 stdin/stdout/stderr 重定向到已有控制台）与
   `--console=create-attach`（分配新控制台并重定向）。标准/访客/TI 档通过
@@ -137,8 +141,8 @@ powershell -ExecutionPolicy Bypass -File tools\run_tests.ps1
 
 ## 版本与升级
 
-当前版本为 2.5.0，默认实例使用 `ZBroker.Service.v7` 管道和 protocol 7。
-`--instance=standby` 使用 `ZBroker.Service.standby.v7`、独立单例、独立令牌
+当前版本为 2.6.0，默认实例使用 `ZBroker.Service.v8` 管道和 protocol 8。
+`--instance=standby` 使用 `ZBroker.Service.standby.v8`、独立单例、独立令牌
 和独立审计目录。
 它与 2.0.x 及更早版本的管道协议不兼容。升级前先从旧托盘菜单退出旧服务；
 不要同时保留两个版本的托盘服务。

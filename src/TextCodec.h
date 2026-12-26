@@ -30,4 +30,18 @@ std::wstring DecodeTextBytes(const std::vector<std::uint8_t>& bytes,
 std::vector<std::uint8_t> EncodeText(const std::wstring& text,
                                      TextEncoding encoding);
 
+class StreamingTextDecoder {
+public:
+    explicit StreamingTextDecoder(TextEncoding encoding = TextEncoding::Auto);
+
+    void Reset(TextEncoding encoding);
+    std::wstring Decode(const std::uint8_t* data, std::size_t size);
+    std::wstring Decode(const std::vector<std::uint8_t>& bytes);
+    std::wstring Flush();
+
+private:
+    TextEncoding encoding_ = TextEncoding::Auto;
+    std::vector<std::uint8_t> pending_;
+};
+
 }  // namespace zb

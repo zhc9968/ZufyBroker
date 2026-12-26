@@ -18,8 +18,8 @@ ZBroker.exe
 
 | 资源 | 默认实例 | standby 实例 |
 | --- | --- | --- |
-| 管道 | `\\.\pipe\ZBroker.Service.v7` | `\\.\pipe\ZBroker.Service.standby.v7` |
-| 单例 | `Local\ZBroker.Service.Singleton.v7` | `Local\ZBroker.Service.Singleton.standby.v7` |
+| 管道 | `\\.\pipe\ZBroker.Service.v8` | `\\.\pipe\ZBroker.Service.standby.v8` |
+| 单例 | `Local\ZBroker.Service.Singleton.v8` | `Local\ZBroker.Service.Singleton.standby.v8` |
 | 令牌 | `HKCU\Software\ZBroker\Token` | `HKCU\Software\ZBroker\Instances\standby\Token` |
 | 审计 | `%LOCALAPPDATA%\ZBroker\broker-audit.log` | `%LOCALAPPDATA%\ZBroker\instances\standby\broker-audit.log` |
 
@@ -72,7 +72,7 @@ Copy-Item .\tmp_fast\no-kill-时间戳\ZBroker.exe .\standby\ZBroker.exe
 .\ZBroker.exe status
 ```
 
-验证管道、protocol 7、客户端同路径认证和共享令牌。`pid` 字段是管理员服务
+验证管道、protocol 8、客户端同路径认证和共享令牌。`pid` 字段是管理员服务
 进程 ID，不是调用方 PID。
 
 ### `kill`
@@ -93,13 +93,27 @@ PID 必须是无符号十进制整数且非零。Broker 拒绝 PID 0、PID 4 和
 
 若 5 秒内仍在退出，返回成功，但消息为“已请求结束…（仍在退出）”。
 
-### `terminate-task`
+### `tasks` 与 `terminate-task`
 
 ```powershell
+.\ZBroker.exe tasks list
+.\ZBroker.exe tasks status --id=42
+.\ZBroker.exe tasks wait --id=42
+.\ZBroker.exe tasks wait --id=42 --timeout-ms=30000
+.\ZBroker.exe tasks suspend --id=42 --tree
+.\ZBroker.exe tasks resume --id=42 --tree
+.\ZBroker.exe tasks terminate --id=42 --tree --reason="用户要求停止"
 .\ZBroker.exe terminate-task --id=42
 .\ZBroker.exe terminate-task --id=42 --tree --reason="用户要求停止"
 .\ZBroker.exe kill-task --task-id 42 --reason "任务无响应"
 ```
+
+`tasks list` 输出活动任务和最近完成任务（最多保留 500 条）的 JSON 数组。
+`tasks status` 查询任务当前状态或历史最终结果。`tasks wait` 阻塞到指定任务
+完成，省略 `--timeout-ms` 或设置 0 表示一直等待；完成后返回 PID、退出码、
+`taskId`、`code` 与结果消息，超时返回 `TASK_WAIT_TIMEOUT`。
+`suspend`/`resume` 调用 `NtSuspendProcess`/`NtResumeProcess`，`--tree` 覆盖
+当前快照中的全部后代进程。
 
 按 Broker 任务 ID 终止仍在运行的任务，不需要调用方猜测 PID。`--tree` 会终止
 任务管理页统计到的全部后代进程；省略时只终止任务根进程。`--reason` 可写入
@@ -247,6 +261,17 @@ $env:APP_SECRET | .\ZBroker.exe run --interactive --as=standard `
 .\ZBroker.exe version
 ```
 
+### 实例停止与重启
+
+```powershell
+.\ZBroker.exe shutdown-instance
+.\ZBroker.exe restart-instance
+```
+
+`shutdown-instance` 通过已认证协议停止当前实例，响应先返回再触发服务停止；
+若 `ConfirmKill=1` 会先显示 ZufyUI 确认框。`restart-instance` 先优雅停止，
+等待旧管道退出后调用 `ensure` 重新启动同一实例；普通权限调用可能需要一次 UAC。
+
 ### 旧调用形式
 
 下列形式仍可解析，等价于直接写子命令：
@@ -382,7 +407,7 @@ PID 与审计日志确认状态。
 ### 管理员服务未运行
 
 先运行 `ZBroker.exe ensure`。若已有旧版托盘服务，请先从旧托盘退出；
-2.5.0 使用独立管道与 protocol 7，并会轮换当前实例自己的 HKCU 令牌。
+2.6.0 使用独立管道与 protocol 8，并会轮换当前实例自己的 HKCU 令牌。
 
 ### 认证失败 / 客户端未获授权
 

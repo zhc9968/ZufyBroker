@@ -36,6 +36,17 @@ struct TaskInfo {
     bool uiOrigin = false;
 };
 
+struct TaskSnapshot {
+    TaskInfo info;
+    bool completed = false;
+    bool suspended = false;
+    bool success = false;
+    std::uint32_t exitCode = 0;
+    std::wstring finishedAt;
+    std::wstring code;
+    std::wstring message;
+};
+
 class BrokerService {
 public:
     explicit BrokerService(std::wstring auditPath = {});
@@ -55,6 +66,9 @@ public:
 
     void SetConfirmationHandler(ConfirmationHandler handler);
     std::vector<TaskInfo> ListTasks() const;
+    std::vector<TaskSnapshot> ListTaskSnapshots() const;
+    bool GetTaskSnapshot(std::uint64_t taskId, TaskSnapshot* snapshot,
+                         std::wstring* error = nullptr) const;
     bool TerminateTask(std::uint64_t taskId, bool includeTree,
                        std::wstring* error = nullptr,
                        const std::wstring& reason = {});

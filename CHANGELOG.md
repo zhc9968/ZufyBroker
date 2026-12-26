@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.6.0
+
+- 协议升为 8，新增 `ListTasks`、`GetTaskStatus`、`WaitTask`、
+  `SuspendTask`、`ResumeTask`、`ShutdownService`。Reply 增加任务 JSON 数据字段，
+  修复超大 64 位任务 ID 解码溢出判断。
+- 服务维护活动任务与最近 500 条完成记录，并通过条件变量通知等待者；
+  `WaitTask --id` 默认无限阻塞直到退出，支持毫秒超时与非阻塞状态查询。
+- CLI 新增 `tasks list|status|wait|terminate|suspend|resume`、
+  `shutdown-instance`、`restart-instance`；`help` 扩展为按基础命令、任务管理、
+  run 选项、隔离实例、策略与常见结果分组的详细说明。
+- UI 任务管理页显示活动、已挂起和最近完成任务，可切换“显示已完成”，并展示
+  开始/结束时间、最终结果与退出码。
+- 新增 `StreamingTextDecoder`：按 stdout/stderr 分别保留 UTF-8、GBK、OEM、
+  ANSI、UTF-16LE 的跨 chunk 尾字节，修复多字节字符被网络分块拆开时的乱码。
+
 ## 2.5.0
 
 - 修复 `dir /s` 等短时间洪峰仍卡死 UI：交互输出队列改为 4 MiB 有界队列，

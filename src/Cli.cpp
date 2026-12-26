@@ -286,6 +286,119 @@ bool ParseCommandLine(const std::vector<std::wstring>& arguments,
         }
         return true;
     }
+    if (EqualsIgnoreCase(verb, L"tasks") ||
+        EqualsIgnoreCase(verb, L"task")) {
+        if (tokens.size() < 2) {
+            if (error) {
+                *error =
+                    L"用法：ZBroker.exe tasks "
+                    L"list|status|wait|terminate|suspend|resume ...";
+            }
+            return false;
+        }
+        parsed->action = Action::Tasks;
+        std::wstring operation = tokens[1];
+        for (wchar_t& ch : operation) {
+            if (ch >= L'A' && ch <= L'Z') {
+                ch = static_cast<wchar_t>(ch - L'A' + L'a');
+            }
+        }
+        if (operation == L"ls") operation = L"list";
+        if (operation == L"kill") operation = L"terminate";
+        parsed->taskOperation = operation;
+        if (operation == L"list") {
+            if (tokens.size() != 2) {
+                if (error) *error = L"tasks list 不接受额外参数";
+                return false;
+            }
+            return true;
+        }
+        if (operation != L"status" && operation != L"wait" &&
+            operation != L"terminate" && operation != L"suspend" &&
+            operation != L"resume") {
+            if (error) *error = L"未知任务操作：" + tokens[1];
+            return false;
+        }
+        for (std::size_t i = 2; i < tokens.size(); ++i) {
+            const std::wstring& token = tokens[i];
+            std::wstring idText;
+            if (EqualsIgnoreCase(token, L"--tree")) {
+                parsed->taskTree = true;
+                continue;
+            }
+            if (StartsWithIgnoreCase(token, L"--id=")) {
+                idText = token.substr(5);
+            } else if (EqualsIgnoreCase(token, L"--id")) {
+                if (i + 1 >= tokens.size()) {
+                    if (error) *error = L"--id 后缺少任务 ID";
+                    return false;
+                }
+                idText = tokens[++i];
+            } else if (StartsWithIgnoreCase(token, L"--reason=")) {
+                parsed->taskReason = token.substr(9);
+                continue;
+            } else if (EqualsIgnoreCase(token, L"--reason")) {
+                if (i + 1 >= tokens.size()) {
+                    if (error) *error = L"--reason 后缺少原因";
+                    return false;
+                }
+                parsed->taskReason = tokens[++i];
+                continue;
+            } else if (StartsWithIgnoreCase(token, L"--timeout-ms=")) {
+                const std::wstring value = token.substr(13);
+                if (value == L"0") {
+                    parsed->taskTimeoutMs = 0;
+                } else if (!ParseTaskId(value, &parsed->taskTimeoutMs)) {
+                    if (error) *error = L"无效等待超时：" + value;
+                    return false;
+                }
+                continue;
+            } else if (EqualsIgnoreCase(token, L"--timeout-ms")) {
+                if (i + 1 >= tokens.size()) {
+                    if (error) *error = L"--timeout-ms 后缺少毫秒数";
+                    return false;
+                }
+                const std::wstring value = tokens[++i];
+                if (value == L"0") {
+                    parsed->taskTimeoutMs = 0;
+                } else if (!ParseTaskId(value, &parsed->taskTimeoutMs)) {
+                    if (error) *error = L"无效等待超时：" + value;
+                    return false;
+                }
+                continue;
+            } else {
+                if (error) *error = L"未知的 tasks 选项：" + token;
+                return false;
+            }
+            if (!ParseTaskId(idText, &parsed->taskId)) {
+                if (error) *error = L"无效的任务 ID：" + idText;
+                return false;
+            }
+        }
+        if (parsed->taskId == 0) {
+            if (error) *error = L"tasks " + operation + L" 需要 --id=<任务ID>";
+            return false;
+        }
+        return true;
+    }
+    if (EqualsIgnoreCase(verb, L"shutdown-instance") ||
+        EqualsIgnoreCase(verb, L"shutdown")) {
+        if (tokens.size() != 1) {
+            if (error) *error = L"shutdown-instance 不接受额外参数";
+            return false;
+        }
+        parsed->action = Action::Shutdown;
+        return true;
+    }
+    if (EqualsIgnoreCase(verb, L"restart-instance") ||
+        EqualsIgnoreCase(verb, L"restart")) {
+        if (tokens.size() != 1) {
+            if (error) *error = L"restart-instance 不接受额外参数";
+            return false;
+        }
+        parsed->action = Action::Restart;
+        return true;
+    }
     if (EqualsIgnoreCase(verb, L"run")) {
         parsed->action = Action::Run;
         std::size_t first = 1;
@@ -405,47 +518,82 @@ bool ParseCommandLine(const std::vector<std::wstring>& arguments,
 
 std::wstring UsageText() {
     return
-        L"ZBroker 2.4 - 交互 STDIO、策略与任务管理\n"
+        L"ZBroker - 单 EXE 管理员服务、权限分层、任务管理与交互 STDIO\n"
         L"\n"
-        L"用法：\n"
-        L"  ZBroker.exe                       启动管理员服务与托盘界面\n"
-        L"  ZBroker.exe ensure                确保服务运行（必要时请求一次 UAC）\n"
-        L"  ZBroker.exe ping                  检查服务、协议与认证\n"
-        L"  ZBroker.exe kill --pid=<PID>      结束指定进程并等待退出\n"
+        L"一、基础命令\n"
+        L"  ZBroker.exe                              启动服务与托盘界面\n"
+        L"  ZBroker.exe ensure                       确保服务运行（必要时 UAC）\n"
+        L"  ZBroker.exe ping | status                检查服务、协议和认证\n"
+        L"  ZBroker.exe version                      显示版本与协议版本\n"
+        L"  ZBroker.exe help | /help | /? | -help | /h | -h | --help\n"
+        L"  ZBroker.exe shutdown-instance            停止当前实例\n"
+        L"  ZBroker.exe restart-instance             停止后重新确保实例运行\n"
+        L"\n"
+        L"二、任务管理\n"
+        L"  ZBroker.exe tasks list\n"
+        L"      输出活动与最近完成任务的 JSON 数组（含 taskId、PID、状态、\n"
+        L"      权限、命令、开始/结束时间、退出码和结果）。\n"
+        L"  ZBroker.exe tasks status --id=<任务ID>\n"
+        L"      查询任务当前状态；活动任务返回 TASK_RUNNING/TASK_SUSPENDED，\n"
+        L"      已完成任务返回最终 code/exitCode。\n"
+        L"  ZBroker.exe tasks wait --id=<任务ID> [--timeout-ms=<毫秒>]\n"
+        L"      阻塞直到任务完成；--timeout-ms=0 或省略表示一直等待。超时返回\n"
+        L"      TASK_WAIT_TIMEOUT，任务不存在返回 TASK_NOT_FOUND。\n"
+        L"  ZBroker.exe tasks terminate --id=<任务ID> [--tree] [--reason=<原因>]\n"
         L"  ZBroker.exe terminate-task --id=<任务ID> [--tree] [--reason=<原因>]\n"
-        L"                                    按任务 ID 结束任务（可选任务树）\n"
-        L"  ZBroker.exe run [--as=<级别>] -- <命令行>\n"
-        L"    [--capture] [--window=auto|hidden] 以指定权限层启动子进程\n"
-        L"  ZBroker.exe help | /help | /? | -help | /h | -h\n"
-        L"  ZBroker.exe version               显示帮助或版本\n"
-        L"  全局选项：--instance=<id>         使用隔离的备用实例（独立管道/令牌/审计）\n"
+        L"      按任务 ID 终止根进程；--tree 同时终止快照中的全部后代进程。\n"
+        L"  ZBroker.exe tasks suspend --id=<任务ID> [--tree]\n"
+        L"  ZBroker.exe tasks resume  --id=<任务ID> [--tree]\n"
+        L"      使用 NtSuspendProcess / NtResumeProcess 挂起或恢复任务。\n"
+        L"  ZBroker.exe kill --pid=<PID>\n"
+        L"      按 PID 结束单个进程并等待退出。\n"
         L"\n"
-        L"run 权限级别（省略时为 admin，保持向后兼容）：\n"
-        L"  admin              提升后的管理员令牌\n"
-        L"  trustedinstaller   TrustedInstaller 组件令牌（第二层）\n"
-        L"  standard           当前用户的标准/非提升令牌\n"
-        L"  guest              受限且低完整性的访客令牌\n"
+        L"三、运行命令\n"
+        L"  ZBroker.exe run [选项] -- <完整命令行>\n"
+        L"  客户端按 Windows 命令行规则引用多个参数，不额外添加 shell；需要\n"
+        L"  cmd 语法时请显式写 cmd.exe /d /c ...。\n"
         L"\n"
-        L"run 单次选项（不写入持久设置）：\n"
-        L"  --capture          显式经 cmd.exe 捕获有界 stdout/stderr\n"
-        L"  --window=hidden    默认：CREATE_NO_WINDOW，控制台程序不显示窗口\n"
-        L"  --window=auto      不强制新控制台；cmd 等按自然启动类显示窗口，GUI 自行决定\n"
-        L"  --console=create   为新进程分配真实 Windows 控制台（CREATE_NEW_CONSOLE）\n"
-        L"  --console=attach:<PID>\n"
-        L"                     把 stdin/stdout/stderr 重定向到 PID 所在控制台\n"
-        L"  --console=create-attach\n"
-        L"                     分配新控制台并把 stdin/stdout/stderr 重定向到它\n"
-        L"  --console          create 的简写；真实控制台受 AllowConsole 持久策略约束\n"
-        L"  --interactive      长连接会话：stdin/stdout/stderr 原始字节实时中转\n"
-        L"  --encoding=<enc>   raw|utf8|gbk|oem|ansi|utf16le|auto（默认 raw）\n"
+        L"  权限层 --as=<级别>（省略为 admin）：\n"
+        L"    admin             当前提升后的管理员主令牌\n"
+        L"    trustedinstaller  受校验的 TrustedInstaller 服务主令牌\n"
+        L"    standard          当前用户 Explorer 的非提升主令牌\n"
+        L"    guest             保留目录遍历能力的 Low 完整性受限主令牌\n"
         L"\n"
-        L"持久安全策略在管理窗口的设置页修改，普通调用参数不能绕过。\n"
-        L"兼容旧调用：ZBroker.exe --client <命令>\n"
-        L"run 最多等待 120 秒；超时会返回仍存活子进程的 PID。\n";
+        L"  单次选项（不改写持久策略）：\n"
+        L"    --capture         经 cmd.exe 捕获有界 stdout/stderr 到响应字段\n"
+        L"    --window=hidden   默认：CREATE_NO_WINDOW\n"
+        L"    --window=auto     自然启动类；不强制新控制台，也不保证 STDIO 绑定\n"
+        L"    --console=create  创建全新真实控制台\n"
+        L"    --console=attach:<PID>\n"
+        L"                      把 STDIO 重定向到 PID 所在已有控制台\n"
+        L"    --console=create-attach\n"
+        L"                      创建真实控制台并把 STDIO 重定向到它\n"
+        L"    --console         create 的简写\n"
+        L"    --interactive     长连接：stdin/stdout/stderr 原始字节实时双向中转\n"
+        L"    --encoding=<enc>  raw|utf8|gbk|oem|ansi|utf16le|auto（默认 raw）\n"
+        L"\n"
+        L"  --console=* 受 AllowConsole 约束；--window=auto 受 AllowWindow 约束。\n"
+        L"  --capture、--window、--interactive 与真实控制台模式互斥。\n"
+        L"  run 默认最多等待 120 秒；超时返回 STILL_RUNNING 和可继续管理的 taskId。\n"
+        L"  run --interactive 返回的 SessionStarted 提供 PID/taskId；重定向到真实\n"
+        L"  控制台返回 REDIRECTED，后续结果可从 tasks wait/status 获取。\n"
+        L"\n"
+        L"四、全局选项与隔离实例\n"
+        L"  --instance=<id>   使用隔离实例；管道、单例、令牌和审计互相独立。\n"
+        L"                    id 仅允许小写字母、数字、-、_，最长 32 字符。\n"
+        L"  --client <命令>   旧调用兼容形式，等价于直接写子命令。\n"
+        L"\n"
+        L"五、策略与结果\n"
+        L"  HKLM 每实例 Policy 由管理窗口“安全设置”实时维护；普通调用参数不能\n"
+        L"  绕过权限层、ConfirmRun/ConfirmTrustedInstaller/ConfirmKill、\n"
+        L"  AllowCapture/AllowWindow/AllowConsole/AllowSuspend 或调用者名单。\n"
+        L"  响应为 JSON；成功退出码为 0，业务失败为 1。常见 code：OK、\n"
+        L"  USER_DENIED、PRIVILEGE_DENIED、TASK_NOT_FOUND、TASK_WAIT_TIMEOUT、\n"
+        L"  PROCESS_EXIT_NONZERO、STILL_RUNNING、REDIRECTED。\n";
 }
 
 std::wstring VersionText() {
-    return L"ZBroker 2.5.0 (protocol 7, backpressured terminal output)";
+    return L"ZBroker 2.6.0 (protocol 8, task client and wait API)";
 }
 
 }  // namespace zb

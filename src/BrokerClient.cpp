@@ -235,6 +235,42 @@ bool TerminateTaskViaBroker(std::uint64_t taskId, bool includeTree,
                         reply, error);
 }
 
+bool ListTasksViaBroker(Reply* reply, std::wstring* error) {
+    return InvokeBroker(Command::ListTasks, {}, reply, error);
+}
+
+bool GetTaskStatusViaBroker(std::uint64_t taskId, Reply* reply,
+                            std::wstring* error) {
+    return InvokeBroker(Command::GetTaskStatus, {std::to_wstring(taskId)},
+                        reply, error);
+}
+
+bool WaitTaskViaBroker(std::uint64_t taskId, std::uint64_t timeoutMs,
+                       Reply* reply, std::wstring* error) {
+    return InvokeBroker(Command::WaitTask,
+                        {std::to_wstring(taskId),
+                         std::to_wstring(timeoutMs)},
+                        reply, error);
+}
+
+bool SuspendTaskViaBroker(std::uint64_t taskId, bool includeTree,
+                          Reply* reply, std::wstring* error) {
+    return InvokeBroker(Command::SuspendTask,
+                        {std::to_wstring(taskId), includeTree ? L"tree" : L""},
+                        reply, error);
+}
+
+bool ResumeTaskViaBroker(std::uint64_t taskId, bool includeTree,
+                         Reply* reply, std::wstring* error) {
+    return InvokeBroker(Command::ResumeTask,
+                        {std::to_wstring(taskId), includeTree ? L"tree" : L""},
+                        reply, error);
+}
+
+bool ShutdownServiceViaBroker(Reply* reply, std::wstring* error) {
+    return InvokeBroker(Command::ShutdownService, {}, reply, error);
+}
+
 bool RunProcessViaBroker(const std::wstring& commandLine, Reply* reply,
                          std::wstring* error) {
     return RunProcessViaBroker(commandLine, PrivilegeLevel::Admin, reply,

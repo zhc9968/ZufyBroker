@@ -15,7 +15,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <climits>
+#include <condition_variable>
+#include <deque>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -536,14 +539,6 @@ public:
 
     std::vector<TaskInfo> ListTasks() const {
         std::lock_guard<std::mutex> lock(tasksMutex_);
-        for (auto iterator = tasks_.begin(); iterator != tasks_.end();) {
-            if (WaitForSingleObject(iterator->second->process, 0) ==
-                WAIT_OBJECT_0) {
-                iterator = tasks_.erase(iterator);
-            } else {
-                ++iterator;
-            }
-        }
         std::vector<TaskInfo> result;
         result.reserve(tasks_.size());
         for (const auto& [id, task] : tasks_) {
@@ -556,6 +551,98 @@ public:
                       return left.id < right.id;
                   });
         return result;
+    }
+
+    std::vector<TaskSnapshot> ListTaskSnapshots() const {
+        std::lock_guard<std::mutex> lock(tasksMutex_);
+        std::vector<TaskSnapshot> result;
+        result.reserve(tasks_.size() + completedTasks_.size());
+        for (const auto& [id, task] : tasks_) {
+            TaskSnapshot snapshot;
+            snapshot.info = task->info;
+            snapshot.info.suspended = task->suspended;
+            snapshot.suspended = task->suspended;
+            snapshot.completed = false;
+            result.push_back(std::move(snapshot));
+        }
+        std::sort(result.begin(), result.end(),
+                  [](const TaskSnapshot& left, const TaskSnapshot& right) {
+                      return left.info.id < right.info.id;
+                  });
+        for (auto iterator = completedOrder_.rbegin();
+             iterator != completedOrder_.rend(); ++iterator) {
+            const auto found = completedTasks_.find(*iterator);
+            if (found != completedTasks_.end()) {
+                result.push_back(found->second);
+            }
+        }
+        return result;
+    }
+
+    bool GetTaskSnapshot(std::uint64_t taskId, TaskSnapshot* snapshot,
+                         std::wstring* error) const {
+        if (!snapshot) return false;
+        std::lock_guard<std::mutex> lock(tasksMutex_);
+        const auto completed = completedTasks_.find(taskId);
+        if (completed != completedTasks_.end()) {
+            *snapshot = completed->second;
+            return true;
+        }
+        const auto active = tasks_.find(taskId);
+        if (active == tasks_.end()) {
+            if (error) *error = L"任务不存在或已经退出";
+            return false;
+        }
+        snapshot->info = active->second->info;
+        snapshot->info.suspended = active->second->suspended;
+        snapshot->suspended = active->second->suspended;
+        snapshot->completed = false;
+        return true;
+    }
+
+    bool WaitTask(std::uint64_t taskId, std::uint64_t timeoutMs,
+                  TaskSnapshot* snapshot, bool* timedOut,
+                  std::wstring* error) const {
+        if (!snapshot) return false;
+        if (timedOut) *timedOut = false;
+        const auto start = (std::chrono::steady_clock::now)();
+        std::unique_lock<std::mutex> lock(tasksMutex_);
+        for (;;) {
+            const auto completed = completedTasks_.find(taskId);
+            if (completed != completedTasks_.end()) {
+                *snapshot = completed->second;
+                return true;
+            }
+            if (tasks_.find(taskId) == tasks_.end()) {
+                if (error) *error = L"任务不存在或已经退出";
+                return false;
+            }
+            if (IsStopping()) {
+                if (error) *error = L"服务正在停止";
+                return false;
+            }
+            auto waitFor = std::chrono::milliseconds(100);
+            if (timeoutMs != 0) {
+                const auto elapsed =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        (std::chrono::steady_clock::now)() - start);
+                if (elapsed.count() >=
+                    static_cast<long long>((std::min)(
+                        timeoutMs,
+                        static_cast<std::uint64_t>(
+                            (std::numeric_limits<long long>::max)())))) {
+                    if (timedOut) *timedOut = true;
+                    if (error) *error = L"等待任务完成超时";
+                    return false;
+                }
+                const auto remaining = std::chrono::milliseconds(
+                    static_cast<long long>((std::min)(
+                        timeoutMs - static_cast<std::uint64_t>(elapsed.count()),
+                        static_cast<std::uint64_t>(100))));
+                waitFor = remaining;
+            }
+            tasksChanged_.wait_for(lock, waitFor);
+        }
     }
 
     bool TerminateTask(std::uint64_t taskId, bool includeTree,
@@ -668,6 +755,33 @@ private:
     void UnregisterTask(std::uint64_t taskId) {
         std::lock_guard<std::mutex> lock(tasksMutex_);
         tasks_.erase(taskId);
+    }
+
+    void CompleteTask(std::uint64_t taskId, std::uint32_t exitCode,
+                      bool success, std::wstring code,
+                      std::wstring message) {
+        {
+            std::lock_guard<std::mutex> lock(tasksMutex_);
+            const auto active = tasks_.find(taskId);
+            if (active == tasks_.end()) return;
+            TaskSnapshot snapshot;
+            snapshot.info = active->second->info;
+            snapshot.suspended = active->second->suspended;
+            snapshot.completed = true;
+            snapshot.success = success;
+            snapshot.exitCode = exitCode;
+            snapshot.finishedAt = CurrentTimeText();
+            snapshot.code = std::move(code);
+            snapshot.message = std::move(message);
+            tasks_.erase(active);
+            completedTasks_[taskId] = std::move(snapshot);
+            completedOrder_.push_back(taskId);
+            while (completedOrder_.size() > 500) {
+                completedTasks_.erase(completedOrder_.front());
+                completedOrder_.pop_front();
+            }
+        }
+        tasksChanged_.notify_all();
     }
 
     std::vector<DWORD> CollectProcessTree(DWORD rootPid) const {
@@ -896,6 +1010,7 @@ private:
         }
 
         Reply reply;
+        bool stopAfterReply = false;
         switch (command) {
             case Command::Ping:
                 reply = HandlePing(clientPid, auditImage, message.arguments);
@@ -907,6 +1022,31 @@ private:
             case Command::TerminateTask:
                 reply = HandleTerminateTask(clientPid, auditImage, policy,
                                             callerImage, message.arguments);
+                break;
+            case Command::ListTasks:
+                reply = HandleListTasks(message.arguments);
+                break;
+            case Command::GetTaskStatus:
+                reply = HandleGetTaskStatus(message.arguments);
+                break;
+            case Command::WaitTask:
+                reply = HandleWaitTask(message.arguments);
+                break;
+            case Command::SuspendTask:
+                reply = HandleTaskSuspendResume(
+                    clientPid, auditImage, callerImage, message.arguments,
+                    true);
+                break;
+            case Command::ResumeTask:
+                reply = HandleTaskSuspendResume(
+                    clientPid, auditImage, callerImage, message.arguments,
+                    false);
+                break;
+            case Command::ShutdownService:
+                reply = HandleShutdownService(
+                    clientPid, auditImage, policy, callerImage,
+                    message.arguments);
+                stopAfterReply = reply.ok;
                 break;
             case Command::RunProcess:
                 reply = HandleRun(clientPid, auditImage, policy, callerImage,
@@ -923,6 +1063,7 @@ private:
                 break;
         }
         SendReply(pipe, event, command, reply);
+        if (stopAfterReply) RequestStop();
     }
 
     void HandleInteractive(HANDLE pipe, HANDLE event, DWORD clientPid,
@@ -1540,7 +1681,6 @@ private:
         }
         DWORD exitCode = static_cast<DWORD>(-1);
         GetExitCodeProcess(process.hProcess, &exitCode);
-        UnregisterTask(taskId);
         CloseHandle(process.hProcess);
         closePair(&childOutputRead, &childErrorRead);
         if (inputEvent) CloseHandle(inputEvent);
@@ -1558,6 +1698,8 @@ private:
         finalReply.message =
             exitCode == 0 ? L"交互任务执行成功"
                           : L"交互任务退出码 " + std::to_wstring(exitCode);
+        CompleteTask(taskId, exitCode, finalReply.ok, finalReply.code,
+                     finalReply.message);
         audit_.Record(clientPid, clientImage, L"RunInteractive", commandLine,
                       outcome,
                       L"任务 #" + std::to_wstring(taskId) +
@@ -1662,6 +1804,246 @@ private:
                       L"（仍在退出）";
         audit_.Record(clientPid, clientImage, L"KillProcess", target,
                       AuditOutcome::Success, reply.message, L"", callerImage);
+        return reply;
+    }
+
+    static bool ParseTaskIdText(const std::wstring& text,
+                                std::uint64_t* taskId) {
+        if (!taskId || text.empty() || text.size() > 20) return false;
+        std::uint64_t value = 0;
+        for (const wchar_t ch : text) {
+            if (ch < L'0' || ch > L'9') return false;
+            const std::uint64_t digit =
+                static_cast<std::uint64_t>(ch - L'0');
+            if (value >
+                ((std::numeric_limits<std::uint64_t>::max)() - digit) /
+                    10) {
+                return false;
+            }
+            value = value * 10 + digit;
+        }
+        if (value == 0) return false;
+        *taskId = value;
+        return true;
+    }
+
+    static std::wstring TaskSnapshotJson(const TaskSnapshot& snapshot) {
+        const TaskInfo& info = snapshot.info;
+        std::wstring json = L"{\"id\":" + std::to_wstring(info.id) +
+                            L",\"pid\":" + std::to_wstring(info.pid) +
+                            L",\"state\":\"";
+        json += snapshot.completed
+                    ? L"completed"
+                    : (snapshot.suspended ? L"suspended" : L"running");
+        json += L"\",\"privilege\":\"" + JsonEscape(info.privilege) +
+                L"\",\"command\":\"" +
+                JsonEscape(info.command.substr(0, 512)) +
+                L"\",\"workingDirectory\":\"" +
+                JsonEscape(info.workingDirectory.substr(0, 512)) +
+                L"\",\"callerImage\":\"" +
+                JsonEscape(info.callerImage.substr(0, 512)) +
+                L"\",\"startedAt\":\"" + JsonEscape(info.startedAt) +
+                L"\",\"finishedAt\":\"" +
+                JsonEscape(snapshot.finishedAt) + L"\",\"success\":" +
+                (snapshot.success ? L"true" : L"false") +
+                L",\"exitCode\":" +
+                std::to_wstring(snapshot.exitCode) + L",\"code\":\"" +
+                JsonEscape(snapshot.code) + L"\",\"message\":\"" +
+                JsonEscape(snapshot.message.substr(0, 512)) + L"\"}";
+        return json;
+    }
+
+    static Reply TaskSnapshotReply(const TaskSnapshot& snapshot) {
+        Reply reply;
+        reply.taskId = snapshot.info.id;
+        reply.pid = snapshot.info.pid;
+        reply.privilege = snapshot.info.privilege;
+        if (!snapshot.completed) {
+            reply.ok = true;
+            reply.code = snapshot.suspended ? L"TASK_SUSPENDED"
+                                            : L"TASK_RUNNING";
+            reply.message =
+                snapshot.suspended ? L"任务已挂起" : L"任务仍在运行";
+            return reply;
+        }
+        reply.ok = snapshot.success;
+        reply.exitCode = snapshot.exitCode;
+        reply.code = snapshot.code.empty()
+                         ? (snapshot.success ? L"OK" : L"FAILED")
+                         : snapshot.code;
+        reply.message = snapshot.message.empty()
+                            ? (snapshot.success ? L"任务已完成"
+                                                : L"任务失败")
+                            : snapshot.message;
+        return reply;
+    }
+
+    Reply HandleListTasks(const std::vector<std::wstring>& arguments) {
+        if (arguments.size() != 1) {
+            return ErrorReply(L"INVALID_ARGUMENTS",
+                              L"ListTasks 不接受额外参数");
+        }
+        const auto snapshots = ListTaskSnapshots();
+        std::size_t active = 0;
+        std::size_t completed = 0;
+        for (const auto& snapshot : snapshots) {
+            if (snapshot.completed) ++completed;
+            else ++active;
+        }
+        std::wstring data = L"[";
+        bool first = true;
+        for (const auto& snapshot : snapshots) {
+            const std::wstring item = TaskSnapshotJson(snapshot);
+            if (data.size() + item.size() + 2 > 56 * 1024) break;
+            if (!first) data += L',';
+            data += item;
+            first = false;
+        }
+        data += L"]";
+        Reply reply;
+        reply.ok = true;
+        reply.code = L"OK";
+        reply.message =
+            L"active=" + std::to_wstring(active) +
+            L" completed=" + std::to_wstring(completed);
+        reply.taskData = std::move(data);
+        return reply;
+    }
+
+    Reply HandleGetTaskStatus(
+        const std::vector<std::wstring>& arguments) {
+        if (arguments.size() != 2) {
+            return ErrorReply(L"INVALID_ARGUMENTS",
+                              L"GetTaskStatus 需要任务 ID");
+        }
+        std::uint64_t taskId = 0;
+        if (!ParseTaskIdText(arguments[1], &taskId)) {
+            return ErrorReply(L"INVALID_TASK_ID", L"任务 ID 无效");
+        }
+        TaskSnapshot snapshot;
+        std::wstring error;
+        if (!GetTaskSnapshot(taskId, &snapshot, &error)) {
+            return ErrorReply(L"TASK_NOT_FOUND", error);
+        }
+        return TaskSnapshotReply(snapshot);
+    }
+
+    Reply HandleWaitTask(const std::vector<std::wstring>& arguments) {
+        if (arguments.size() != 3) {
+            return ErrorReply(L"INVALID_ARGUMENTS",
+                              L"WaitTask 需要任务 ID 与超时");
+        }
+        std::uint64_t taskId = 0;
+        std::uint64_t timeoutMs = 0;
+        if (!ParseTaskIdText(arguments[1], &taskId)) {
+            return ErrorReply(L"INVALID_TASK_ID", L"任务 ID 无效");
+        }
+        if (arguments[2] != L"0" &&
+            !ParseTaskIdText(arguments[2], &timeoutMs)) {
+            return ErrorReply(L"INVALID_TIMEOUT", L"等待超时无效");
+        }
+        TaskSnapshot snapshot;
+        std::wstring error;
+        bool timedOut = false;
+        if (!WaitTask(taskId, timeoutMs, &snapshot, &timedOut, &error)) {
+            const std::wstring code =
+                timedOut ? L"TASK_WAIT_TIMEOUT"
+                         : (error == L"任务不存在或已经退出"
+                                ? L"TASK_NOT_FOUND"
+                                : L"TASK_WAIT_FAILED");
+            Reply reply = ErrorReply(code, error);
+            reply.taskId = taskId;
+            return reply;
+        }
+        return TaskSnapshotReply(snapshot);
+    }
+
+    Reply HandleTaskSuspendResume(
+        DWORD clientPid, const std::wstring& clientImage,
+        const std::wstring& callerImage,
+        const std::vector<std::wstring>& arguments, bool suspend) {
+        if (arguments.size() != 3) {
+            return ErrorReply(L"INVALID_ARGUMENTS",
+                              suspend ? L"SuspendTask 参数无效"
+                                      : L"ResumeTask 参数无效");
+        }
+        std::uint64_t taskId = 0;
+        if (!ParseTaskIdText(arguments[1], &taskId)) {
+            return ErrorReply(L"INVALID_TASK_ID", L"任务 ID 无效");
+        }
+        if (!arguments[2].empty() && arguments[2] != L"tree" &&
+            arguments[2] != L"1") {
+            return ErrorReply(L"INVALID_ARGUMENTS", L"无效任务树标志");
+        }
+        const bool includeTree = !arguments[2].empty();
+        std::wstring error;
+        const bool ok =
+            suspend ? SuspendTask(taskId, includeTree, &error)
+                    : ResumeTask(taskId, includeTree, &error);
+        const std::wstring command =
+            suspend ? L"SuspendTask" : L"ResumeTask";
+        audit_.Record(clientPid, clientImage, command,
+                      L"#" + std::to_wstring(taskId),
+                      ok ? AuditOutcome::Success : AuditOutcome::Failure,
+                      ok ? (suspend ? L"任务已挂起" : L"任务已恢复")
+                         : error,
+                      L"", callerImage);
+        Reply reply;
+        reply.ok = ok;
+        reply.taskId = taskId;
+        reply.code = ok ? L"OK"
+                        : (error.find(L"不存在") != std::wstring::npos
+                               ? L"TASK_NOT_FOUND"
+                               : L"TASK_CONTROL_FAILED");
+        reply.message =
+            ok ? (suspend ? L"任务已挂起" : L"任务已恢复") : error;
+        TaskSnapshot snapshot;
+        if (GetTaskSnapshot(taskId, &snapshot, nullptr)) {
+            reply.pid = snapshot.info.pid;
+            reply.privilege = snapshot.info.privilege;
+        }
+        return reply;
+    }
+
+    Reply HandleShutdownService(
+        DWORD clientPid, const std::wstring& clientImage,
+        const SecurityPolicy& policy, const std::wstring& callerImage,
+        const std::vector<std::wstring>& arguments) {
+        if (arguments.size() != 1) {
+            return ErrorReply(L"INVALID_ARGUMENTS",
+                              L"ShutdownService 不接受额外参数");
+        }
+        std::wstring reason;
+        if (policy.confirmKill) {
+            const ConfirmationDecision decision = RequestConfirmation(
+                L"停止 ZBroker 实例确认",
+                L"调用者：" + callerImage + L"\n实例：" +
+                    (ActiveInstance().id.empty() ? L"default"
+                                                 : ActiveInstance().id) +
+                    L"\n\n确认停止当前 ZBroker 服务吗？",
+                L"停止原因（可填写，会写入审计）",
+                L"例如：升级、重启、维护");
+            if (!decision.confirmed) {
+                const std::wstring detail =
+                    L"用户拒绝停止服务｜原因：" +
+                    (decision.reason.empty() ? L"未填写"
+                                             : decision.reason);
+                audit_.Record(clientPid, clientImage, L"ServiceStop", L"",
+                              AuditOutcome::Denied, detail, L"",
+                              callerImage);
+                return ErrorReply(L"USER_DENIED", detail);
+            }
+            reason = decision.reason;
+        }
+        const std::wstring detail =
+            reason.empty() ? L"服务停止请求" : L"服务停止｜原因：" + reason;
+        audit_.Record(clientPid, clientImage, L"ServiceStop",
+                      ActiveInstance().id, AuditOutcome::Success, detail,
+                      L"", callerImage);
+        Reply reply;
+        reply.ok = true;
+        reply.code = L"OK";
+        reply.message = L"管理员服务正在停止";
         return reply;
     }
 
@@ -2088,7 +2470,6 @@ private:
             GetExitCodeProcess(process.hProcess, &exitCode) != FALSE;
         const DWORD exitCodeError = exitCodeOk ? ERROR_SUCCESS : GetLastError();
         CloseHandle(process.hProcess);
-        UnregisterTask(taskId);
         if (!exitCodeOk) {
             const std::wstring detail =
                 L"等待进程失败：" + FormatWin32Error(exitCodeError);
@@ -2099,6 +2480,7 @@ private:
             reply.taskId = taskId;
             reply.privilege = privilegeName;
             FinishCapture(&capture, &reply, options.encoding);
+            CompleteTask(taskId, exitCode, false, L"WAIT_FAILED", detail);
             return reply;
         }
 
@@ -2124,6 +2506,8 @@ private:
                           privilegeName, callerImage);
         }
         FinishCapture(&capture, &reply, options.encoding);
+        CompleteTask(taskId, exitCode, reply.ok, reply.code,
+                     reply.message);
         return reply;
     }
 
@@ -2174,6 +2558,9 @@ private:
     mutable std::mutex tasksMutex_;
     mutable std::unordered_map<std::uint64_t, std::shared_ptr<ManagedTask>>
         tasks_;
+    mutable std::condition_variable tasksChanged_;
+    mutable std::unordered_map<std::uint64_t, TaskSnapshot> completedTasks_;
+    mutable std::deque<std::uint64_t> completedOrder_;
     std::atomic<std::uint64_t> nextTaskId_{1};
     std::mutex confirmationMutex_;
     ConfirmationHandler confirmationHandler_;
@@ -2220,6 +2607,16 @@ void BrokerService::SetConfirmationHandler(ConfirmationHandler handler) {
 
 std::vector<TaskInfo> BrokerService::ListTasks() const {
     return impl_->ListTasks();
+}
+
+std::vector<TaskSnapshot> BrokerService::ListTaskSnapshots() const {
+    return impl_->ListTaskSnapshots();
+}
+
+bool BrokerService::GetTaskSnapshot(std::uint64_t taskId,
+                                    TaskSnapshot* snapshot,
+                                    std::wstring* error) const {
+    return impl_->GetTaskSnapshot(taskId, snapshot, error);
 }
 
 bool BrokerService::TerminateTask(std::uint64_t taskId, bool includeTree,

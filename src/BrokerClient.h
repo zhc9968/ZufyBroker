@@ -19,6 +19,17 @@ bool KillProcessViaBroker(std::uint32_t pid, Reply* reply,
 bool TerminateTaskViaBroker(std::uint64_t taskId, bool includeTree,
                             Reply* reply, std::wstring* error = nullptr,
                             const std::wstring& reason = {});
+bool ListTasksViaBroker(Reply* reply, std::wstring* error = nullptr);
+bool GetTaskStatusViaBroker(std::uint64_t taskId, Reply* reply,
+                            std::wstring* error = nullptr);
+bool WaitTaskViaBroker(std::uint64_t taskId, std::uint64_t timeoutMs,
+                       Reply* reply, std::wstring* error = nullptr);
+bool SuspendTaskViaBroker(std::uint64_t taskId, bool includeTree,
+                          Reply* reply, std::wstring* error = nullptr);
+bool ResumeTaskViaBroker(std::uint64_t taskId, bool includeTree,
+                         Reply* reply, std::wstring* error = nullptr);
+bool ShutdownServiceViaBroker(Reply* reply,
+                              std::wstring* error = nullptr);
 bool RunProcessViaBroker(const std::wstring& commandLine, Reply* reply,
                          std::wstring* error = nullptr);
 bool RunProcessViaBroker(const std::wstring& commandLine,
