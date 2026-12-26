@@ -315,9 +315,10 @@ README.en.md           English project homepage
 
 ## License
 
-This repository is in a pre-publication state: **there is no project-level
-`LICENSE` at the repository root yet, and the maintainer must choose a license
-and supply the copyright holder and year.** Until a root `LICENSE` is added,
-all rights are reserved and the project should not be described as licensed
-under MIT, Apache-2.0, or any other open-source license. Replace this section
-with the final license name and a root `LICENSE` link once selected.
+This project is licensed under the **MIT License**.
+
+Copyright (c) 2026 **zhc9968**. The full license text is in the repository-root
+[LICENSE](LICENSE).
+
+The bundled ZufyUI component is covered by its own MIT license at
+[third_party/ZufyUI/LICENSE](third_party/ZufyUI/LICENSE).

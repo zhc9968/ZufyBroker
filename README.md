@@ -410,7 +410,8 @@ ZBroker/
 
 ## 许可证
 
-本仓库是公开前状态：**根目录尚未添加项目级 `LICENSE`，维护者还需选择并写明
-许可证、版权人和年份。** 在 `LICENSE` 加入并生效前，本项目默认保留所有权利，
-不应对外声称已经采用 MIT、Apache-2.0 或其它开源许可证。选定后请把本节替换
-为最终许可证名称并链接根目录 `LICENSE`。
+本项目采用 **MIT License**，版权人为 **zhc9968**，年份为 **2026**。
+完整条款见根目录 [LICENSE](LICENSE)。
+
+第三方组件 ZufyUI 使用独立的 MIT 许可证，见
+[third_party/ZufyUI/LICENSE](third_party/ZufyUI/LICENSE)。
