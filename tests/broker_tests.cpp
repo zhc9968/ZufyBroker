@@ -905,9 +905,12 @@ void TestConsoleHost() {
                GetCurrentProcessId(), L"admin-attach");
     verifyMode(PrivilegeLevel::Admin, ConsoleMode::CreateAndAttach, 0,
                L"admin-create-attach");
-    const wchar_t* ciValue = _wgetenv(L"CI");
+    wchar_t ciValue[16]{};
+    const DWORD ciLength = GetEnvironmentVariableW(
+        L"CI", ciValue, static_cast<DWORD>(std::size(ciValue)));
     const bool continuousIntegration =
-        ciValue && _wcsicmp(ciValue, L"true") == 0;
+        ciLength > 0 && ciLength < std::size(ciValue) &&
+        _wcsicmp(ciValue, L"true") == 0;
     if (IsElevated() && !continuousIntegration) {
         verifyMode(PrivilegeLevel::Standard, ConsoleMode::CreateAndAttach, 0,
                    L"standard-create-attach");
