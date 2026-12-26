@@ -560,9 +560,17 @@ public:
 
     bool TerminateTask(std::uint64_t taskId, bool includeTree,
                        std::wstring* error,
-                       const std::wstring& reason = {}) {
+                       const std::wstring& reason = {},
+                       DWORD actorPid = 0,
+                       std::wstring actorImage = {},
+                       std::wstring callerImage = {}) {
         auto task = FindTask(taskId, error);
         if (!task) return false;
+        if (actorPid == 0) actorPid = GetCurrentProcessId();
+        if (actorImage.empty()) actorImage = serverImage_;
+        if (callerImage.empty()) {
+            callerImage = L"ZBroker 窗口（本进程）";
+        }
         std::vector<DWORD> pids = includeTree
                                       ? CollectProcessTree(task->info.pid)
                                       : std::vector<DWORD>{task->info.pid};
@@ -591,11 +599,11 @@ public:
                : L"部分进程终止失败：" + FormatWin32Error(lastError);
         const std::wstring auditedDetail =
             detail + L"｜终止原因：" + reasonText;
-        audit_.Record(GetCurrentProcessId(), serverImage_, L"TaskTerminate",
+        audit_.Record(actorPid, std::move(actorImage), L"TaskTerminate",
                       TaskTarget(*task),
                       ok ? AuditOutcome::Success
                          : AuditOutcome::Failure,
-                      auditedDetail, L"", L"ZBroker 窗口（本进程）");
+                      auditedDetail, L"", std::move(callerImage));
         if (!ok && error) *error = auditedDetail;
         return ok;
     }
@@ -767,15 +775,21 @@ private:
     }
 
     ConfirmationDecision RequestConfirmation(const std::wstring& title,
-                                             const std::wstring& message) {
+                                             const std::wstring& message,
+                                             const std::wstring& reasonLabel = {},
+                                             const std::wstring& reasonPlaceholder = {}) {
         ConfirmationHandler handler;
         {
             std::lock_guard<std::mutex> lock(confirmationMutex_);
             handler = confirmationHandler_;
         }
         if (!handler) return {};
-        ConfirmationDecision decision =
-            handler(ConfirmationRequest{title, message});
+        ConfirmationRequest request;
+        request.title = title;
+        request.message = message;
+        request.reasonLabel = reasonLabel;
+        request.reasonPlaceholder = reasonPlaceholder;
+        ConfirmationDecision decision = handler(request);
         decision.reason = SanitizeOneLine(std::move(decision.reason));
         if (decision.reason.size() > 300) decision.reason.resize(300);
         return decision;
@@ -889,6 +903,10 @@ private:
             case Command::KillProcess:
                 reply = HandleKill(clientPid, auditImage, policy,
                                    callerImage, uiOrigin, message.arguments);
+                break;
+            case Command::TerminateTask:
+                reply = HandleTerminateTask(clientPid, auditImage, policy,
+                                            callerImage, message.arguments);
                 break;
             case Command::RunProcess:
                 reply = HandleRun(clientPid, auditImage, policy, callerImage,
@@ -1541,7 +1559,9 @@ private:
             exitCode == 0 ? L"交互任务执行成功"
                           : L"交互任务退出码 " + std::to_wstring(exitCode);
         audit_.Record(clientPid, clientImage, L"RunInteractive", commandLine,
-                      outcome, L"退出码 " + std::to_wstring(exitCode),
+                      outcome,
+                      L"任务 #" + std::to_wstring(taskId) +
+                          L" 退出码 " + std::to_wstring(exitCode),
                       privilegeName, callerImage);
         sendFinal(finalReply);
     }
@@ -1643,6 +1663,116 @@ private:
         audit_.Record(clientPid, clientImage, L"KillProcess", target,
                       AuditOutcome::Success, reply.message, L"", callerImage);
         return reply;
+    }
+
+    Reply HandleTerminateTask(DWORD clientPid,
+                              const std::wstring& clientImage,
+                              const SecurityPolicy& policy,
+                              const std::wstring& callerImage,
+                              const std::vector<std::wstring>& arguments) {
+        if (arguments.size() != 4) {
+            const std::wstring detail =
+                L"TerminateTask 需要任务 ID、树标志与原因";
+            audit_.Record(clientPid, clientImage, L"TerminateTask", L"",
+                          AuditOutcome::Denied, detail, L"", callerImage);
+            return ErrorReply(L"INVALID_ARGUMENTS", detail);
+        }
+        std::uint64_t taskId = 0;
+        const std::wstring& idText = arguments[1];
+        if (idText.empty() || idText.size() > 20) {
+            return ErrorReply(L"INVALID_TASK_ID", L"任务 ID 无效");
+        }
+        for (const wchar_t ch : idText) {
+            if (ch < L'0' || ch > L'9') {
+                return ErrorReply(L"INVALID_TASK_ID", L"任务 ID 无效");
+            }
+            const std::uint64_t digit =
+                static_cast<std::uint64_t>(ch - L'0');
+            if (taskId >
+                ((std::numeric_limits<std::uint64_t>::max)() - digit) /
+                    10) {
+                return ErrorReply(L"INVALID_TASK_ID", L"任务 ID 溢出");
+            }
+            taskId = taskId * 10 + digit;
+        }
+        if (taskId == 0) {
+            return ErrorReply(L"INVALID_TASK_ID", L"任务 ID 必须大于 0");
+        }
+        const std::wstring& treeFlag = arguments[2];
+        if (!treeFlag.empty() && treeFlag != L"tree" && treeFlag != L"1") {
+            return ErrorReply(L"INVALID_ARGUMENTS", L"无效任务树标志");
+        }
+        const bool includeTree = !treeFlag.empty();
+        std::wstring reason = SanitizeOneLine(arguments[3]);
+        if (reason.size() > 300) reason.resize(300);
+
+        std::optional<TaskInfo> targetTask;
+        for (const auto& task : ListTasks()) {
+            if (task.id == taskId) {
+                targetTask = task;
+                break;
+            }
+        }
+        if (!targetTask) {
+            const std::wstring detail =
+                L"任务 #" + std::to_wstring(taskId) +
+                L" 不存在或已经退出";
+            audit_.Record(clientPid, clientImage, L"TaskTerminate",
+                          L"#" + std::to_wstring(taskId),
+                          AuditOutcome::Denied, detail, L"", callerImage);
+            return ErrorReply(L"TASK_NOT_FOUND", detail);
+        }
+        if (policy.confirmKill) {
+            const std::wstring prompt =
+                L"调用者：" + callerImage + L"\n任务：#" +
+                std::to_wstring(taskId) + L" · PID " +
+                std::to_wstring(targetTask->pid) + L"\n命令：" +
+                targetTask->command +
+                (includeTree ? L"\n范围：任务及子进程树"
+                             : L"\n范围：仅任务主进程") +
+                L"\n\n确认终止该任务吗？";
+            const ConfirmationDecision decision = RequestConfirmation(
+                L"ZBroker 终止任务确认", prompt,
+                L"终止原因（可填写，会写入回复与审计）",
+                L"例如：用户要求停止、任务无响应、需要重新运行");
+            if (!decision.confirmed) {
+                const std::wstring detail =
+                    L"用户拒绝终止任务｜原因：" +
+                    (decision.reason.empty() ? L"未填写"
+                                             : decision.reason);
+                audit_.Record(clientPid, clientImage, L"TaskTerminate",
+                              TaskTargetText(*targetTask),
+                              AuditOutcome::Denied, detail, L"",
+                              callerImage);
+                return ErrorReply(L"USER_DENIED", detail);
+            }
+            if (!decision.reason.empty()) reason = decision.reason;
+        }
+
+        std::wstring error;
+        const bool ok = TerminateTask(taskId, includeTree, &error, reason,
+                                      clientPid, clientImage, callerImage);
+        Reply reply;
+        reply.pid = targetTask->pid;
+        reply.taskId = taskId;
+        if (!ok) {
+            reply.ok = false;
+            reply.code = L"TERMINATE_FAILED";
+            reply.message = error;
+            return reply;
+        }
+        reply.ok = true;
+        reply.code = L"OK";
+        reply.message =
+            (includeTree ? L"已终止任务树 #" : L"已终止任务 #") +
+            std::to_wstring(taskId) + L"｜终止原因：" +
+            (reason.empty() ? L"未填写" : reason);
+        return reply;
+    }
+
+    static std::wstring TaskTargetText(const TaskInfo& task) {
+        return L"#" + std::to_wstring(task.id) + L" PID " +
+               std::to_wstring(task.pid);
     }
 
     Reply HandleRun(DWORD clientPid, const std::wstring& clientImage,

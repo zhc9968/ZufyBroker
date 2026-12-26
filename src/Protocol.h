@@ -13,11 +13,11 @@ namespace zb {
 
 #ifdef ZBROKER_TEST_NAMESPACE
 inline constexpr wchar_t kPipeName[] =
-    L"\\\\.\\pipe\\ZBroker.UnitTest.v6";
+    L"\\\\.\\pipe\\ZBroker.UnitTest.v7";
 inline constexpr wchar_t kRegistryKey[] = L"Software\\ZBroker.UnitTest";
 inline constexpr bool kEnforcePipeIntegrityLabel = false;
 #else
-inline constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\ZBroker.Service.v6";
+inline constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\ZBroker.Service.v7";
 inline constexpr wchar_t kRegistryKey[] = L"Software\\ZBroker";
 inline constexpr bool kEnforcePipeIntegrityLabel = true;
 #endif
@@ -26,7 +26,7 @@ inline constexpr std::size_t kTokenBytes = 32;
 inline constexpr std::size_t kMaxPayloadBytes = 64u * 1024u;
 inline constexpr std::size_t kMaxArguments = 64;
 inline constexpr std::uint32_t kProtocolMagic = 0x314B425Au;  // ZBK1
-inline constexpr std::uint16_t kProtocolVersion = 6;
+inline constexpr std::uint16_t kProtocolVersion = 7;
 inline constexpr std::size_t kFrameHeaderBytes = 16;
 inline constexpr std::size_t kMaxFrameBytes = kFrameHeaderBytes + kMaxPayloadBytes;
 inline constexpr std::uint32_t kRunTimeoutMs = 120000;
@@ -58,6 +58,7 @@ enum class Command : std::uint32_t {
     SessionEof = 9,
     SessionCancel = 10,
     SessionRedirect = 11,
+    TerminateTask = 12,
 };
 
 const wchar_t* CommandName(Command command);

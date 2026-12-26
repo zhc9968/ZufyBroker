@@ -226,6 +226,15 @@ bool KillProcessViaBroker(std::uint32_t pid, Reply* reply,
                         error);
 }
 
+bool TerminateTaskViaBroker(std::uint64_t taskId, bool includeTree,
+                            Reply* reply, std::wstring* error,
+                            const std::wstring& reason) {
+    return InvokeBroker(Command::TerminateTask,
+                        {std::to_wstring(taskId),
+                         includeTree ? L"tree" : L"", reason},
+                        reply, error);
+}
+
 bool RunProcessViaBroker(const std::wstring& commandLine, Reply* reply,
                          std::wstring* error) {
     return RunProcessViaBroker(commandLine, PrivilegeLevel::Admin, reply,

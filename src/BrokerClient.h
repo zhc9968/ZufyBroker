@@ -16,6 +16,9 @@ bool PingBroker(Reply* reply, std::wstring* error = nullptr);
 bool EnsureBroker(Reply* reply, std::wstring* error = nullptr);
 bool KillProcessViaBroker(std::uint32_t pid, Reply* reply,
                           std::wstring* error = nullptr);
+bool TerminateTaskViaBroker(std::uint64_t taskId, bool includeTree,
+                            Reply* reply, std::wstring* error = nullptr,
+                            const std::wstring& reason = {});
 bool RunProcessViaBroker(const std::wstring& commandLine, Reply* reply,
                          std::wstring* error = nullptr);
 bool RunProcessViaBroker(const std::wstring& commandLine,

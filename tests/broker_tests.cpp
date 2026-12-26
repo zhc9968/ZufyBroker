@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -156,6 +157,8 @@ void TestProtocolRejectsMalformedFrames() {
     CHECK(std::wstring(CommandName(Command::RunProcess)) == L"RunProcess");
     CHECK(std::wstring(CommandName(Command::SessionRedirect)) ==
           L"SessionRedirect");
+    CHECK(std::wstring(CommandName(Command::TerminateTask)) ==
+          L"TerminateTask");
 }
 
 void TestReplyRejectsMalformedFields() {
@@ -219,6 +222,24 @@ void TestCommandLineParser() {
     CHECK(!ParseCommandLine({L"kill", L"--pid=12x"}, &parsed, &error));
     CHECK(!ParseCommandLine({L"kill", L"--pid=4294967296"}, &parsed, &error));
     CHECK(!ParseCommandLine({L"kill"}, &parsed, &error));
+
+    CHECK(ParseCommandLine(
+        {L"terminate-task", L"--id=42", L"--tree",
+         L"--reason=用户要求停止"},
+        &parsed, &error));
+    CHECK(parsed.action == Action::TerminateTask);
+    CHECK(parsed.taskId == 42);
+    CHECK(parsed.taskTree);
+    CHECK(parsed.taskReason == L"用户要求停止");
+    CHECK(ParseCommandLine(
+        {L"kill-task", L"--task-id", L"99", L"--reason", L"无响应"},
+        &parsed, &error));
+    CHECK(parsed.taskId == 99);
+    CHECK(!ParseCommandLine({L"terminate-task"}, &parsed, &error));
+    CHECK(!ParseCommandLine({L"terminate-task", L"--id=0"}, &parsed,
+                            &error));
+    CHECK(!ParseCommandLine({L"terminate-task", L"--id=abc"}, &parsed,
+                            &error));
 
     CHECK(ParseCommandLine(
         {L"run", L"--", L"cmd.exe /d /c echo hello world"}, &parsed, &error));
@@ -878,6 +899,59 @@ void TestServiceIntegration() {
         CHECK(interactiveText.find("interactive-secret-value") !=
               std::string::npos);
         {
+            std::mutex childMutex;
+            std::vector<std::uint8_t> childOutputBytes;
+            BrokerInteractiveSession childSession;
+            const std::wstring childCommand =
+                L"cmd.exe /d /c \"\"" + GetModulePath() +
+                L"\" --stdio-child\"";
+            CHECK(childSession.Start(
+                childCommand, PrivilegeLevel::Admin, interactiveOptions,
+                [&](bool stderrStream,
+                    const std::vector<std::uint8_t>& bytes) {
+                    if (stderrStream) return;
+                    std::lock_guard<std::mutex> lock(childMutex);
+                    childOutputBytes.insert(childOutputBytes.end(),
+                                            bytes.begin(), bytes.end());
+                }));
+            for (int attempt = 0;
+                 attempt < 100 && childSession.TaskId() == 0; ++attempt) {
+                Sleep(10);
+            }
+            const std::string childInput = "child-input\r\n";
+            CHECK(childSession.SendInput(std::vector<std::uint8_t>(
+                childInput.begin(), childInput.end())));
+            childSession.CloseInput();
+            CHECK(childSession.Wait(5000));
+            std::wstring childError;
+            const Reply childReply =
+                childSession.Result(&childError);
+            CHECK(childError.empty());
+            CHECK(childReply.ok);
+            CHECK(childReply.taskId && *childReply.taskId != 0);
+            std::string childText;
+            {
+                std::lock_guard<std::mutex> lock(childMutex);
+                childText.assign(childOutputBytes.begin(),
+                                 childOutputBytes.end());
+            }
+            CHECK(childText.find("child-start") != std::string::npos);
+            CHECK(childText.find("child-got:child-input") !=
+                  std::string::npos);
+            CHECK(childText.find("child-end") != std::string::npos);
+            bool sawChildExitAudit = false;
+            for (const auto& event : service.Audit().Snapshot()) {
+                if (event.command == L"RunInteractive" &&
+                    event.target.find(L"--stdio-child") !=
+                        std::wstring::npos &&
+                    event.outcome == AuditOutcome::Success) {
+                    sawChildExitAudit = true;
+                    break;
+                }
+            }
+            CHECK(sawChildExitAudit);
+        }
+        {
             BrokerInteractiveSession redirectDenied;
             CHECK(redirectDenied.Start(
                 L"findstr.exe \"^\"", PrivilegeLevel::Admin,
@@ -1122,13 +1196,31 @@ void TestServiceIntegration() {
             }
             CHECK(sawSuspended);
             CHECK(service.ResumeTask(trackedTask, true, &longError));
-            CHECK(service.TerminateTask(trackedTask, true, &longError,
-                                        L"测试终止原因"));
+            Reply terminateReply;
+            std::wstring terminateError;
+            CHECK(TerminateTaskViaBroker(
+                trackedTask, true, &terminateReply, &terminateError,
+                L"测试终止原因"));
+            CHECK(terminateReply.ok);
+            CHECK(terminateReply.code == L"OK");
+            CHECK(terminateReply.taskId &&
+                  *terminateReply.taskId == trackedTask);
+            CHECK(terminateReply.message.find(L"测试终止原因") !=
+                  std::wstring::npos);
         }
         longRunner.join();
         CHECK(!longReply.ok);
         CHECK(longReply.code == L"PROCESS_EXIT_NONZERO");
         CHECK(service.ListTasks().empty());
+        {
+            Reply missingReply;
+            std::wstring missingError;
+            CHECK(TerminateTaskViaBroker(
+                std::numeric_limits<std::uint64_t>::max() - 1, false,
+                &missingReply, &missingError));
+            CHECK(!missingReply.ok);
+            CHECK(missingReply.code == L"TASK_NOT_FOUND");
+        }
 
         const auto snapshot = service.Audit().Snapshot();
         bool sawRunAudit = false;
@@ -1204,6 +1296,37 @@ int RunRawInvocation(int argc, wchar_t** argv) {
     return file ? 0 : 3;
 }
 
+int RunStdioChildProbe() {
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!input || input == INVALID_HANDLE_VALUE || !output ||
+        output == INVALID_HANDLE_VALUE) {
+        return 2;
+    }
+    const std::string start = "child-start\r\n";
+    DWORD written = 0;
+    WriteFile(output, start.data(), static_cast<DWORD>(start.size()),
+              &written, nullptr);
+    Sleep(100);
+    std::string line;
+    char ch = 0;
+    for (;;) {
+        DWORD read = 0;
+        if (!ReadFile(input, &ch, 1, &read, nullptr) || read == 0) break;
+        if (ch == '\n') break;
+        if (ch != '\r') line.push_back(ch);
+    }
+    Sleep(100);
+    const std::string middle = "child-got:" + line + "\r\n";
+    WriteFile(output, middle.data(), static_cast<DWORD>(middle.size()),
+              &written, nullptr);
+    Sleep(100);
+    const std::string end = "child-end\r\n";
+    WriteFile(output, end.data(), static_cast<DWORD>(end.size()), &written,
+              nullptr);
+    return 0;
+}
+
 int RunHelperInvocation(int argc, wchar_t** argv) {
     using namespace zb;
     if (argc != 8) return 2;
@@ -1263,6 +1386,9 @@ int RunRelayInvocation(int argc, wchar_t** argv) {
 int wmain(int argc, wchar_t** argv) {
     if (argc >= 2 && std::wstring(argv[1]) == L"--raw-run") {
         return RunRawInvocation(argc, argv);
+    }
+    if (argc >= 2 && std::wstring(argv[1]) == L"--stdio-child") {
+        return RunStdioChildProbe();
     }
     if (argc >= 2 && std::wstring(argv[1]) == L"--console-helper") {
         return RunHelperInvocation(argc, argv);

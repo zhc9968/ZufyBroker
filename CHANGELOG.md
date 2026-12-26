@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.4.7
+
+- 协议升为 7，新增 `TerminateTask`。客户端 API
+  `TerminateTaskViaBroker(taskId, includeTree, reply, error, reason)` 与 CLI
+  `terminate-task --id=<任务ID> [--tree] [--reason=<原因>]` 可按任务 ID 结束
+  指定任务，不再要求调用方猜 PID。
+- `TerminateTask` 响应包含任务 ID、根 PID、结果和原因；`ConfirmKill=1` 时走
+  ZufyUI 确认并记录拒绝/终止原因。`TaskTerminate` 审计使用真实调用者 PID、镜像
+  和父进程镜像，应用执行记录与调用方响应都能看到。
+- 新增集成测试：通过 `cmd.exe` 启动子进程探针，验证子进程继承 STDIO 后仍持续
+  接收 stdin、持续回传 stdout 到交互会话；子进程退出后调用者收到最终
+  `taskId/pid/exitCode`，审计写入 `RunInteractive` 成功事件。
+- `RunInteractive` 结束审计结果现在包含 `任务 #ID 退出码 N`；重定向会话结束后，
+  应用执行记录据此补报 `WINDOW_CONSOLE_DONE · task=#ID · exit=N`。
+
 ## 2.4.6
 
 - 保持 Windows Terminal/cmd 式单一终端输入流：输出与当前一行命令仍在同一个

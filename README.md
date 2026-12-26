@@ -52,8 +52,9 @@ Copy-Item .\tmp_fast\no-kill-时间戳\ZBroker.exe .\standby\ZBroker.exe
 
 - **单文件双角色**：无参数或 `serve` 启动管理员托盘服务；`ensure`、`ping`、
   `kill`、`run` 作为客户端。旧的 `--client <命令>` 形式继续接受。
-- **协议白名单**：消息使用固定枚举，包含 `Ping`、`KillProcess`、`RunProcess`
-  和交互 Session 帧，使用带魔数、版本、精确长度和 64 KiB 上限的 protocol 6 帧；
+- **协议白名单**：消息使用固定枚举，包含 `Ping`、`KillProcess`、`RunProcess`、
+  `TerminateTask` 和交互 Session 帧，使用带魔数、版本、精确长度和 64 KiB
+  上限的 protocol 7 帧；
   响应包含权限、任务 ID
   和可选的有界 stdout/stderr。
 - **四档权限层**：`admin`（旧调用默认）、`trustedinstaller`、`standard`、
@@ -82,11 +83,17 @@ Copy-Item .\tmp_fast\no-kill-时间戳\ZBroker.exe .\standby\ZBroker.exe
   stdout/stderr 捕获、自然窗口类、真实控制台、NT 挂起/恢复及调用者父进程黑/白名单。
   安全设置页的开关、名单模式和名单内容变更后实时写回并立即生效。
 - **任务管理页**：实时列出运行中任务，可选择单进程或子进程树进行终止、挂起、
-  恢复。挂起/恢复调用 ntdll 的 `NtSuspendProcess` / `NtResumeProcess`。
+  恢复。新增 `terminate-task --id=<任务ID> [--tree] [--reason=<原因>]` 协议/CLI
+  入口，调用者会收到带任务 ID、根 PID 与原因的结果；挂起/恢复调用 ntdll 的
+  `NtSuspendProcess` / `NtResumeProcess`。
 - **长连接 STDIO 会话**：`run --interactive` 保持客户端进程存活，原始字节经
   Base64 帧双向中转 stdin/stdout/stderr；敏感参数只在 stdin 传输，不进入
   命令行与审计。UI 右栏是单一可编辑终端：输出与当前一行命令在同一输入流，
   Enter 发送、↑/↓ 历史、Ctrl+U 清行、Ctrl+D 结束输入；左栏是应用执行记录。
+  子进程继承 STDIO 管道后可继续持续转发输入/输出；会话结束时调用者收到最终
+  `exitCode/taskId/pid` 回复，同时写入 `RunInteractive` 审计并由应用执行记录显示。
+  若会话先被 `REDIRECTED` 到真实控制台，原调用者先收到重定向结果，后续退出由
+  `RunInteractive` 审计的任务 ID/退出码驱动应用执行记录补报 `WINDOW_CONSOLE_DONE`。
 - **真实控制台任务**：API/CLI 独立支持 `--console=create`（新分配控制台）、
   `--console=attach:<PID>`（把 stdin/stdout/stderr 重定向到已有控制台）与
   `--console=create-attach`（分配新控制台并重定向）。标准/访客/TI 档通过
@@ -130,8 +137,8 @@ powershell -ExecutionPolicy Bypass -File tools\run_tests.ps1
 
 ## 版本与升级
 
-当前版本为 2.4.6，默认实例使用 `ZBroker.Service.v6` 管道和 protocol 6。
-`--instance=standby` 使用 `ZBroker.Service.standby.v6`、独立单例、独立令牌
+当前版本为 2.4.7，默认实例使用 `ZBroker.Service.v7` 管道和 protocol 7。
+`--instance=standby` 使用 `ZBroker.Service.standby.v7`、独立单例、独立令牌
 和独立审计目录。
 它与 2.0.x 及更早版本的管道协议不兼容。升级前先从旧托盘菜单退出旧服务；
 不要同时保留两个版本的托盘服务。

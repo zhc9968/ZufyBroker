@@ -17,12 +17,16 @@ enum class Action {
     Ping,
     Ensure,
     Kill,
+    TerminateTask,
     Run,
 };
 
 struct ParsedCommand {
     Action action = Action::Serve;
     std::uint32_t pid = 0;
+    std::uint64_t taskId = 0;
+    bool taskTree = false;
+    std::wstring taskReason;
     std::wstring processCommandLine;
     PrivilegeLevel privilege = PrivilegeLevel::Admin;
     std::wstring instanceId;

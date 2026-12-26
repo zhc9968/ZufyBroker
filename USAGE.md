@@ -18,8 +18,8 @@ ZBroker.exe
 
 | 资源 | 默认实例 | standby 实例 |
 | --- | --- | --- |
-| 管道 | `\\.\pipe\ZBroker.Service.v6` | `\\.\pipe\ZBroker.Service.standby.v6` |
-| 单例 | `Local\ZBroker.Service.Singleton.v6` | `Local\ZBroker.Service.Singleton.standby.v6` |
+| 管道 | `\\.\pipe\ZBroker.Service.v7` | `\\.\pipe\ZBroker.Service.standby.v7` |
+| 单例 | `Local\ZBroker.Service.Singleton.v7` | `Local\ZBroker.Service.Singleton.standby.v7` |
 | 令牌 | `HKCU\Software\ZBroker\Token` | `HKCU\Software\ZBroker\Instances\standby\Token` |
 | 审计 | `%LOCALAPPDATA%\ZBroker\broker-audit.log` | `%LOCALAPPDATA%\ZBroker\instances\standby\broker-audit.log` |
 
@@ -72,7 +72,7 @@ Copy-Item .\tmp_fast\no-kill-时间戳\ZBroker.exe .\standby\ZBroker.exe
 .\ZBroker.exe status
 ```
 
-验证管道、protocol 6、客户端同路径认证和共享令牌。`pid` 字段是管理员服务
+验证管道、protocol 7、客户端同路径认证和共享令牌。`pid` 字段是管理员服务
 进程 ID，不是调用方 PID。
 
 ### `kill`
@@ -92,6 +92,21 @@ PID 必须是无符号十进制整数且非零。Broker 拒绝 PID 0、PID 4 和
 ```
 
 若 5 秒内仍在退出，返回成功，但消息为“已请求结束…（仍在退出）”。
+
+### `terminate-task`
+
+```powershell
+.\ZBroker.exe terminate-task --id=42
+.\ZBroker.exe terminate-task --id=42 --tree --reason="用户要求停止"
+.\ZBroker.exe kill-task --task-id 42 --reason "任务无响应"
+```
+
+按 Broker 任务 ID 终止仍在运行的任务，不需要调用方猜测 PID。`--tree` 会终止
+任务管理页统计到的全部后代进程；省略时只终止任务根进程。`--reason` 可写入
+终止原因并进入响应、`TaskTerminate` 审计结果和应用执行记录。若持久策略
+`ConfirmKill=1`，外部调用者会先看到 ZufyUI 确认框，拒绝原因与确认后的终止原因
+都会写入审计。成功响应带 `taskId`、根进程 `pid`、`code:"OK"` 和终止原因；
+任务不存在或已退出返回 `TASK_NOT_FOUND`。
 
 ### `run`
 
@@ -215,6 +230,10 @@ $env:APP_SECRET | .\ZBroker.exe run --interactive --as=standard `
   目标 PID、任务 ID、进程令牌与执行本身都不改变。成功后客户端收到
   `code:"REDIRECTED"` 并解除窗口内跟踪，任务继续留在任务管理与审计中。
   该操作每次实时检查持久策略 `AllowConsole`。
+- 会话未被重定向时，持有 `BrokerInteractiveSession` 的调用者通过 `Wait/Result`
+  收到最终 PID、任务 ID 与退出码；重定向后的调用先收到 `REDIRECTED`，后续终止
+  由 `RunInteractive` 审计中的 `任务 #ID 退出码` 驱动窗口“应用执行记录”补报
+  `WINDOW_CONSOLE_DONE`，审计表始终可见。
 
 ### `help` / `version`
 
@@ -359,7 +378,7 @@ PID 与审计日志确认状态。
 ### 管理员服务未运行
 
 先运行 `ZBroker.exe ensure`。若已有旧版托盘服务，请先从旧托盘退出；
-2.4.6 使用独立管道与 protocol 6，并会轮换当前实例自己的 HKCU 令牌。
+2.4.7 使用独立管道与 protocol 7，并会轮换当前实例自己的 HKCU 令牌。
 
 ### 认证失败 / 客户端未获授权
 

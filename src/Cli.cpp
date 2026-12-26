@@ -20,6 +20,23 @@ bool StartsWithIgnoreCase(const std::wstring& value, const wchar_t* prefix) {
            _wcsnicmp(value.c_str(), prefix, length) == 0;
 }
 
+bool ParseTaskId(const std::wstring& text, std::uint64_t* taskId) {
+    if (!taskId || text.empty()) return false;
+    std::uint64_t value = 0;
+    for (const wchar_t ch : text) {
+        if (ch < L'0' || ch > L'9') return false;
+        const std::uint64_t digit = static_cast<std::uint64_t>(ch - L'0');
+        if (value >
+            ((std::numeric_limits<std::uint64_t>::max)() - digit) / 10) {
+            return false;
+        }
+        value = value * 10 + digit;
+    }
+    if (value == 0) return false;
+    *taskId = value;
+    return true;
+}
+
 }  // namespace
 
 bool ParsePid(const std::wstring& text, std::uint32_t* pid) {
@@ -219,6 +236,56 @@ bool ParseCommandLine(const std::vector<std::wstring>& arguments,
         if (error) *error = L"用法：ZBroker.exe kill --pid=<进程ID>";
         return false;
     }
+    if (EqualsIgnoreCase(verb, L"terminate-task") ||
+        EqualsIgnoreCase(verb, L"kill-task")) {
+        parsed->action = Action::TerminateTask;
+        for (std::size_t i = 1; i < tokens.size(); ++i) {
+            const std::wstring& token = tokens[i];
+            std::wstring idText;
+            if (EqualsIgnoreCase(token, L"--tree")) {
+                parsed->taskTree = true;
+                continue;
+            }
+            if (StartsWithIgnoreCase(token, L"--id=")) {
+                idText = token.substr(5);
+            } else if (StartsWithIgnoreCase(token, L"--task-id=")) {
+                idText = token.substr(10);
+            } else if (EqualsIgnoreCase(token, L"--id") ||
+                       EqualsIgnoreCase(token, L"--task-id")) {
+                if (i + 1 >= tokens.size()) {
+                    if (error) *error = L"--id 后缺少任务 ID";
+                    return false;
+                }
+                idText = tokens[++i];
+            } else if (StartsWithIgnoreCase(token, L"--reason=")) {
+                parsed->taskReason = token.substr(9);
+                continue;
+            } else if (EqualsIgnoreCase(token, L"--reason")) {
+                if (i + 1 >= tokens.size()) {
+                    if (error) *error = L"--reason 后缺少原因";
+                    return false;
+                }
+                parsed->taskReason = tokens[++i];
+                continue;
+            } else {
+                if (error) *error = L"未知的 terminate-task 选项：" + token;
+                return false;
+            }
+            if (!ParseTaskId(idText, &parsed->taskId)) {
+                if (error) *error = L"无效的任务 ID：" + idText;
+                return false;
+            }
+        }
+        if (parsed->taskId == 0) {
+            if (error) {
+                *error =
+                    L"用法：ZBroker.exe terminate-task --id=<任务ID> "
+                    L"[--tree] [--reason=<原因>]";
+            }
+            return false;
+        }
+        return true;
+    }
     if (EqualsIgnoreCase(verb, L"run")) {
         parsed->action = Action::Run;
         std::size_t first = 1;
@@ -345,6 +412,8 @@ std::wstring UsageText() {
         L"  ZBroker.exe ensure                确保服务运行（必要时请求一次 UAC）\n"
         L"  ZBroker.exe ping                  检查服务、协议与认证\n"
         L"  ZBroker.exe kill --pid=<PID>      结束指定进程并等待退出\n"
+        L"  ZBroker.exe terminate-task --id=<任务ID> [--tree] [--reason=<原因>]\n"
+        L"                                    按任务 ID 结束任务（可选任务树）\n"
         L"  ZBroker.exe run [--as=<级别>] -- <命令行>\n"
         L"    [--capture] [--window=auto|hidden] 以指定权限层启动子进程\n"
         L"  ZBroker.exe help | /help | /? | -help | /h | -h\n"
@@ -376,7 +445,7 @@ std::wstring UsageText() {
 }
 
 std::wstring VersionText() {
-    return L"ZBroker 2.4.6 (protocol 6, large scrollback and fast input)";
+    return L"ZBroker 2.4.7 (protocol 7, task-id control)";
 }
 
 }  // namespace zb

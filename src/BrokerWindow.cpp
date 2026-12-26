@@ -1357,6 +1357,10 @@ private:
         runState_.reset();
         runBusy_ = false;
         inWindowTaskSuspended_ = false;
+        if (error.empty() && reply.code == L"REDIRECTED" &&
+            reply.taskId) {
+            detachedWindowTaskIds_.push_back(*reply.taskId);
+        }
         UpdateRunTaskButtons();
 
         bool ok = error.empty() && reply.ok;
@@ -2029,6 +2033,39 @@ private:
         if (refreshTimer_) refreshTimer_->SetInterval(50);
     }
 
+    void PollDetachedWindowTasks(
+        const std::vector<AuditEvent>& events) {
+        if (detachedWindowTaskIds_.empty() || !runOutput_) return;
+        for (auto iterator = detachedWindowTaskIds_.begin();
+             iterator != detachedWindowTaskIds_.end();) {
+            const std::uint64_t taskId = *iterator;
+            const std::wstring prefix =
+                L"任务 #" + std::to_wstring(taskId) + L" 退出码 ";
+            bool found = false;
+            for (const auto& event : events) {
+                if (event.command != L"RunInteractive" ||
+                    event.result.rfind(prefix, 0) != 0) {
+                    continue;
+                }
+                std::wstring exitText = event.result.substr(prefix.size());
+                runOutput_->AppendPlainText(
+                    L"\n[" + event.time +
+                    L"] WINDOW_CONSOLE_DONE · task=#" +
+                    std::to_wstring(taskId) + L" · exit=" +
+                    exitText);
+                runOutput_->SetCursorPosition(
+                    static_cast<int>(runOutput_->GetText().size()));
+                found = true;
+                break;
+            }
+            if (found) {
+                iterator = detachedWindowTaskIds_.erase(iterator);
+            } else {
+                ++iterator;
+            }
+        }
+    }
+
     void UpdateAuditTableLastColumnWidth(std::size_t rowCount) {
         if (!table_) return;
         const Rect arranged = table_->GetArrangedRect();
@@ -2076,6 +2113,7 @@ private:
         PollNaturalConsoleTasks();
 
         const auto events = service_.Audit().Snapshot();
+        PollDetachedWindowTasks(events);
         const std::uint64_t total = service_.Audit().TotalCount();
         const std::uint64_t success = service_.Audit().SuccessCount();
         const std::uint64_t denied = service_.Audit().DeniedCount();
@@ -2194,6 +2232,7 @@ private:
     std::shared_ptr<RunUiState> runState_;
     std::vector<std::shared_ptr<NaturalConsoleUiState>>
         naturalConsoleTasks_;
+    std::vector<std::uint64_t> detachedWindowTaskIds_;
     bool runBusy_ = false;
     bool inWindowTaskSuspended_ = false;
     std::shared_ptr<TableView> taskTable_;

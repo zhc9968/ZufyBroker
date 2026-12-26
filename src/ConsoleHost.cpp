@@ -932,6 +932,7 @@ int RunConsoleBridge(const std::wstring& encodingText) {
     }
     SetHandleInformation(bridgeInput, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(bridgeOutput, HANDLE_FLAG_INHERIT, 0);
+    SetConsoleCtrlHandler(nullptr, TRUE);
 
     TextEncoding encoding = TextEncoding::Utf8;
     if (!ParseTextEncoding(encodingText, &encoding)) {
@@ -953,11 +954,9 @@ int RunConsoleBridge(const std::wstring& encodingText) {
             message.size() * sizeof(wchar_t));
         return 3;
     }
-    SetConsoleCtrlHandler(
-        [](DWORD event) -> BOOL {
-            return event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT;
-        },
-        TRUE);
+    // The bridge is an internal I/O host, not the task itself. A console control
+    // event must not kill it while the target process is still attached.
+    SetConsoleCtrlHandler(nullptr, TRUE);
     SetConsoleTitleW(L"ZBroker Console");
 
     HANDLE consoleInput = INVALID_HANDLE_VALUE;

@@ -256,6 +256,15 @@ int wmain(int argc, wchar_t** argv) {
                        ? WriteReply(reply)
                        : WriteFailure(error);
         }
+        case Action::TerminateTask: {
+            Reply reply;
+            std::wstring error;
+            return TerminateTaskViaBroker(parsed.taskId, parsed.taskTree,
+                                          &reply, &error,
+                                          parsed.taskReason)
+                       ? WriteReply(reply)
+                       : WriteFailure(error);
+        }
         case Action::Run: {
             Reply reply;
             std::wstring error;
