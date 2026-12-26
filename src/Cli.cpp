@@ -593,7 +593,7 @@ std::wstring UsageText() {
 }
 
 std::wstring VersionText() {
-    return L"ZBroker 2.6.6 (protocol 8, context menu controls)";
+    return L"ZBroker 2.6.7 (protocol 8, live table filters)";
 }
 
 }  // namespace zb
