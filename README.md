@@ -85,7 +85,7 @@ Copy-Item .\tmp_fast\no-kill-时间戳\ZBroker.exe .\standby\ZBroker.exe
   恢复。挂起/恢复调用 ntdll 的 `NtSuspendProcess` / `NtResumeProcess`。
 - **长连接 STDIO 会话**：`run --interactive` 保持客户端进程存活，原始字节经
   Base64 帧双向中转 stdin/stdout/stderr；敏感参数只在 stdin 传输，不进入
-  命令行与审计。UI 右栏上方是只读大容量滚动输出，下方是同一面板内的单行输入栏：
+  命令行与审计。UI 右栏是单一可编辑终端：输出与当前一行命令在同一输入流，
   Enter 发送、↑/↓ 历史、Ctrl+U 清行、Ctrl+D 结束输入；左栏是应用执行记录。
 - **真实控制台任务**：API/CLI 独立支持 `--console=create`（新分配控制台）、
   `--console=attach:<PID>`（把 stdin/stdout/stderr 重定向到已有控制台）与

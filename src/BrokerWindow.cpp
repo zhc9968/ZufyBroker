@@ -17,6 +17,7 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <cstring>
 #include <functional>
 #include <future>
 #include <memory>
@@ -203,7 +204,47 @@ protected:
         SyncFromControl();
     }
 
+    void OnDragOver(DragEventArgs& e) override {
+        if (IsHistorySelfDrag(e)) {
+            e.effect =
+                (e.allowed & DROPEFFECT_COPY) ? DROPEFFECT_COPY
+                                               : DROPEFFECT_NONE;
+            return;
+        }
+        TextEdit::OnDragOver(e);
+    }
+
+    DWORD OnDrop(DragEventArgs& e) override {
+        if (IsHistorySelfDrag(e)) {
+            if (!(e.allowed & DROPEFFECT_COPY) || !e.data.HasText()) {
+                return DROPEFFECT_NONE;
+            }
+            if (Window* window = GetWindow()) {
+                window->FocusElement(this);
+            }
+            EnsureCursorInInput();
+            InsertPlainText(e.data.GetText());
+            SyncFromControl();
+            e.effect = DROPEFFECT_COPY;
+            return DROPEFFECT_COPY;
+        }
+        return TextEdit::OnDrop(e);
+    }
+
 private:
+    bool IsHistorySelfDrag(const DragEventArgs& e) const {
+        UIElement* source = nullptr;
+        std::vector<BYTE> raw;
+        if (!e.data.GetFormatData(L"ZufyUI.TextSource", raw) ||
+            raw.size() < sizeof(source)) {
+            return false;
+        }
+        std::memcpy(&source, raw.data(), sizeof(source));
+        return source == this &&
+               GetSelectionStart() <
+                   static_cast<int>(transcript_.size());
+    }
+
     void EnsureCursorInInput() {
         const int boundary = static_cast<int>(transcript_.size());
         if (GetCursorPosition() < boundary) {
@@ -290,107 +331,6 @@ private:
     std::function<void(const std::wstring&)> submitHandler_;
     std::function<void()> eofHandler_;
     bool syncing_ = false;
-};
-
-class TerminalInputBox final : public TextBox {
-public:
-    TerminalInputBox() {
-        FontSpec font;
-        font.familyName = L"Consolas";
-        font.size = 13.5f;
-        SetFont(font);
-        SetHeight(36.0f);
-        SetMaxLength(30000);
-        SetPlaceholder(
-            L"输入一行，Enter 发送；↑/↓ 历史；Ctrl+U 清行；Ctrl+D 结束输入");
-    }
-
-    void SetSubmitHandler(std::function<void(const std::wstring&)> handler) {
-        submitHandler_ = std::move(handler);
-    }
-
-    void SetEofHandler(std::function<void()> handler) {
-        eofHandler_ = std::move(handler);
-    }
-
-    void ClearDraft() { SetText(L""); }
-
-    void OnDragOver(DragEventArgs& e) override {
-        TextBox::OnDragOver(e);
-        if (e.effect != DROPEFFECT_NONE) e.effect = DROPEFFECT_COPY;
-    }
-
-    DWORD OnDrop(DragEventArgs& e) override {
-        const DWORD result = TextBox::OnDrop(e);
-        if (result == DROPEFFECT_NONE) return DROPEFFECT_NONE;
-        e.effect = DROPEFFECT_COPY;
-        return DROPEFFECT_COPY;
-    }
-
-protected:
-    void OnKeyDown(WPARAM key, LPARAM lParam) override {
-        const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-        if (key == VK_RETURN && !shift) {
-            const std::wstring line = GetText();
-            if (submitHandler_) submitHandler_(line);
-            AddHistory(line);
-            SetText(L"");
-            return;
-        }
-        if (key == VK_UP && !shift && !ctrl) {
-            NavigateHistory(-1);
-            return;
-        }
-        if (key == VK_DOWN && !shift && !ctrl) {
-            NavigateHistory(1);
-            return;
-        }
-        if (ctrl && key == 'D') {
-            if (eofHandler_) eofHandler_();
-            return;
-        }
-        if (ctrl && key == 'U') {
-            SetText(L"");
-            return;
-        }
-        TextBox::OnKeyDown(key, lParam);
-    }
-
-private:
-    void AddHistory(std::wstring line) {
-        if (!line.empty() &&
-            (history_.empty() || history_.back() != line)) {
-            history_.push_back(std::move(line));
-            if (history_.size() > 200) history_.erase(history_.begin());
-        }
-        historyIndex_ = history_.size();
-        savedDraft_.clear();
-    }
-
-    void NavigateHistory(int direction) {
-        if (history_.empty()) return;
-        if (historyIndex_ == history_.size()) savedDraft_ = GetText();
-        if (direction < 0) {
-            if (historyIndex_ == 0) return;
-            --historyIndex_;
-        } else {
-            if (historyIndex_ + 1 < history_.size()) {
-                ++historyIndex_;
-            } else {
-                historyIndex_ = history_.size();
-                SetText(savedDraft_);
-                return;
-            }
-        }
-        SetText(history_[historyIndex_]);
-    }
-
-    std::wstring savedDraft_;
-    std::vector<std::wstring> history_;
-    std::size_t historyIndex_ = 0;
-    std::function<void(const std::wstring&)> submitHandler_;
-    std::function<void()> eofHandler_;
 };
 
 struct OutputChunk {
@@ -929,16 +869,9 @@ private:
         runIoOutput_ = terminal;
         runIoOutput_->SetFillWidth(true);
         runIoOutput_->SetFillHeight(true);
-        runIoOutput_->SetReadOnly(true);
-        runIoOutput_->SetPlaceholder(
-            L"STDIO 输出（只读，可框选复制或拖入下方输入栏）");
-        rightColumn->AddChild(runIoOutput_);
-        auto input = std::make_shared<TerminalInputBox>();
-        runIoInput_ = input;
-        runIoInput_->SetFillWidth(true);
-        input->SetSubmitHandler(
+        terminal->SetSubmitHandler(
             [this](const std::wstring& line) { SubmitUiLine(line); });
-        input->SetEofHandler([this] {
+        terminal->SetEofHandler([this] {
             if (runState_ && runState_->session &&
                 runState_->session->IsActive()) {
                 runState_->session->CloseInput();
@@ -947,12 +880,12 @@ private:
                 }
             }
         });
-        rightColumn->AddChild(runIoInput_);
+        rightColumn->AddChild(runIoOutput_);
         auto ioActions = std::make_shared<RowBox>();
         ioActions->SetSpacing(8.0f);
         ioActions->SetHeight(30.0f);
         runIoStatusLabel_ = std::make_shared<Label>(
-            L"在下方输入栏输入，Enter 发送；↑/↓ 历史；Ctrl+U 清行；Ctrl+D 结束输入");
+            L"直接在终端末尾输入，Enter 发送；↑/↓ 历史；Ctrl+U 清行；Ctrl+D 结束输入");
         runIoStatusLabel_->SetFillWidth(true);
         runIoStatusLabel_->SetFontSize(11.5f);
         runIoStatusLabel_->SetTextOverflow(Label::TextOverflow::Ellipsis);
@@ -1180,7 +1113,6 @@ private:
         if (runIoOutput_) {
             runIoOutput_->ResetSession();
         }
-        if (runIoInput_) runIoInput_->ClearDraft();
         if (runIoStatusLabel_) {
             runIoStatusLabel_->SetText(L"正在建立交互 STDIO 会话…");
         }
@@ -1226,7 +1158,6 @@ private:
             runIoStatusLabel_->SetText(
                 L"交互会话运行中 · 可在 STDIN 输入敏感参数");
         }
-        window_.FocusElement(runIoInput_.get());
         UpdateRunTaskButtons();
     }
 
@@ -2258,7 +2189,6 @@ private:
     std::shared_ptr<TextEdit> runOutput_;
     std::shared_ptr<ComboBox> runEncoding_;
     std::shared_ptr<TerminalEdit> runIoOutput_;
-    std::shared_ptr<TerminalInputBox> runIoInput_;
     std::shared_ptr<Label> runIoStatusLabel_;
     TerminalBuffer terminalBuffer_;
     std::shared_ptr<RunUiState> runState_;
