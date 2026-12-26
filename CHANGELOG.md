@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.4.4
+
+- 协议升为 6，新增 `SessionRedirect` 与 C++ 客户端
+  `BrokerInteractiveSession::RedirectToConsole`。运行页“分配新控制台并重定向”
+  不再启动新任务，而是给当前运行中的 PID/任务 ID 增加同 EXE 控制台桥接 helper：
+  目标进程、令牌与执行保持不变，只把有效 stdin/stdout/stderr 从窗口管道切换到
+  新开的 `ZBroker Console`；成功后 UI 收到 `REDIRECTED` 并立即空闲。
+- “自然控制台运行”明确为独立非窗口跟踪任务，窗口不进入忙碌态，可直接再运行；
+  后台结果回填左侧应用执行记录并写审计表。
+- 控制台桥接 helper 支持所选编码、原始输出流、控制台输入回传和显式 Shutdown，
+  单元测试覆盖编码参数、Ready 帧、输出帧与正常退出。
+
 ## 2.4.3
 
 - 运行页收敛为用户级两按钮状态机：空闲时为“窗口内控制台运行 / 自然控制台运行”；

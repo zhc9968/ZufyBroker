@@ -45,6 +45,9 @@ public:
                const std::wstring& workingDirectory = {});
     bool SendInput(const std::vector<std::uint8_t>& bytes);
     void CloseInput();
+    bool RedirectToConsole(TextEncoding encoding,
+                           std::wstring* error = nullptr);
+    bool TakeRedirectResult(bool* ok, std::wstring* detail);
     bool Wait(unsigned long timeoutMs = 0xFFFFFFFFul);
     bool IsActive() const;
     std::uint32_t ProcessId() const;

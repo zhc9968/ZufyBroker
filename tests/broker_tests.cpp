@@ -154,6 +154,8 @@ void TestProtocolRejectsMalformedFrames() {
     CHECK(std::wstring(CommandName(Command::Ping)) == L"Ping");
     CHECK(std::wstring(CommandName(Command::KillProcess)) == L"KillProcess");
     CHECK(std::wstring(CommandName(Command::RunProcess)) == L"RunProcess");
+    CHECK(std::wstring(CommandName(Command::SessionRedirect)) ==
+          L"SessionRedirect");
 }
 
 void TestReplyRejectsMalformedFields() {
@@ -562,6 +564,62 @@ void TestConsoleHost() {
     }
 }
 
+void TestConsoleBridgeHelper() {
+    using namespace zb;
+    SECURITY_ATTRIBUTES inherit{sizeof(inherit)};
+    inherit.bInheritHandle = TRUE;
+    HANDLE inputRead = nullptr;
+    HANDLE inputWrite = nullptr;
+    HANDLE outputRead = nullptr;
+    HANDLE outputWrite = nullptr;
+    CHECK(CreatePipe(&inputRead, &inputWrite, &inherit, 0));
+    CHECK(CreatePipe(&outputRead, &outputWrite, &inherit, 0));
+    if (!inputRead || !inputWrite || !outputRead || !outputWrite) return;
+    CHECK(SetHandleInformation(inputWrite, HANDLE_FLAG_INHERIT, 0));
+    CHECK(SetHandleInformation(outputRead, HANDLE_FLAG_INHERIT, 0));
+    ProcessStdio stdio{inputRead, outputWrite, outputWrite};
+    STARTUPINFOW startup{sizeof(startup)};
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = inputRead;
+    startup.hStdOutput = outputWrite;
+    startup.hStdError = outputWrite;
+    std::wstring line =
+        QuoteArgument(GetModulePath()) + L" --console-bridge utf8";
+    std::vector<wchar_t> mutableLine(line.begin(), line.end());
+    mutableLine.push_back(L'\0');
+    PROCESS_INFORMATION process{};
+    CHECK(CreateProcessW(
+        nullptr, mutableLine.data(), nullptr, nullptr, TRUE,
+        DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT, nullptr, nullptr,
+        &startup, &process));
+    CloseHandle(inputRead);
+    CloseHandle(outputWrite);
+    if (process.hProcess) {
+        ConsoleBridgeFrame frame{};
+        std::vector<std::uint8_t> payload;
+        CHECK(ReadConsoleBridgeFrame(outputRead, &frame, &payload));
+        CHECK(frame == ConsoleBridgeFrame::Ready);
+        const std::uint8_t text[] = {'b', 'r', 'i', 'd', 'g', 'e',
+                                     '-', 'o', 'k'};
+        CHECK(WriteConsoleBridgeFrame(
+            inputWrite, ConsoleBridgeFrame::Output, text, sizeof(text)));
+        Sleep(50);
+        CHECK(WriteConsoleBridgeFrame(
+            inputWrite, ConsoleBridgeFrame::Shutdown, nullptr, 0));
+        CloseHandle(inputWrite);
+        inputWrite = nullptr;
+        CHECK(WaitForSingleObject(process.hProcess, 5000) ==
+              WAIT_OBJECT_0);
+        DWORD exitCode = 0xFFFFFFFFu;
+        CHECK(GetExitCodeProcess(process.hProcess, &exitCode) != FALSE);
+        CHECK(exitCode == 0);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+    if (inputWrite) CloseHandle(inputWrite);
+    CloseHandle(outputRead);
+}
+
 void TestAuditLog() {
     using namespace zb;
     wchar_t tempRoot[MAX_PATH]{};
@@ -809,6 +867,44 @@ void TestServiceIntegration() {
                                           interactiveOutput.end());
         CHECK(interactiveText.find("interactive-secret-value") !=
               std::string::npos);
+        {
+            BrokerInteractiveSession redirectDenied;
+            CHECK(redirectDenied.Start(
+                L"findstr.exe \"^\"", PrivilegeLevel::Admin,
+                interactiveOptions,
+                [](bool, const std::vector<std::uint8_t>&) {}));
+            for (int attempt = 0;
+                 attempt < 100 && redirectDenied.TaskId() == 0; ++attempt) {
+                Sleep(10);
+            }
+            CHECK(redirectDenied.TaskId() != 0);
+            std::wstring redirectError;
+            CHECK(redirectDenied.RedirectToConsole(TextEncoding::Utf8,
+                                                   &redirectError));
+            bool gotRedirectResult = false;
+            bool redirectOk = true;
+            std::wstring redirectDetail;
+            for (int attempt = 0; attempt < 200; ++attempt) {
+                if (redirectDenied.TakeRedirectResult(&redirectOk,
+                                                      &redirectDetail)) {
+                    gotRedirectResult = true;
+                    break;
+                }
+                Sleep(10);
+            }
+            CHECK(gotRedirectResult);
+            CHECK(!redirectOk);
+            CHECK(redirectDetail.find(L"AllowConsole") !=
+                  std::wstring::npos);
+            const std::string afterDenied = "after-redirect-denied\r\n";
+            CHECK(redirectDenied.SendInput(std::vector<std::uint8_t>(
+                afterDenied.begin(), afterDenied.end())));
+            redirectDenied.CloseInput();
+            CHECK(redirectDenied.Wait(5000));
+            std::wstring afterError;
+            CHECK(redirectDenied.Result(&afterError).ok);
+            CHECK(afterError.empty());
+        }
         const ULONGLONG cancelStarted = GetTickCount64();
         {
             BrokerInteractiveSession cancelled;
@@ -1167,6 +1263,9 @@ int wmain(int argc, wchar_t** argv) {
     if (argc >= 2 && std::wstring(argv[1]) == L"--console-relay") {
         return RunRelayInvocation(argc, argv);
     }
+    if (argc >= 2 && std::wstring(argv[1]) == L"--console-bridge") {
+        return argc == 3 ? zb::RunConsoleBridge(argv[2]) : 2;
+    }
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("ZBroker core tests\n");
     TestProtocolRoundTrip();
@@ -1177,6 +1276,7 @@ int wmain(int argc, wchar_t** argv) {
     TestTerminalBuffer();
     TestTerminalSelectionRemap();
     TestConsoleHost();
+    TestConsoleBridgeHelper();
     TestAuditLog();
     TestServiceIntegration();
     std::printf("\n%d passed, %d failed\n", g_passed, g_failed);

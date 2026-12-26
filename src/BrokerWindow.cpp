@@ -301,6 +301,17 @@ struct RunUiState {
     std::vector<OutputChunk> output;
     std::size_t outputBytes = 0;
     bool outputTruncated = false;
+    bool redirectPending = false;
+};
+
+struct NaturalConsoleUiState {
+    std::mutex mutex;
+    bool done = false;
+    Reply reply;
+    std::wstring error;
+    std::wstring command;
+    std::wstring displayName;
+    std::wstring startedAt;
 };
 
 }  // namespace
@@ -712,7 +723,7 @@ private:
         runConsoleButton_->SetToolTip(
             L"空闲时按自然启动类运行；任务运行时改为分配新控制台并重定向标准输入输出");
         runConsoleButton_->Clicked.connect(
-            [this] { StartRealConsoleFromWindow(); });
+            [this] { HandleConsoleButton(); });
         actions->AddChild(runConsoleButton_);
         auto clear = std::make_shared<Button>(L"清空结果");
         clear->SetWidth(104.0f);
@@ -873,7 +884,7 @@ private:
                                                         : L"结束任务");
             runButton_->SetEnabled(true);
             runConsoleButton_->SetText(L"分配新控制台并重定向");
-            runConsoleButton_->SetEnabled(true);
+            runConsoleButton_->SetEnabled(!runState_->redirectPending);
             runConsoleButton_->SetToolTip(
                 L"窗口内任务运行时：分配新的真实控制台，并把标准输入输出重定向到该控制台");
         } else {
@@ -1112,7 +1123,59 @@ private:
         UpdateRunTaskButtons();
     }
 
-    void StartRealConsoleFromWindow() {
+    void HandleConsoleButton() {
+        if (runBusy_ && runState_ && runState_->session) {
+            RedirectInWindowTaskToConsole();
+            return;
+        }
+        StartNaturalConsoleFromWindow();
+    }
+
+    void RedirectInWindowTaskToConsole() {
+        if (!runState_ || !runState_->session ||
+            !runState_->session->IsActive()) {
+            if (runStatusLabel_) {
+                runStatusLabel_->SetText(L"当前没有可重定向的窗口内任务");
+            }
+            return;
+        }
+        if (runState_->redirectPending) return;
+        if (CurrentInWindowTaskId() == 0) {
+            if (runStatusLabel_) {
+                runStatusLabel_->SetText(
+                    L"任务仍在启动，请稍后再重定向到新控制台");
+            }
+            return;
+        }
+        SecurityPolicy policy;
+        std::wstring policyError;
+        if (!LoadPolicy(&policy, &policyError)) {
+            runStatusLabel_->SetText(policyError);
+            runStatusLabel_->SetTextColor(Argb(255, 170, 35, 24));
+            return;
+        }
+        if (!policy.allowConsole) {
+            runStatusLabel_->SetText(
+                L"持久策略 AllowConsole=0，禁止把运行中任务重定向到新控制台；"
+                L"请在安全设置页启用");
+            runStatusLabel_->SetTextColor(Argb(255, 170, 35, 24));
+            return;
+        }
+        std::wstring error;
+        if (!runState_->session->RedirectToConsole(runState_->encoding,
+                                                   &error)) {
+            runStatusLabel_->SetText(L"发送控制台重定向请求失败：" + error);
+            runStatusLabel_->SetTextColor(Argb(255, 170, 35, 24));
+            return;
+        }
+        runState_->redirectPending = true;
+        UpdateRunTaskButtons();
+        runStatusLabel_->SetText(
+            L"正在为运行中的任务分配新控制台并重定向标准输入输出…");
+        runStatusLabel_->SetTextColor(Argb(255, 26, 111, 173));
+    }
+
+    void StartNaturalConsoleFromWindow() {
         if (!runPrivilege_ || !runCommand_ || !runDirectory_ ||
             !runStatusLabel_) {
             return;
@@ -1132,56 +1195,118 @@ private:
             return;
         }
         RunOptions options;
-        const bool inWindowTaskActive =
-            runBusy_ && runState_ && runState_->session;
-        std::wstring modeText;
-        if (inWindowTaskActive) {
-            if (!policy.allowConsole) {
-                runStatusLabel_->SetText(
-                    L"持久策略 AllowConsole=0，禁止分配新控制台并重定向；"
-                    L"请在安全设置页启用");
-                runStatusLabel_->SetTextColor(Argb(255, 170, 35, 24));
-                return;
-            }
-            options.consoleMode = ConsoleMode::CreateAndAttach;
-            modeText = L"分配新控制台并重定向标准输入输出";
-        } else {
-            if (!policy.allowWindow) {
-                runStatusLabel_->SetText(
-                    L"持久策略 AllowWindow=0，禁止自然控制台运行；"
-                    L"请在安全设置页启用");
-                runStatusLabel_->SetTextColor(Argb(255, 170, 35, 24));
-                return;
-            }
-            options.visibleWindow = true;
-            modeText = L"自然控制台模式（由目标程序和系统决定窗口）";
+        if (!policy.allowWindow) {
+            runStatusLabel_->SetText(
+                L"持久策略 AllowWindow=0，禁止自然控制台运行；"
+                L"请在安全设置页启用");
+            runStatusLabel_->SetTextColor(Argb(255, 170, 35, 24));
+            return;
         }
+        options.visibleWindow = true;
+        const std::wstring modeText =
+            L"自然控制台模式（由目标程序和系统决定窗口）";
         const auto level = static_cast<PrivilegeLevel>(
             std::clamp(runPrivilege_->GetSelectedIndex(), 0, 3));
-        std::thread([command, directory, level, options] {
-            Reply ignored;
-            std::wstring ignoredError;
-            RunProcessViaBroker(command, level, options, &ignored,
-                                &ignoredError, directory);
+        auto taskState = std::make_shared<NaturalConsoleUiState>();
+        taskState->command = command;
+        taskState->displayName = PrivilegeDisplayName(level);
+        taskState->startedAt = CurrentTimeText();
+        naturalConsoleTasks_.push_back(taskState);
+        std::thread([taskState, command, directory, level, options] {
+            Reply reply;
+            std::wstring error;
+            RunProcessViaBroker(command, level, options, &reply, &error,
+                                directory);
+            std::lock_guard<std::mutex> lock(taskState->mutex);
+            taskState->reply = std::move(reply);
+            taskState->error = std::move(error);
+            taskState->done = true;
         }).detach();
         if (runOutput_) {
             runOutput_->AppendPlainText(
-                L"\n[" + CurrentTimeText() + L"] 控制台任务（" +
+                L"\n[" + taskState->startedAt + L"] 自然控制台任务（" +
                 modeText + L"，" +
                 PrivilegeDisplayName(level) + L"）：\n    " + command +
-                L"\n    该任务在“任务管理”中跟踪；不经过右侧 STDIO 管道。");
+                L"\n    窗口不跟踪该任务；结果会继续写入应用执行记录和审计。");
             runOutput_->SetCursorPosition(
                 static_cast<int>(runOutput_->GetText().size()));
         }
         runStatusLabel_->SetText(
-            L"已提交真实控制台任务：" + modeText);
+            L"已提交自然控制台任务；窗口保持空闲，可继续运行下一个任务");
         runStatusLabel_->SetTextColor(Argb(255, 24, 125, 75));
+    }
+
+    void PollNaturalConsoleTasks() {
+        if (naturalConsoleTasks_.empty() || !runOutput_) return;
+        for (auto iterator = naturalConsoleTasks_.begin();
+             iterator != naturalConsoleTasks_.end();) {
+            const auto state = *iterator;
+            bool done = false;
+            Reply reply;
+            std::wstring error;
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                done = state->done;
+                if (done) {
+                    reply = state->reply;
+                    error = state->error;
+                }
+            }
+            if (!done) {
+                ++iterator;
+                continue;
+            }
+            std::wstring report =
+                L"\n[" + CurrentTimeText() + L"] 自然控制台任务完成 · " +
+                state->displayName + L"\n    " + state->command + L"\n    ";
+            if (!error.empty()) {
+                report += L"客户端错误：" + error;
+            } else {
+                report += std::wstring(reply.ok ? L"成功" : L"失败") +
+                          L" · code=" + reply.code;
+                if (reply.pid) {
+                    report += L" · PID=" + std::to_wstring(*reply.pid);
+                }
+                if (reply.taskId) {
+                    report += L" · 任务 ID=" +
+                              std::to_wstring(*reply.taskId);
+                }
+                if (reply.exitCode) {
+                    report += L" · 退出码=" +
+                              std::to_wstring(*reply.exitCode);
+                }
+                report += L"\n    " + reply.message;
+            }
+            runOutput_->AppendPlainText(report);
+            runOutput_->SetCursorPosition(
+                static_cast<int>(runOutput_->GetText().size()));
+            iterator = naturalConsoleTasks_.erase(iterator);
+        }
     }
 
     void PollRunFromWindow() {
         if (!runBusy_ || !runState_) return;
         const auto state = runState_;
         RenderInteractiveOutput(*state);
+        bool redirectOk = false;
+        std::wstring redirectDetail;
+        if (state->session &&
+            state->session->TakeRedirectResult(&redirectOk,
+                                               &redirectDetail)) {
+            state->redirectPending = false;
+            if (!redirectOk) {
+                if (runStatusLabel_) {
+                    runStatusLabel_->SetText(
+                        L"重定向到新控制台失败：" + redirectDetail);
+                    runStatusLabel_->SetTextColor(
+                        Argb(255, 170, 35, 24));
+                }
+                UpdateRunTaskButtons();
+            } else if (runStatusLabel_) {
+                runStatusLabel_->SetText(redirectDetail);
+                runStatusLabel_->SetTextColor(Argb(255, 26, 111, 173));
+            }
+        }
         if (state->session && state->session->IsActive()) return;
 
         std::wstring error;
@@ -1196,6 +1321,14 @@ private:
         std::wstring report;
         if (!error.empty()) {
             report = L"    客户端错误：" + error;
+        } else if (reply.code == L"REDIRECTED") {
+            report = L"    任务已转到新真实控制台继续运行";
+            if (reply.pid) report += L" · PID=" + std::to_wstring(*reply.pid);
+            if (reply.taskId) {
+                report += L" · 任务 ID=" + std::to_wstring(*reply.taskId);
+            }
+            report += L"\n    " + reply.message +
+                      L"\n    窗口内终端已解除跟踪，可立即开始下一个任务。";
         } else {
             report = L"    " + std::wstring(reply.ok ? L"成功" : L"失败") +
                      L" · code=" + reply.code;
@@ -1218,16 +1351,30 @@ private:
                 static_cast<int>(runOutput_->GetText().size()));
         }
         if (runStatusLabel_) {
-            runStatusLabel_->SetText(
-                state->displayName +
-                (ok ? L" 任务执行成功" : L" 任务未成功，详见左侧记录"));
-            runStatusLabel_->SetTextColor(
-                ok ? Argb(255, 24, 125, 75) : Argb(255, 170, 35, 24));
+            if (reply.code == L"REDIRECTED") {
+                runStatusLabel_->SetText(
+                    L"任务已转到真实控制台；窗口已空闲，可开始下一个任务");
+                runStatusLabel_->SetTextColor(Argb(255, 24, 125, 75));
+            } else {
+                runStatusLabel_->SetText(
+                    state->displayName +
+                    (ok ? L" 任务执行成功"
+                        : L" 任务未成功，详见左侧记录"));
+                runStatusLabel_->SetTextColor(
+                    ok ? Argb(255, 24, 125, 75)
+                       : Argb(255, 170, 35, 24));
+            }
             runStatusLabel_->SetToolTip(error);
         }
         if (runIoStatusLabel_) {
-            runIoStatusLabel_->SetText(ok ? L"会话结束 · 退出码 0"
-                                          : L"会话结束 · 详见左侧状态");
+            if (reply.code == L"REDIRECTED") {
+                runIoStatusLabel_->SetText(
+                    L"STDIO 已重定向到新控制台 · 窗口内会话已解除");
+            } else {
+                runIoStatusLabel_->SetText(
+                    ok ? L"会话结束 · 退出码 0"
+                       : L"会话结束 · 详见左侧状态");
+            }
         }
     }
 
@@ -1885,6 +2032,7 @@ private:
         }
 
         PollRunFromWindow();
+        PollNaturalConsoleTasks();
 
         const auto events = service_.Audit().Snapshot();
         const std::uint64_t total = service_.Audit().TotalCount();
@@ -2005,6 +2153,8 @@ private:
     std::size_t terminalConsumedEvents_ = 0;
     bool terminalTruncNoticeShown_ = false;
     std::shared_ptr<RunUiState> runState_;
+    std::vector<std::shared_ptr<NaturalConsoleUiState>>
+        naturalConsoleTasks_;
     bool runBusy_ = false;
     bool inWindowTaskSuspended_ = false;
     std::shared_ptr<TableView> taskTable_;

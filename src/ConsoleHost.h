@@ -5,11 +5,27 @@
 
 #include <windows.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace zb {
+
+enum class ConsoleBridgeFrame : std::uint8_t {
+    Output = 1,
+    Error = 2,
+    Input = 3,
+    Ready = 4,
+    Failure = 5,
+    Shutdown = 6,
+};
+
+bool WriteConsoleBridgeFrame(HANDLE pipe, ConsoleBridgeFrame type,
+                             const std::uint8_t* data, std::size_t size);
+bool ReadConsoleBridgeFrame(HANDLE pipe, ConsoleBridgeFrame* type,
+                            std::vector<std::uint8_t>* payload);
 
 const wchar_t* ConsoleModeWireName(ConsoleMode mode);
 
@@ -52,5 +68,9 @@ int RunConsoleHelper(const std::wstring& modeText, std::uint32_t attachPid,
 int RunConsoleRelay(std::uint32_t consoleHostPid,
                     const std::wstring& workingDirectory,
                     const std::wstring& commandLine);
+
+// Internal same-EXE bridge for redirecting an already-running interactive
+// session's effective stdin/stdout/stderr to a newly allocated console.
+int RunConsoleBridge(const std::wstring& encodingText);
 
 }  // namespace zb

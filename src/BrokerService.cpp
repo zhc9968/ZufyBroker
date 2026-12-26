@@ -913,7 +913,10 @@ private:
                            const std::wstring& callerImage, bool uiOrigin,
                            const std::vector<std::wstring>& arguments) {
         std::mutex writeMutex;
+        std::atomic<bool> finalSent{false};
         auto sendFinal = [&](const Reply& reply) {
+            bool expected = false;
+            if (!finalSent.compare_exchange_strong(expected, true)) return;
             std::vector<std::uint8_t> frame;
             if (!EncodeReply(Command::RunInteractive, reply, &frame)) return;
             std::lock_guard<std::mutex> lock(writeMutex);
@@ -930,6 +933,19 @@ private:
             Reply reply = ErrorReply(code, detail);
             reply.privilege = privilege;
             sendFinal(reply);
+        };
+        auto sendRedirectResult = [&](bool ok,
+                                      const std::wstring& detail) {
+            Message message;
+            message.command = Command::SessionRedirect;
+            message.arguments = {ok ? L"1" : L"0",
+                                 SanitizeOneLine(detail)};
+            std::vector<std::uint8_t> frame;
+            if (!EncodeMessage(message, &frame)) return;
+            std::lock_guard<std::mutex> lock(writeMutex);
+            if (!IsStopping()) {
+                WriteFrame(pipe, event, stopEvent_, frame);
+            }
         };
 
         if (arguments.size() != 5) {
@@ -1127,12 +1143,131 @@ private:
             return;
         }
 
+        std::mutex childInputMutex;
+        std::mutex bridgeMutex;
+        HANDLE bridgeInputWrite = nullptr;
+        PROCESS_INFORMATION bridgeProcess{};
+        HANDLE bridgeOutputRead = nullptr;
+        std::thread bridgeInputThread;
+        std::atomic<bool> redirected{false};
+        std::atomic<bool> redirectAccepted{false};
+
+        auto startConsoleBridge =
+            [&](TextEncoding bridgeEncoding, PROCESS_INFORMATION* outProcess,
+                HANDLE* toBridgeWrite, HANDLE* fromBridgeRead,
+                std::wstring* bridgeError) -> bool {
+            *outProcess = {};
+            *toBridgeWrite = nullptr;
+            *fromBridgeRead = nullptr;
+            SECURITY_ATTRIBUTES bridgeInherit{sizeof(bridgeInherit)};
+            bridgeInherit.bInheritHandle = TRUE;
+            HANDLE helperInputRead = nullptr;
+            HANDLE helperInputWrite = nullptr;
+            HANDLE helperOutputRead = nullptr;
+            HANDLE helperOutputWrite = nullptr;
+            auto closeBridgeHandles = [&] {
+                if (helperInputRead) CloseHandle(helperInputRead);
+                if (helperInputWrite) CloseHandle(helperInputWrite);
+                if (helperOutputRead) CloseHandle(helperOutputRead);
+                if (helperOutputWrite) CloseHandle(helperOutputWrite);
+                helperInputRead = helperInputWrite = nullptr;
+                helperOutputRead = helperOutputWrite = nullptr;
+            };
+            if (!CreatePipe(&helperInputRead, &helperInputWrite,
+                            &bridgeInherit, 0) ||
+                !CreatePipe(&helperOutputRead, &helperOutputWrite,
+                            &bridgeInherit, 0) ||
+                !SetHandleInformation(helperInputWrite,
+                                      HANDLE_FLAG_INHERIT, 0) ||
+                !SetHandleInformation(helperOutputRead,
+                                      HANDLE_FLAG_INHERIT, 0)) {
+                const DWORD code = GetLastError();
+                closeBridgeHandles();
+                if (bridgeError) {
+                    *bridgeError = L"创建控制台桥接管道失败：" +
+                                   FormatWin32Error(code);
+                }
+                return false;
+            }
+            const std::wstring self = GetModulePath();
+            const std::wstring helperLine =
+                QuoteArgument(self) + L" --console-bridge " +
+                QuoteArgument(
+                    TextEncodingWireName(bridgeEncoding));
+            ProcessStdio bridgeStdio{helperInputRead, helperOutputWrite,
+                                     helperOutputWrite};
+            std::wstring launchError;
+            if (!LaunchProcessWithPrivilege(
+                    PrivilegeLevel::Admin, helperLine, workingDirectory,
+                    outProcess, &launchError, true, &bridgeStdio,
+                    DETACHED_PROCESS)) {
+                closeBridgeHandles();
+                if (bridgeError) {
+                    *bridgeError = L"启动控制台桥接 helper 失败：" +
+                                   launchError;
+                }
+                return false;
+            }
+            CloseHandle(helperInputRead);
+            helperInputRead = nullptr;
+            CloseHandle(helperOutputWrite);
+            helperOutputWrite = nullptr;
+            if (outProcess->hThread) {
+                CloseHandle(outProcess->hThread);
+                outProcess->hThread = nullptr;
+            }
+
+            ConsoleBridgeFrame readyFrame{};
+            std::vector<std::uint8_t> readyPayload;
+            const bool ready =
+                ReadConsoleBridgeFrame(helperOutputRead, &readyFrame,
+                                       &readyPayload) &&
+                readyFrame == ConsoleBridgeFrame::Ready;
+            if (!ready) {
+                std::wstring detail =
+                    L"控制台桥接 helper 未进入就绪状态";
+                if (readyFrame == ConsoleBridgeFrame::Failure &&
+                    readyPayload.size() >= sizeof(wchar_t)) {
+                    detail.clear();
+                    const std::size_t units =
+                        readyPayload.size() / sizeof(wchar_t);
+                    detail.resize(units);
+                    memcpy(detail.data(), readyPayload.data(),
+                           units * sizeof(wchar_t));
+                }
+                TerminateProcess(outProcess->hProcess, 1);
+                WaitForSingleObject(outProcess->hProcess, 1000);
+                CloseHandle(outProcess->hProcess);
+                CloseHandle(helperInputWrite);
+                CloseHandle(helperOutputRead);
+                *outProcess = {};
+                if (bridgeError) *bridgeError = detail;
+                return false;
+            }
+            *toBridgeWrite = helperInputWrite;
+            *fromBridgeRead = helperOutputRead;
+            return true;
+        };
+
         auto sendStream = [&](Command command, HANDLE readHandle) {
             std::vector<std::uint8_t> bytes(8192);
             DWORD read = 0;
             while (ReadFile(readHandle, bytes.data(),
                             static_cast<DWORD>(bytes.size()), &read, nullptr) &&
                    read > 0) {
+                if (redirected.load()) {
+                    std::lock_guard<std::mutex> bridgeLock(bridgeMutex);
+                    if (!bridgeInputWrite) break;
+                    const ConsoleBridgeFrame frame =
+                        command == Command::SessionOutput
+                            ? ConsoleBridgeFrame::Output
+                            : ConsoleBridgeFrame::Error;
+                    if (!WriteConsoleBridgeFrame(
+                            bridgeInputWrite, frame, bytes.data(), read)) {
+                        break;
+                    }
+                    continue;
+                }
                 Message message;
                 message.command = command;
                 message.arguments = {Base64Encode(bytes.data(), read)};
@@ -1178,6 +1313,8 @@ private:
                         !Base64Decode(message.arguments[0], &bytes)) {
                         break;
                     }
+                    std::lock_guard<std::mutex> inputLock(childInputMutex);
+                    if (!childInputWrite) break;
                     std::size_t offset = 0;
                     bool writeOk = true;
                     while (offset < bytes.size()) {
@@ -1194,6 +1331,7 @@ private:
                     }
                     if (!writeOk) break;
                 } else if (message.command == Command::SessionEof) {
+                    std::lock_guard<std::mutex> inputLock(childInputMutex);
                     if (stdinOpen) {
                         CloseHandle(childInputWrite);
                         childInputWrite = nullptr;
@@ -1202,13 +1340,113 @@ private:
                 } else if (message.command == Command::SessionCancel) {
                     TerminateTask(taskId, true, nullptr);
                     break;
+                } else if (message.command ==
+                           Command::SessionRedirect) {
+                    SecurityPolicy redirectPolicy;
+                    std::wstring policyError;
+                    if (!LoadPolicy(&redirectPolicy, &policyError)) {
+                        sendRedirectResult(
+                            false,
+                            L"读取持久策略失败：" + policyError);
+                        continue;
+                    }
+                    if (!redirectPolicy.allowConsole) {
+                        sendRedirectResult(
+                            false,
+                            L"持久策略 AllowConsole=0，禁止把运行中任务"
+                            L"重定向到真实控制台");
+                        continue;
+                    }
+                    TextEncoding bridgeEncoding = options.encoding;
+                    if (!message.arguments.empty()) {
+                        TextEncoding requested = TextEncoding::Auto;
+                        if (ParseTextEncoding(message.arguments[0],
+                                              &requested)) {
+                            bridgeEncoding = requested;
+                        }
+                    }
+                    PROCESS_INFORMATION startedBridge{};
+                    HANDLE startedInputWrite = nullptr;
+                    HANDLE startedOutputRead = nullptr;
+                    std::wstring bridgeError;
+                    if (!startConsoleBridge(
+                            bridgeEncoding, &startedBridge,
+                            &startedInputWrite, &startedOutputRead,
+                            &bridgeError)) {
+                        sendRedirectResult(false, bridgeError);
+                        continue;
+                    }
+                    {
+                        std::lock_guard<std::mutex> bridgeLock(
+                            bridgeMutex);
+                        bridgeProcess = startedBridge;
+                        bridgeInputWrite = startedInputWrite;
+                        bridgeOutputRead = startedOutputRead;
+                        redirected.store(true);
+                    }
+                    bridgeInputThread = std::thread([&] {
+                        for (;;) {
+                            ConsoleBridgeFrame frame{};
+                            std::vector<std::uint8_t> payload;
+                            if (!ReadConsoleBridgeFrame(
+                                    bridgeOutputRead, &frame, &payload)) {
+                                break;
+                            }
+                            if (frame != ConsoleBridgeFrame::Input ||
+                                payload.empty()) {
+                                continue;
+                            }
+                            std::lock_guard<std::mutex> inputLock(
+                                childInputMutex);
+                            if (!childInputWrite) break;
+                            std::size_t offset = 0;
+                            while (offset < payload.size()) {
+                                DWORD written = 0;
+                                const DWORD chunk = static_cast<DWORD>(
+                                    (std::min)(
+                                        payload.size() - offset,
+                                        static_cast<std::size_t>(8192)));
+                                if (!WriteFile(
+                                        childInputWrite,
+                                        payload.data() + offset, chunk,
+                                        &written, nullptr) ||
+                                    written == 0) {
+                                    return;
+                                }
+                                offset += written;
+                            }
+                        }
+                    });
+                    const std::wstring detail =
+                        L"正在运行的任务 PID " +
+                        std::to_wstring(process.dwProcessId) +
+                        L" 已把标准输入输出重定向到新控制台";
+                    sendRedirectResult(true, detail);
+                    Reply redirectedReply;
+                    redirectedReply.ok = true;
+                    redirectedReply.code = L"REDIRECTED";
+                    redirectedReply.message = detail;
+                    redirectedReply.pid = process.dwProcessId;
+                    redirectedReply.taskId = taskId;
+                    redirectedReply.privilege = privilegeName;
+                    sendFinal(redirectedReply);
+                    audit_.Record(
+                        clientPid, clientImage, L"SessionRedirect",
+                        commandLine, AuditOutcome::Success, detail,
+                        privilegeName, callerImage);
+                    redirectAccepted.store(true);
+                    break;
                 }
             }
-            if (stdinOpen && childInputWrite) {
-                CloseHandle(childInputWrite);
-                childInputWrite = nullptr;
+            if (!redirectAccepted.load()) {
+                std::lock_guard<std::mutex> inputLock(childInputMutex);
+                if (stdinOpen && childInputWrite) {
+                    CloseHandle(childInputWrite);
+                    childInputWrite = nullptr;
+                }
             }
-            if (!sessionDone.load() && !IsStopping()) {
+            if (!sessionDone.load() && !IsStopping() &&
+                !redirectAccepted.load()) {
                 TerminateTask(taskId, true, nullptr);
             }
         });
@@ -1249,6 +1487,39 @@ private:
         }
         if (stdoutThread.joinable()) stdoutThread.join();
         if (stderrThread.joinable()) stderrThread.join();
+        if (redirected.load()) {
+            {
+                std::lock_guard<std::mutex> bridgeLock(bridgeMutex);
+                if (bridgeInputWrite) {
+                    WriteConsoleBridgeFrame(
+                        bridgeInputWrite,
+                        ConsoleBridgeFrame::Shutdown, nullptr, 0);
+                    CloseHandle(bridgeInputWrite);
+                    bridgeInputWrite = nullptr;
+                }
+            }
+            if (bridgeProcess.hProcess) {
+                if (WaitForSingleObject(bridgeProcess.hProcess, 3000) !=
+                    WAIT_OBJECT_0) {
+                    TerminateProcess(bridgeProcess.hProcess, 1);
+                    WaitForSingleObject(bridgeProcess.hProcess, 1000);
+                }
+                CloseHandle(bridgeProcess.hProcess);
+                bridgeProcess.hProcess = nullptr;
+            }
+            if (bridgeInputThread.joinable()) bridgeInputThread.join();
+            if (bridgeOutputRead) {
+                CloseHandle(bridgeOutputRead);
+                bridgeOutputRead = nullptr;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> inputLock(childInputMutex);
+            if (childInputWrite) {
+                CloseHandle(childInputWrite);
+                childInputWrite = nullptr;
+            }
+        }
         DWORD exitCode = static_cast<DWORD>(-1);
         GetExitCodeProcess(process.hProcess, &exitCode);
         UnregisterTask(taskId);

@@ -387,6 +387,34 @@ public:
         return true;
     }
 
+    bool RedirectToConsole(TextEncoding encoding, std::wstring* error) {
+        if (finished.load()) {
+            if (error) *error = L"交互会话已经结束";
+            return false;
+        }
+        Message message;
+        message.command = Command::SessionRedirect;
+        message.arguments = {TextEncodingWireName(encoding)};
+        std::vector<std::uint8_t> frame;
+        if (!EncodeMessage(message, &frame, error) ||
+            !WriteFrameLocked(frame)) {
+            if (error && error->empty()) {
+                *error = L"发送控制台重定向请求失败";
+            }
+            return false;
+        }
+        return true;
+    }
+
+    bool TakeRedirectResult(bool* ok, std::wstring* detail) {
+        std::lock_guard<std::mutex> lock(redirectMutex);
+        if (!redirectResultReady) return false;
+        redirectResultReady = false;
+        if (ok) *ok = redirectResultOk;
+        if (detail) *detail = redirectResultDetail;
+        return true;
+    }
+
     void CloseInputFrame() {
         bool expected = false;
         if (!eofSent.compare_exchange_strong(expected, true)) return;
@@ -553,6 +581,15 @@ private:
                 }
                 continue;
             }
+            if (message.command == Command::SessionRedirect) {
+                if (message.arguments.size() >= 2) {
+                    std::lock_guard<std::mutex> lock(redirectMutex);
+                    redirectResultOk = message.arguments[0] == L"1";
+                    redirectResultDetail = message.arguments[1];
+                    redirectResultReady = true;
+                }
+                continue;
+            }
             if (message.command == Command::RunInteractive) {
                 Reply finalReply;
                 std::optional<Command> echoed;
@@ -583,6 +620,7 @@ private:
     HANDLE cancelEvent = nullptr;
     HANDLE writeEvent = nullptr;
     std::mutex writeMutex;
+    std::mutex redirectMutex;
     std::thread reader;
     OutputHandler outputHandler;
     mutable std::mutex stateMutex;
@@ -591,6 +629,9 @@ private:
     std::atomic<bool> eofSent{false};
     std::atomic<std::uint32_t> startedPid{0};
     std::atomic<std::uint64_t> startedTaskId{0};
+    bool redirectResultReady = false;
+    bool redirectResultOk = false;
+    std::wstring redirectResultDetail;
     Reply result;
     std::wstring lastError;
 };
@@ -619,6 +660,16 @@ bool BrokerInteractiveSession::SendInput(
 
 void BrokerInteractiveSession::CloseInput() {
     impl_->CloseInputFrame();
+}
+
+bool BrokerInteractiveSession::RedirectToConsole(TextEncoding encoding,
+                                                 std::wstring* error) {
+    return impl_->RedirectToConsole(encoding, error);
+}
+
+bool BrokerInteractiveSession::TakeRedirectResult(bool* ok,
+                                                  std::wstring* detail) {
+    return impl_->TakeRedirectResult(ok, detail);
 }
 
 bool BrokerInteractiveSession::Wait(unsigned long timeoutMs) {

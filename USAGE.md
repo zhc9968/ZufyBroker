@@ -18,8 +18,8 @@ ZBroker.exe
 
 | 资源 | 默认实例 | standby 实例 |
 | --- | --- | --- |
-| 管道 | `\\.\pipe\ZBroker.Service.v5` | `\\.\pipe\ZBroker.Service.standby.v5` |
-| 单例 | `Local\ZBroker.Service.Singleton.v5` | `Local\ZBroker.Service.Singleton.standby.v5` |
+| 管道 | `\\.\pipe\ZBroker.Service.v6` | `\\.\pipe\ZBroker.Service.standby.v6` |
+| 单例 | `Local\ZBroker.Service.Singleton.v6` | `Local\ZBroker.Service.Singleton.standby.v6` |
 | 令牌 | `HKCU\Software\ZBroker\Token` | `HKCU\Software\ZBroker\Instances\standby\Token` |
 | 审计 | `%LOCALAPPDATA%\ZBroker\broker-audit.log` | `%LOCALAPPDATA%\ZBroker\instances\standby\broker-audit.log` |
 
@@ -72,7 +72,7 @@ Copy-Item .\tmp_fast\no-kill-时间戳\ZBroker.exe .\standby\ZBroker.exe
 .\ZBroker.exe status
 ```
 
-验证管道、protocol 5、客户端同路径认证和共享令牌。`pid` 字段是管理员服务
+验证管道、protocol 6、客户端同路径认证和共享令牌。`pid` 字段是管理员服务
 进程 ID，不是调用方 PID。
 
 ### `kill`
@@ -208,6 +208,13 @@ $env:APP_SECRET | .\ZBroker.exe run --interactive --as=standard `
 - `--interactive` 不能与 `--window=auto`、`--console=create`、`attach`、
   `create-attach` 组合；匿名管道与真实控制台同时存在会产生“假控制台”，
   因此返回 `CONSOLE_MODE_CONFLICT`。
+- 运行中的交互会话可通过协议 `SessionRedirect` 或 C++ 客户端
+  `BrokerInteractiveSession::RedirectToConsole(encoding)` 请求迁移 STDIO。
+  服务端为**同一个运行中任务**启动同 EXE 控制台桥接 helper，把当前有效
+  stdin/stdout/stderr 从窗口管道切换到新分配的 `ZBroker Console` 窗口；
+  目标 PID、任务 ID、进程令牌与执行本身都不改变。成功后客户端收到
+  `code:"REDIRECTED"` 并解除窗口内跟踪，任务继续留在任务管理与审计中。
+  该操作每次实时检查持久策略 `AllowConsole`。
 
 ### `help` / `version`
 
@@ -243,9 +250,12 @@ $env:APP_SECRET | .\ZBroker.exe run --interactive --as=standard `
   `SplitButton`：主区域默认“结束任务”，右侧下拉提供“挂起任务/恢复任务”，
   下拉项不写回，点击即执行；挂起成功后主区域切换为“恢复任务”，恢复、拒绝或
   结束后回到“结束任务”，会话结束恢复“窗口内控制台运行”。空闲状态下不挂菜单，
-  下拉箭头禁用。窗口内任务运行时第二按钮改为“分配新控制台并重定向”并保持可用；
-  任务结束后恢复“自然控制台运行”。CLI/API 仍保留独立 `create`/`attach`/
-  `create-attach` 三种能力供程序单独控制。
+  下拉箭头禁用。“自然控制台运行”是独立的非窗口跟踪任务：窗口保持空闲，可立即
+  开始下一个任务，完成后由左栏“应用执行记录”和审计表记录结果。窗口内任务运行时，
+  第二按钮改为“分配新控制台并重定向”并保持可用：它不会新开任务，而是把**正在
+  运行的这个任务**的标准输入输出桥接到新开的真实控制台，成功后窗口同样立即恢复
+  空闲；任务结束后按钮恢复“自然控制台运行”。CLI/API 仍保留独立 `create`/
+  `attach`/`create-attach` 三种能力供程序单独控制。
 - **任务管理**：列出正在运行的任务，可选择“包含子进程树”，执行终止、挂起、
   恢复；每 400ms 刷新。挂起/恢复使用 ntdll 的 `NtSuspendProcess` /
   `NtResumeProcess`，受 `AllowSuspend` 策略约束。
@@ -345,7 +355,7 @@ PID 与审计日志确认状态。
 ### 管理员服务未运行
 
 先运行 `ZBroker.exe ensure`。若已有旧版托盘服务，请先从旧托盘退出；
-2.4.3 使用独立管道与 protocol 5，并会轮换当前实例自己的 HKCU 令牌。
+2.4.4 使用独立管道与 protocol 6，并会轮换当前实例自己的 HKCU 令牌。
 
 ### 认证失败 / 客户端未获授权
 

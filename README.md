@@ -52,8 +52,9 @@ Copy-Item .\tmp_fast\no-kill-时间戳\ZBroker.exe .\standby\ZBroker.exe
 
 - **单文件双角色**：无参数或 `serve` 启动管理员托盘服务；`ensure`、`ping`、
   `kill`、`run` 作为客户端。旧的 `--client <命令>` 形式继续接受。
-- **协议白名单**：消息只有 `Ping`、`KillProcess`、`RunProcess` 三类，使用带
-  魔数、版本、精确长度和 64 KiB 上限的 protocol 5 帧；响应包含权限、任务 ID
+- **协议白名单**：消息使用固定枚举，包含 `Ping`、`KillProcess`、`RunProcess`
+  和交互 Session 帧，使用带魔数、版本、精确长度和 64 KiB 上限的 protocol 6 帧；
+  响应包含权限、任务 ID
   和可选的有界 stdout/stderr。
 - **四档权限层**：`admin`（旧调用默认）、`trustedinstaller`、`standard`、
   `guest`。每次响应和审计都会带实际选择的 `privilege`。
@@ -92,7 +93,9 @@ Copy-Item .\tmp_fast\no-kill-时间戳\ZBroker.exe .\standby\ZBroker.exe
   目标令牌下的短生命周期同 EXE relay 避免 `CreateProcessWithTokenW` 默认另建
   控制台。普通界面只暴露两个按钮：空闲时为“窗口内控制台运行 / 自然控制台运行”；
   窗口内任务运行时第一按钮变为带“挂起任务/恢复任务”菜单的“结束任务”分割按钮，
-  第二按钮变为“分配新控制台并重定向”，任务结束自动恢复。
+  第二按钮变为“分配新控制台并重定向”：它把**当前运行中任务的 STDIO**桥接到新
+  控制台，目标 PID/任务 ID/执行过程不变，成功后窗口立即解除跟踪并可开始下一任务。
+  “自然控制台运行”则是独立的非窗口跟踪任务，结果由应用执行记录和审计跟踪。
 - **自然窗口模式**：`--window=auto` 只表示不强制 `CREATE_NO_WINDOW` 的自然启动类，
   由目标程序/系统决定窗口，不再被当作真实控制台绑定接口。
 - **ZufyUI 模态确认**：确认框复用 ZufyUI MessageBox；主窗口和确认框均关闭 UIA。
@@ -127,8 +130,8 @@ powershell -ExecutionPolicy Bypass -File tools\run_tests.ps1
 
 ## 版本与升级
 
-当前版本为 2.4.3，默认实例使用 `ZBroker.Service.v5` 管道和 protocol 5。
-`--instance=standby` 使用 `ZBroker.Service.standby.v5`、独立单例、独立令牌
+当前版本为 2.4.4，默认实例使用 `ZBroker.Service.v6` 管道和 protocol 6。
+`--instance=standby` 使用 `ZBroker.Service.standby.v6`、独立单例、独立令牌
 和独立审计目录。
 它与 2.0.x 及更早版本的管道协议不兼容。升级前先从旧托盘菜单退出旧服务；
 不要同时保留两个版本的托盘服务。

@@ -211,6 +211,14 @@ int wmain(int argc, wchar_t** argv) {
         }
         return RunConsoleRelay(consoleHostPid, arguments[2], arguments[3]);
     }
+    if (!arguments.empty() && arguments[0] == L"--console-bridge") {
+        if (arguments.size() != 2) {
+            WriteFailure(L"控制台 bridge 参数无效",
+                         L"INVALID_BRIDGE_ARGUMENTS");
+            return 1;
+        }
+        return RunConsoleBridge(arguments[1]);
+    }
 
     ParsedCommand parsed;
     std::wstring parseError;

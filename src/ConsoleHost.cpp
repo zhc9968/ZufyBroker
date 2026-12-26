@@ -5,11 +5,29 @@
 
 #include <algorithm>
 #include <limits>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace zb {
 namespace {
+
+constexpr std::size_t kBridgeMaxPayload = 64u * 1024u;
+
+void PutU32(std::uint8_t* destination, std::uint32_t value) {
+    destination[0] = static_cast<std::uint8_t>(value);
+    destination[1] = static_cast<std::uint8_t>(value >> 8);
+    destination[2] = static_cast<std::uint8_t>(value >> 16);
+    destination[3] = static_cast<std::uint8_t>(value >> 24);
+}
+
+std::uint32_t GetU32(const std::uint8_t* source) {
+    return static_cast<std::uint32_t>(source[0]) |
+           (static_cast<std::uint32_t>(source[1]) << 8) |
+           (static_cast<std::uint32_t>(source[2]) << 16) |
+           (static_cast<std::uint32_t>(source[3]) << 24);
+}
 
 bool ParseUnsigned(const std::wstring& text, std::uint64_t* value) {
     if (!value || text.empty()) return false;
@@ -379,6 +397,65 @@ bool LaunchViaTokenRelay(PrivilegeLevel privilege,
 }
 
 }  // namespace
+
+bool WriteConsoleBridgeFrame(HANDLE pipe, ConsoleBridgeFrame type,
+                             const std::uint8_t* data, std::size_t size) {
+    if (!pipe || pipe == INVALID_HANDLE_VALUE || size > kBridgeMaxPayload ||
+        (size != 0 && !data)) {
+        return false;
+    }
+    std::uint8_t header[5]{};
+    header[0] = static_cast<std::uint8_t>(type);
+    PutU32(header + 1, static_cast<std::uint32_t>(size));
+    auto writeAll = [&](const std::uint8_t* source, std::size_t bytes) {
+        std::size_t offset = 0;
+        while (offset < bytes) {
+            DWORD written = 0;
+            const DWORD chunk =
+                static_cast<DWORD>((std::min)(bytes - offset,
+                                              static_cast<std::size_t>(
+                                                  kBridgeMaxPayload)));
+            if (!WriteFile(pipe, source + offset, chunk, &written, nullptr) ||
+                written == 0) {
+                return false;
+            }
+            offset += written;
+        }
+        return true;
+    };
+    return writeAll(header, sizeof(header)) &&
+           (size == 0 || writeAll(data, size));
+}
+
+bool ReadConsoleBridgeFrame(HANDLE pipe, ConsoleBridgeFrame* type,
+                            std::vector<std::uint8_t>* payload) {
+    if (!pipe || pipe == INVALID_HANDLE_VALUE || !type || !payload) {
+        return false;
+    }
+    auto readAll = [&](std::uint8_t* destination, std::size_t bytes) {
+        std::size_t offset = 0;
+        while (offset < bytes) {
+            DWORD read = 0;
+            const DWORD chunk = static_cast<DWORD>((std::min)(
+                bytes - offset,
+                static_cast<std::size_t>(kBridgeMaxPayload)));
+            if (!ReadFile(pipe, destination + offset, chunk, &read, nullptr) ||
+                read == 0) {
+                return false;
+            }
+            offset += read;
+        }
+        return true;
+    };
+    std::uint8_t header[5]{};
+    if (!readAll(header, sizeof(header))) return false;
+    const std::uint32_t size = GetU32(header + 1);
+    if (size > kBridgeMaxPayload) return false;
+    payload->resize(size);
+    if (size != 0 && !readAll(payload->data(), size)) return false;
+    *type = static_cast<ConsoleBridgeFrame>(header[0]);
+    return true;
+}
 
 const wchar_t* ConsoleModeWireName(ConsoleMode mode) {
     switch (mode) {
@@ -765,6 +842,193 @@ int RunConsoleRelay(std::uint32_t consoleHostPid,
     CloseHandle(target.hProcess);
     CloseHandle(consoleInput);
     CloseHandle(consoleOutput);
+    return 0;
+}
+
+namespace {
+
+bool WriteAllConsoleWide(HANDLE output, const std::wstring& text) {
+    std::size_t offset = 0;
+    while (offset < text.size()) {
+        DWORD written = 0;
+        const DWORD chunk = static_cast<DWORD>((std::min)(
+            text.size() - offset,
+            static_cast<std::size_t>(8192)));
+        if (!WriteConsoleW(output, text.data() + offset, chunk, &written,
+                           nullptr) ||
+            written == 0) {
+            return false;
+        }
+        offset += written;
+    }
+    return true;
+}
+
+void FlushConsoleBridgeOutput(HANDLE consoleOutput, TextEncoding encoding,
+                              std::vector<std::uint8_t>* pending,
+                              bool force) {
+    if (pending->empty()) return;
+    const std::size_t originalSize = pending->size();
+    std::size_t usable = originalSize;
+    if (!force) {
+        if (encoding == TextEncoding::Utf16LE) {
+            usable -= usable % 2;
+        } else if (encoding == TextEncoding::Utf8) {
+            std::size_t tail = 0;
+            while (tail < 3 && tail < originalSize &&
+                   ((*pending)[originalSize - 1 - tail] & 0xC0) == 0x80) {
+                ++tail;
+            }
+            if (tail < originalSize) {
+                const std::uint8_t lead =
+                    (*pending)[originalSize - 1 - tail];
+                std::size_t expected = 1;
+                if ((lead & 0xE0) == 0xC0) expected = 2;
+                else if ((lead & 0xF0) == 0xE0) expected = 3;
+                else if ((lead & 0xF8) == 0xF0) expected = 4;
+                if (expected > tail + 1) usable -= tail + 1;
+            }
+        } else if (encoding == TextEncoding::Gbk ||
+                   encoding == TextEncoding::Oem ||
+                   encoding == TextEncoding::Ansi) {
+            const UINT codePage = encoding == TextEncoding::Gbk
+                                      ? 936u
+                                      : encoding == TextEncoding::Oem
+                                            ? GetOEMCP()
+                                            : GetACP();
+            if (IsDBCSLeadByteEx(codePage, pending->back())) usable -= 1;
+        }
+    }
+    if (usable == 0) return;
+    std::vector<std::uint8_t> chunk(pending->begin(),
+                                    pending->begin() +
+                                        static_cast<std::ptrdiff_t>(usable));
+    pending->erase(
+        pending->begin(),
+        pending->begin() + static_cast<std::ptrdiff_t>(usable));
+    const std::wstring text = DecodeTextBytes(chunk, encoding);
+    if (!text.empty()) WriteAllConsoleWide(consoleOutput, text);
+}
+
+}  // namespace
+
+int RunConsoleBridge(const std::wstring& encodingText) {
+    HANDLE rawInput = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE rawOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!rawInput || rawInput == INVALID_HANDLE_VALUE || !rawOutput ||
+        rawOutput == INVALID_HANDLE_VALUE) {
+        return 2;
+    }
+    HANDLE bridgeInput = nullptr;
+    HANDLE bridgeOutput = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), rawInput, GetCurrentProcess(),
+                         &bridgeInput, 0, FALSE,
+                         DUPLICATE_SAME_ACCESS) ||
+        !DuplicateHandle(GetCurrentProcess(), rawOutput, GetCurrentProcess(),
+                         &bridgeOutput, 0, FALSE,
+                         DUPLICATE_SAME_ACCESS)) {
+        if (bridgeInput) CloseHandle(bridgeInput);
+        if (bridgeOutput) CloseHandle(bridgeOutput);
+        return 2;
+    }
+    SetHandleInformation(bridgeInput, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(bridgeOutput, HANDLE_FLAG_INHERIT, 0);
+
+    TextEncoding encoding = TextEncoding::Utf8;
+    if (!ParseTextEncoding(encodingText, &encoding)) {
+        const std::wstring message = L"未知控制台桥接编码：" + encodingText;
+        WriteConsoleBridgeFrame(
+            bridgeOutput, ConsoleBridgeFrame::Failure,
+            reinterpret_cast<const std::uint8_t*>(message.data()),
+            message.size() * sizeof(wchar_t));
+        return 2;
+    }
+
+    FreeConsole();
+    if (!AllocConsole()) {
+        const std::wstring message =
+            L"分配真实控制台失败：" + FormatWin32Error(GetLastError());
+        WriteConsoleBridgeFrame(
+            bridgeOutput, ConsoleBridgeFrame::Failure,
+            reinterpret_cast<const std::uint8_t*>(message.data()),
+            message.size() * sizeof(wchar_t));
+        return 3;
+    }
+    SetConsoleTitleW(L"ZBroker Console");
+
+    HANDLE consoleInput = INVALID_HANDLE_VALUE;
+    HANDLE consoleOutput = INVALID_HANDLE_VALUE;
+    std::wstring handleError;
+    if (!OpenInheritableConsoleHandles(&consoleInput, &consoleOutput,
+                                       &handleError)) {
+        WriteConsoleBridgeFrame(
+            bridgeOutput, ConsoleBridgeFrame::Failure,
+            reinterpret_cast<const std::uint8_t*>(handleError.data()),
+            handleError.size() * sizeof(wchar_t));
+        return 4;
+    }
+    DWORD outputMode = 0;
+    if (GetConsoleMode(consoleOutput, &outputMode)) {
+        SetConsoleMode(consoleOutput,
+                       outputMode | ENABLE_PROCESSED_OUTPUT |
+                           ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    }
+    DWORD inputMode = 0;
+    if (GetConsoleMode(consoleInput, &inputMode)) {
+        SetConsoleMode(consoleInput,
+                       inputMode | ENABLE_PROCESSED_INPUT |
+                           ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
+    }
+
+    if (!WriteConsoleBridgeFrame(bridgeOutput,
+                                 ConsoleBridgeFrame::Ready, nullptr, 0)) {
+        return 5;
+    }
+
+    std::thread consoleInputThread([consoleInput, bridgeOutput, encoding] {
+        std::vector<wchar_t> buffer(4096);
+        for (;;) {
+            DWORD read = 0;
+            if (!ReadConsoleW(consoleInput, buffer.data(),
+                              static_cast<DWORD>(buffer.size()), &read,
+                              nullptr) ||
+                read == 0) {
+                break;
+            }
+            const std::vector<std::uint8_t> bytes = EncodeText(
+                std::wstring(buffer.data(), read), encoding);
+            if (!bytes.empty() &&
+                !WriteConsoleBridgeFrame(bridgeOutput,
+                                         ConsoleBridgeFrame::Input,
+                                         bytes.data(), bytes.size())) {
+                break;
+            }
+        }
+    });
+    consoleInputThread.detach();
+
+    std::vector<std::uint8_t> pendingStdout;
+    std::vector<std::uint8_t> pendingStderr;
+    for (;;) {
+        ConsoleBridgeFrame frame{};
+        std::vector<std::uint8_t> payload;
+        if (!ReadConsoleBridgeFrame(bridgeInput, &frame, &payload)) break;
+        if (frame == ConsoleBridgeFrame::Shutdown) {
+            break;
+        } else if (frame == ConsoleBridgeFrame::Output) {
+            pendingStdout.insert(pendingStdout.end(), payload.begin(),
+                                 payload.end());
+            FlushConsoleBridgeOutput(consoleOutput, encoding, &pendingStdout,
+                                     false);
+        } else if (frame == ConsoleBridgeFrame::Error) {
+            pendingStderr.insert(pendingStderr.end(), payload.begin(),
+                                 payload.end());
+            FlushConsoleBridgeOutput(consoleOutput, encoding, &pendingStderr,
+                                     false);
+        }
+    }
+    FlushConsoleBridgeOutput(consoleOutput, encoding, &pendingStdout, true);
+    FlushConsoleBridgeOutput(consoleOutput, encoding, &pendingStderr, true);
     return 0;
 }
 
