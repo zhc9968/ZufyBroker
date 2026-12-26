@@ -1,4 +1,5 @@
 ﻿#include "src/Audit.h"
+#include "src/ActivityModel.h"
 #include "src/BrokerClient.h"
 #include "src/BrokerService.h"
 #include "src/Cli.h"
@@ -858,6 +859,166 @@ void TestConsoleHost() {
     }
 }
 
+void TestActivityModel() {
+    using namespace zb;
+
+    auto makeTask = [](std::uint64_t id, DWORD pid, const wchar_t* command,
+                       const wchar_t* startedAt) {
+        TaskSnapshot task;
+        task.info.id = id;
+        task.info.pid = pid;
+        task.info.privilege = L"admin";
+        task.info.command = command;
+        task.info.workingDirectory = L"C:\\work";
+        task.info.callerImage = L"C:\\Tools\\agent.exe";
+        task.info.startedAt = startedAt;
+        return task;
+    };
+    TaskSnapshot running =
+        makeTask(11, 1100, L"ping.exe example.com",
+                 L"2026-12-26 10:00:00.000");
+    running.info.uiOrigin = true;
+    TaskSnapshot suspended =
+        makeTask(12, 1200, L"notepad.exe", L"2026-12-26 10:01:00.000");
+    suspended.suspended = true;
+    suspended.info.suspended = true;
+    TaskSnapshot succeeded =
+        makeTask(13, 1300, L"cmd.exe /c exit 0",
+                 L"2026-12-26 10:02:00.000");
+    succeeded.completed = true;
+    succeeded.success = true;
+    succeeded.exitCode = 0;
+    succeeded.finishedAt = L"2026-12-26 10:02:01.000";
+    succeeded.code = L"OK";
+    succeeded.message = L"执行成功";
+    TaskSnapshot failed =
+        makeTask(14, 1400, L"cmd.exe /c exit 5",
+                 L"2026-12-26 10:03:00.000");
+    failed.completed = true;
+    failed.success = false;
+    failed.exitCode = 5;
+    failed.finishedAt = L"2026-12-26 10:03:01.000";
+    failed.code = L"PROCESS_EXIT_NONZERO";
+    failed.message = L"进程退出码 5";
+
+    auto makeAudit = [](std::uint64_t sequence, std::uint64_t taskId,
+                        const wchar_t* command, const wchar_t* target,
+                        AuditOutcome outcome, const wchar_t* result,
+                        const wchar_t* time) {
+        AuditEvent event;
+        event.sequence = sequence;
+        event.taskId = taskId;
+        event.time = time;
+        event.clientPid = 9000;
+        event.clientImage = L"C:\\Program Files\\ZBroker\\ZBroker.exe";
+        event.callerImage = L"C:\\Tools\\agent.exe";
+        event.command = command;
+        event.privilege = L"admin";
+        event.target = target;
+        event.outcome = outcome;
+        event.result = result;
+        return event;
+    };
+    const std::vector<AuditEvent> audits = {
+        makeAudit(10, 11, L"RunProcess", L"ping.exe example.com",
+                  AuditOutcome::Info, L"交互任务已启动",
+                  L"2026-12-26 10:02:00.000"),
+        makeAudit(9, 11, L"RunInteractive", L"ping.exe example.com",
+                  AuditOutcome::Success, L"任务 #11 退出码 0",
+                  L"2026-12-26 10:04:00.000"),
+        makeAudit(8, 0, L"Ping", L"", AuditOutcome::Success, L"成功",
+                  L"2026-12-26 10:04:01.000"),
+        makeAudit(7, 0, L"RunProcess", L"notepad.exe",
+                  AuditOutcome::Denied, L"用户拒绝 RunProcess｜原因：测试",
+                  L"2026-12-26 10:04:02.000"),
+        makeAudit(6, 0, L"RunProcess", L"bad.exe",
+                  AuditOutcome::Failure, L"创建进程失败",
+                  L"2026-12-26 10:04:03.000"),
+        makeAudit(5, 777, L"RunInteractive", L"expired-task.exe",
+                  AuditOutcome::Denied, L"策略拒绝",
+                  L"2026-12-26 10:04:04.000"),
+        makeAudit(4, 777, L"TaskTerminate", L"#777",
+                  AuditOutcome::Failure, L"任务快照已过期",
+                  L"2026-12-26 10:04:05.000"),
+    };
+
+    const std::vector<TaskActivityRow> rows = MergeTaskActivityRows(
+        {running, suspended, succeeded, failed}, audits);
+    CHECK(rows.size() == 8);
+    auto findTask = [&rows](std::uint64_t id) -> const TaskActivityRow* {
+        for (const auto& row : rows) {
+            if (row.hasTask && row.task.info.id == id) return &row;
+        }
+        return nullptr;
+    };
+    auto findRequest = [&rows](std::uint64_t sequence) -> const TaskActivityRow* {
+        for (const auto& row : rows) {
+            const AuditEvent* primary = ActivityPrimaryAudit(row);
+            if (!row.hasTask && primary &&
+                primary->sequence == sequence) {
+                return &row;
+            }
+        }
+        return nullptr;
+    };
+    const TaskActivityRow* task11 = findTask(11);
+    CHECK(task11 != nullptr);
+    CHECK(task11 && task11->audits.size() == 2);
+    CHECK(task11 && ActivityPrimaryAudit(*task11) &&
+          ActivityPrimaryAudit(*task11)->sequence == 10);
+    CHECK(task11 && ActivityCellText(*task11, 1) == L"任务 #11");
+    CHECK(task11 && ActivityCellText(*task11, 2) == L"运行中");
+    CHECK(task11 && ActivityMatchesFilter(*task11, 1, L""));
+    CHECK(task11 && ActivityMatchesFilter(*task11, 2, L"ping admin"));
+    CHECK(task11 && !ActivityMatchesFilter(*task11, 3, L""));
+    if (task11) {
+        for (int column = 0; column < 8; ++column) {
+            CHECK(!ActivityCellTooltipText(*task11, column).empty());
+        }
+    }
+    CHECK(task11 &&
+          ActivityDetailText(*task11).find(L"关联审计记录：2 条") !=
+              std::wstring::npos);
+    CHECK(task11 &&
+          ActivityDetailText(*task11).find(L"关联记录 #9") !=
+              std::wstring::npos);
+    CHECK(findTask(999) == nullptr);
+    CHECK(findTask(777) == nullptr);
+
+    const TaskActivityRow* task12 = findTask(12);
+    CHECK(task12 && ActivityMatchesFilter(*task12, 3, L""));
+    CHECK(task12 && !ActivityMatchesFilter(*task12, 2, L""));
+    const TaskActivityRow* task13 = findTask(13);
+    CHECK(task13 && ActivityMatchesFilter(*task13, 4, L""));
+    const TaskActivityRow* task14 = findTask(14);
+    CHECK(task14 && ActivityMatchesFilter(*task14, 5, L""));
+
+    const TaskActivityRow* ping = findRequest(8);
+    CHECK(ping && ActivityMatchesFilter(*ping, 7, L""));
+    CHECK(ping && ActivityMatchesFilter(*ping, 4, L""));
+    const TaskActivityRow* denied = findRequest(7);
+    CHECK(denied && ActivityMatchesFilter(*denied, 6, L"notepad 测试"));
+    CHECK(denied && ActivityCellText(*denied, 1) == L"请求 #7");
+    if (denied) {
+        for (int column = 0; column < 8; ++column) {
+            CHECK(!ActivityCellTooltipText(*denied, column).empty());
+        }
+    }
+    const TaskActivityRow* failure = findRequest(6);
+    CHECK(failure && ActivityMatchesFilter(*failure, 5, L""));
+
+    const TaskActivityRow* orphan = findRequest(5);
+    CHECK(orphan && orphan->audits.size() == 2);
+    CHECK(orphan && ActivityPrimaryAudit(*orphan) &&
+          ActivityPrimaryAudit(*orphan)->taskId == 777);
+    CHECK(orphan && ActivityMatchesFilter(*orphan, 6, L"777 拒绝"));
+    CHECK(ActivityTableCopyText(rows).find(
+              L"时间\t对象\t状态\t权限\t命令 / 目标") !=
+          std::wstring::npos);
+    CHECK(ActivityTableCopyText(rows).find(L"任务 #11") !=
+          std::wstring::npos);
+}
+
 void TestAuditLog() {
     using namespace zb;
     wchar_t tempRoot[MAX_PATH]{};
@@ -892,18 +1053,23 @@ void TestAuditLog() {
         }
         for (auto& worker : workers) worker.join();
         CHECK(workersDone == 8);
-        CHECK(audit.TotalCount() == 320);
+        audit.Record(7777, L"C:\\Tools\\caller.exe", L"RunInteractive",
+                     L"linked-task.exe", AuditOutcome::Success, L"完成",
+                     L"standard", L"C:\\Tools\\agent.exe", 4242);
+        CHECK(audit.TotalCount() == 321);
         CHECK(audit.Snapshot().size() == 250);
         const auto snapshot = audit.Snapshot();
         CHECK(snapshot.front().sequence > snapshot.back().sequence);
+        CHECK(snapshot.front().taskId == 4242);
         CHECK(snapshot.front().clientImage ==
-              L"C:\\Program Files\\ZBroker\\ZBroker.exe");
+              L"C:\\Tools\\caller.exe");
         CHECK(audit.LastFileError().empty());
 
         std::ifstream stream(logPath, std::ios::binary);
         std::string line;
         std::size_t lines = 0;
         bool sawEscaped = false;
+        bool sawTaskId = false;
         while (std::getline(stream, line)) {
             ++lines;
             if (line.find("\"command\":\"RunProcess\"") != std::string::npos &&
@@ -911,9 +1077,13 @@ void TestAuditLog() {
                 line.find("\\t") != std::string::npos) {
                 sawEscaped = true;
             }
+            if (line.find("\"taskId\":4242") != std::string::npos) {
+                sawTaskId = true;
+            }
         }
-        CHECK(lines == 320);
+        CHECK(lines == 321);
         CHECK(sawEscaped);
+        CHECK(sawTaskId);
     }
     std::error_code ignored;
     std::filesystem::remove_all(directory, ignored);
@@ -1158,6 +1328,7 @@ void TestServiceIntegration() {
             CHECK(childError.empty());
             CHECK(childReply.ok);
             CHECK(childReply.taskId && *childReply.taskId != 0);
+            const std::uint64_t childTaskId = *childReply.taskId;
             std::string childText;
             {
                 std::lock_guard<std::mutex> lock(childMutex);
@@ -1173,7 +1344,8 @@ void TestServiceIntegration() {
                 if (event.command == L"RunInteractive" &&
                     event.target.find(L"--stdio-child") !=
                         std::wstring::npos &&
-                    event.outcome == AuditOutcome::Success) {
+                    event.outcome == AuditOutcome::Success &&
+                    event.taskId == childTaskId) {
                     sawChildExitAudit = true;
                     break;
                 }
@@ -1474,6 +1646,7 @@ void TestServiceIntegration() {
 
         const auto snapshot = service.Audit().Snapshot();
         bool sawRunAudit = false;
+        bool sawLinkedRunAudit = false;
         bool sawTerminateReason = false;
         const std::wstring expectedImage = CanonicalPath(GetModulePath());
         for (const auto& event : snapshot) {
@@ -1482,14 +1655,17 @@ void TestServiceIntegration() {
                 event.outcome == AuditOutcome::Success &&
                 SameExecutablePath(event.clientImage, expectedImage)) {
                 sawRunAudit = true;
+                if (event.taskId != 0) sawLinkedRunAudit = true;
             }
             if (event.command == L"TaskTerminate" &&
+                event.taskId != 0 &&
                 event.result.find(L"终止原因：测试终止原因") !=
                     std::wstring::npos) {
                 sawTerminateReason = true;
             }
         }
         CHECK(sawRunAudit);
+        CHECK(sawLinkedRunAudit);
         CHECK(sawTerminateReason);
         CHECK(service.Audit().LastFileError().empty());
 
@@ -1667,6 +1843,7 @@ int wmain(int argc, wchar_t** argv) {
     TestTerminalBuffer();
     TestTerminalSelectionRemap();
     TestConsoleHost();
+    TestActivityModel();
     TestAuditLog();
     TestServiceIntegration();
     std::printf("\n%d passed, %d failed\n", g_passed, g_failed);

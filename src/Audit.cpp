@@ -35,6 +35,10 @@ std::wstring AuditFilePath() {
 std::wstring EventJson(const AuditEvent& event) {
     std::wstring json = L"{\"seq\":";
     json += std::to_wstring(event.sequence);
+    if (event.taskId != 0) {
+        json += L",\"taskId\":";
+        json += std::to_wstring(event.taskId);
+    }
     json += L",\"time\":\"";
     json += JsonEscape(event.time);
     json += L"\",\"pid\":";
@@ -117,10 +121,12 @@ bool AuditLog::Initialize(std::wstring* error) {
 bool AuditLog::Record(DWORD clientPid, std::wstring clientImage,
                       std::wstring command, std::wstring target,
                       AuditOutcome outcome, std::wstring result,
-                      std::wstring privilege, std::wstring callerImage) {
+                      std::wstring privilege, std::wstring callerImage,
+                      std::uint64_t taskId) {
     AuditEvent event;
     std::lock_guard<std::mutex> lock(mutex_);
     event.sequence = ++sequence_;
+    event.taskId = taskId;
     event.time = CurrentTimeText();
     event.clientPid = clientPid;
     event.clientImage = std::move(clientImage);

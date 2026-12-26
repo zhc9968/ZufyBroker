@@ -19,7 +19,7 @@ requests over a local named pipe with structured auditing.
 
 | Item | Value |
 | --- | --- |
-| Current version | 2.7.1 |
+| Current version | 2.7.2 |
 | Protocol | protocol 8 |
 | Platform | Windows 10 / 11 x64 |
 | Distribution | Single `ZBroker.exe` |
@@ -48,9 +48,9 @@ requests over a local named pipe with structured auditing.
   confirmation policy, bounded capture, structured JSON Lines audit.
 - **Isolated instances**: `--instance=<id>` creates independent pipes,
   singleton, token store, and audit path for side-by-side validation.
-- **Rich local UI**: service metrics, command runner, a unified task-and-audit
-  manager with a draggable task/audit split, and security settings with live
-  filters, semantic colors, tooltips, and context menus.
+- **Rich local UI**: service metrics, command runner, a unified task-and-request
+  table, and security settings with live filters, semantic colors, tooltips,
+  and context menus.
 - **MCP server for agents**: `ZBroker.exe mcp --stdio` exposes nine
   policy-controlled and audited tools to MCP hosts. It supports both modern
   `2026-07-28` and legacy `2025-11-25` protocol eras.
@@ -210,15 +210,17 @@ governed by `AllowSuspend`.
 
 ## Management UI
 
-- **Service overview**: PID and audit metrics, live audit keyword/result
-  filters, semantic result colors, full cell tooltips, context copy actions,
-  and log opening. Clicking the service-process card copies its PID.
+- **Service overview**: service PID, audit counters, copy-PID feedback, and
+  basic actions. Clicking the service-process card copies its PID.
 - **Run command**: privilege, command line and working directory selection;
   structured application execution log on the left and a single editable
   interactive terminal on the right.
-- **Task manager**: live keyword/state filters, semantic state colors,
-  context-menu copy and task operations, tree mode, completed-task visibility,
-  and refresh.
+- **Task manager**: one unified task-and-request table. Audit events carrying a
+  structured `taskId` merge into their task row; requests without a task
+  snapshot remain as request-only rows. Keyword search, status filters
+  (active/running/suspended/completed/failed/denied/request-only), semantic
+  colors, full-cell tooltips, context-menu copy, task actions, log opening,
+  and refresh are all available in the same table.
 - **Security settings**: privilege-tier switches, confirmation policy,
   capture/window/console/suspend capabilities, and caller lists. Changes are
   written to the current instance's HKLM policy immediately.
@@ -277,12 +279,13 @@ Standby instance audit log:
 %LOCALAPPDATA%\ZBroker\instances\<instance>\broker-audit.log
 ```
 
-Each line is a UTF-8 JSON object containing sequence, time, caller PID and full
-image path, command, privilege, target, outcome class, and result. The UI
-retains the recent 250 records in memory for display; task history retains the
-recent 500 completed tasks. The audit file is append-only in normal operation
-but is not rotated or tamper-evident; archive it according to your operational
-requirements.
+Each line is a UTF-8 JSON object containing sequence, time, an optional
+structured `taskId`, caller PID and full image path, command, privilege, target,
+outcome class, and result. The UI retains the recent 250 audit records and the
+recent 500 completed tasks, merging task-linked audit events by `taskId` and
+showing remaining requests as request-only rows. The audit file is append-only
+in normal operation but is not rotated or tamper-evident; archive it according
+to your operational requirements.
 
 Important boundaries:
 

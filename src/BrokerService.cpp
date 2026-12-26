@@ -690,7 +690,7 @@ public:
                       TaskTarget(*task),
                       ok ? AuditOutcome::Success
                          : AuditOutcome::Failure,
-                      auditedDetail, L"", std::move(callerImage));
+                      auditedDetail, L"", std::move(callerImage), taskId);
         if (!ok && error) *error = auditedDetail;
         return ok;
     }
@@ -877,7 +877,8 @@ private:
         audit_.Record(GetCurrentProcessId(), serverImage_, name,
                       TaskTarget(*task),
                       ok ? AuditOutcome::Success : AuditOutcome::Failure,
-                      detail, L"", L"ZBroker 窗口（本进程）");
+                      detail, L"", L"ZBroker 窗口（本进程）",
+                      task->info.id);
         if (!ok && error) *error = detail;
         return ok;
     }
@@ -1592,7 +1593,7 @@ private:
                     audit_.Record(
                         clientPid, clientImage, L"SessionRedirect",
                         commandLine, AuditOutcome::Success, detail,
-                        privilegeName, callerImage);
+                        privilegeName, callerImage, taskId);
                     redirectAccepted.store(true);
                     break;
                 }
@@ -1704,7 +1705,7 @@ private:
                       outcome,
                       L"任务 #" + std::to_wstring(taskId) +
                           L" 退出码 " + std::to_wstring(exitCode),
-                      privilegeName, callerImage);
+                      privilegeName, callerImage, taskId);
         sendFinal(finalReply);
     }
 
@@ -1987,7 +1988,7 @@ private:
                       ok ? AuditOutcome::Success : AuditOutcome::Failure,
                       ok ? (suspend ? L"任务已挂起" : L"任务已恢复")
                          : error,
-                      L"", callerImage);
+                      L"", callerImage, taskId);
         Reply reply;
         reply.ok = ok;
         reply.taskId = taskId;
@@ -2101,7 +2102,8 @@ private:
                 L" 不存在或已经退出";
             audit_.Record(clientPid, clientImage, L"TaskTerminate",
                           L"#" + std::to_wstring(taskId),
-                          AuditOutcome::Denied, detail, L"", callerImage);
+                          AuditOutcome::Denied, detail, L"", callerImage,
+                          taskId);
             return ErrorReply(L"TASK_NOT_FOUND", detail);
         }
         if (policy.confirmKill) {
@@ -2125,7 +2127,7 @@ private:
                 audit_.Record(clientPid, clientImage, L"TaskTerminate",
                               TaskTargetText(*targetTask),
                               AuditOutcome::Denied, detail, L"",
-                              callerImage);
+                              callerImage, taskId);
                 return ErrorReply(L"USER_DENIED", detail);
             }
             if (!decision.reason.empty()) reason = decision.reason;
@@ -2437,7 +2439,7 @@ private:
                 std::to_wstring(process.dwProcessId) + L" 继续运行";
             audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
                           AuditOutcome::Failure, detail, privilegeName,
-                          callerImage);
+                          callerImage, taskId);
             Reply reply = ErrorReply(L"SERVICE_STOPPING", detail);
             reply.pid = process.dwProcessId;
             reply.taskId = taskId;
@@ -2452,7 +2454,7 @@ private:
                 std::to_wstring(process.dwProcessId) + L" 仍在运行";
             audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
                           AuditOutcome::Info, detail, privilegeName,
-                          callerImage);
+                          callerImage, taskId);
             Reply reply;
             reply.ok = true;
             reply.code = L"STILL_RUNNING";
@@ -2475,7 +2477,7 @@ private:
                 L"等待进程失败：" + FormatWin32Error(exitCodeError);
             audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
                           AuditOutcome::Failure, detail, privilegeName,
-                          callerImage);
+                          callerImage, taskId);
             Reply reply = ErrorReply(L"WAIT_FAILED", detail);
             reply.taskId = taskId;
             reply.privilege = privilegeName;
@@ -2495,7 +2497,7 @@ private:
             reply.message = L"执行成功";
             audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
                           AuditOutcome::Success, L"退出码 0", privilegeName,
-                          callerImage);
+                          callerImage, taskId);
         } else {
             reply.ok = false;
             reply.code = L"PROCESS_EXIT_NONZERO";
@@ -2503,7 +2505,7 @@ private:
             audit_.Record(clientPid, clientImage, L"RunProcess", commandLine,
                           AuditOutcome::Failure,
                           L"退出码 " + std::to_wstring(exitCode),
-                          privilegeName, callerImage);
+                          privilegeName, callerImage, taskId);
         }
         FinishCapture(&capture, &reply, options.encoding);
         CompleteTask(taskId, exitCode, reply.ok, reply.code,

@@ -51,8 +51,8 @@
 
 ## TableView 列模型
 
-- 创建审计表时先 `SetColumnCount(5)`，再设置表头和初始列宽。
-- `Refresh()` 只允许更新 `SetCellLabelProvider(rows, 5, ...)`、状态和统计，
+- 创建统一任务与请求表时先 `SetColumnCount(8)`，再设置表头和初始列宽。
+- `Refresh()` 只允许更新 `SetCellLabelProvider(rows, 8, ...)`、状态和统计，
   不得重复设置表头或列宽。
 - 列宽是用户状态；400ms 定时刷新不得让它弹回默认值。
 

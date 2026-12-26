@@ -96,6 +96,7 @@
   </ItemDefinitionGroup>
 
   <ItemGroup>
+    <ClInclude Include="src\ActivityModel.h" />
     <ClInclude Include="src\Audit.h" />
     <ClInclude Include="src\BrokerClient.h" />
     <ClInclude Include="src\BrokerService.h" />
@@ -119,6 +120,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ClCompile Include="src\ActivityModel.cpp" />
     <ClCompile Include="src\Audit.cpp" />
     <ClCompile Include="src\BrokerClient.cpp" />
     <ClCompile Include="src\BrokerService.cpp" />

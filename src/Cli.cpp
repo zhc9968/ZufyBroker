@@ -605,7 +605,7 @@ std::wstring UsageText() {
 }
 
 std::wstring VersionText() {
-    return L"ZBroker 2.7.1 (protocol 8, unified task and audit center)";
+    return L"ZBroker 2.7.2 (protocol 8, unified task and request table)";
 }
 
 }  // namespace zb

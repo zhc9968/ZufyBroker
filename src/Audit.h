@@ -20,6 +20,7 @@ enum class AuditOutcome {
 
 struct AuditEvent {
     std::uint64_t sequence = 0;
+    std::uint64_t taskId = 0;
     std::wstring time;
     DWORD clientPid = 0;
     std::wstring clientImage;
@@ -40,7 +41,8 @@ public:
                 std::wstring command, std::wstring target,
                 AuditOutcome outcome, std::wstring result,
                 std::wstring privilege = {},
-                std::wstring callerImage = {});
+                std::wstring callerImage = {},
+                std::uint64_t taskId = 0);
 
     std::vector<AuditEvent> Snapshot() const;
     std::uint64_t TotalCount() const;
